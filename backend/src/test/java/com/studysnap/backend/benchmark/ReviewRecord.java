@@ -11,6 +11,8 @@ package com.studysnap.backend.benchmark;
  * Product UX concerns can be cleared only by such owner records; N open concerns need N owner
  * records. A record without the supersedes or resolutionCode JSON key is refused by the strict
  * field set. Removed suffixes remain undetectable without an externally noted head (Brief 5f-2b).
+ * COST_APPROVAL uses a separate verified report digest in its computed subject; the record's
+ * evidenceSha256 remains a syntax-checked claim.
  */
 record ReviewRecord(String reviewId, String recordedAtUtc, String lockSha256, Kind kind,
                     String workflow, String subjectId, Outcome outcome, String signer,
@@ -22,7 +24,7 @@ record ReviewRecord(String reviewId, String recordedAtUtc, String lockSha256, Ki
         this(reviewId, recordedAtUtc, lockSha256, kind, workflow, subjectId, outcome,
                 signer, signerRole, evidenceSha256, null, null);
     }
-    enum Kind { CLASS_B_WORKFLOW, KEY_DEFECT, ABSOLUTE_QUALITY, NO_VETO, OWNER_VETO, OPERATIONAL_CAUSE }
+    enum Kind { CLASS_B_WORKFLOW, KEY_DEFECT, ABSOLUTE_QUALITY, NO_VETO, OWNER_VETO, OPERATIONAL_CAUSE, COST_APPROVAL }
     enum Outcome { COMPLETE, BLOCKING_CONCERN }
     enum SignerRole { OWNER, PRODUCT_UX }
     enum ResolutionCode { FIXED, ACCEPTED_WITH_RATIONALE, NOT_APPLICABLE }
