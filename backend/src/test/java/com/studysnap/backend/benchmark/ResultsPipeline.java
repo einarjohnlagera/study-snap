@@ -82,9 +82,9 @@ final class ResultsPipeline {
     record Result(Map<String, RouteVerdictCalculator.RouteReport> routes, Path report, Path triggerRecord,
                   Map<String, Set<String>> triggers,
                   Map<String, List<RouteVerdictCalculator.CaseRecord>> caseRecords) {}
-    private record FrozenCase(String workflow, String subgroup, int requiredQuestions,
+    record FrozenCase(String workflow, String subgroup, int requiredQuestions,
                               String manifestRowSha256) {}
-    private record ArmEvidence(Stage1Receipt receipt, Map<String, Stage1Receipt.CaseRow> rows,
+    record ArmEvidence(Stage1Receipt receipt, Map<String, Stage1Receipt.CaseRow> rows,
                                Map<String, DeliveredOutputs.Line> outputs, RecheckReceipt rechecks,
                                Path recheckDirectory) {}
     record ShortDeliveryFinding(String caseId, String workflow, String role,
@@ -531,7 +531,7 @@ final class ResultsPipeline {
         return result;
     }
 
-    private static String caseSetHash(Map<String, FrozenCase> cases) {
+    static String caseSetHash(Map<String, FrozenCase> cases) {
         StringBuilder text = new StringBuilder();
         cases.forEach((id, row) -> text.append(id).append(':').append(row.manifestRowSha256()).append('\n'));
         return FreezeRecord.sha256(text.toString().getBytes(StandardCharsets.UTF_8));
@@ -592,7 +592,7 @@ final class ResultsPipeline {
         return operationalCostReview(parameters, freeze, mapping, frozen, mini, paid, candidate);
     }
 
-    private static Map<String, OperationalCostReview.Result> operationalCostReview(
+    static Map<String, OperationalCostReview.Result> operationalCostReview(
             FrozenGateParameters parameters, FreezeRecord freeze, EvidenceMapping mapping,
             Map<String, FrozenCase> frozen, ArmEvidence mini, ArmEvidence paid, ArmEvidence candidate) {
         Map<String, String> primaryWorkflows = new LinkedHashMap<>();
@@ -623,7 +623,7 @@ final class ResultsPipeline {
         return result;
     }
 
-    private static ArmEvidence loadArm(ArmFiles files, String freezeHash, String caseSetHash, String head) {
+    static ArmEvidence loadArm(ArmFiles files, String freezeHash, String caseSetHash, String head) {
         Stage1Receipt receipt = Stage1Receipt.read(files.receipt());
         if (!freezeHash.equals(receipt.freezeSha256()) || !caseSetHash.equals(receipt.caseSetSha256())
                 || !head.equals(receipt.head()))
