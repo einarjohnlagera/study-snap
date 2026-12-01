@@ -205,6 +205,23 @@ class FanOutClassAAdaptersTest {
                 .contains(AttemptOutcome.Kind.HTTP_ERROR);
     }
 
+    @Test void recoveredSecondBatch503WithFullFallbackRemainsCompleteWithoutEvidence() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 2);
+        StubFactory transport = new StubFactory(Set.of(), Set.of()) {
+            @Override int status(int batch, int attempt) {
+                return batch == 2 && attempt == 1 ? 503 : 200;
+            }
+        };
+        CaseArmOutcome outcome = run(adapter, transport);
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertThat(outcome.failureClass()).isNull();
+        assertThat(outcome.failureEvidence()).isNull();
+        assertThat(adapter.deliveredQuestions()).hasSize(adapter.item.requestedQuestionCount());
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::kind)
+                .contains(AttemptOutcome.Kind.HTTP_ERROR);
+        assertThat(outcome.attempts().getLast().generationId()).isEqualTo(adapter.id() + SEQUENTIAL_ONE);
+    }
+
     private CaseArmOutcome run(AbstractClassAAdapter adapter, StubFactory transport) throws Exception {
         StageRunner.RunInput input = new StageRunner.RunInput(MODEL, KEY, StageCapLedger.Stage.STAGE_1,
                 Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN),
