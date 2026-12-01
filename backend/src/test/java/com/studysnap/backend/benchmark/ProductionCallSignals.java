@@ -21,6 +21,7 @@ final class ProductionCallSignals implements AutoCloseable {
     private static final String SCHEMA_OR_PARSE = "SCHEMA_OR_PARSE";
     private static final String HTTP_ERROR = "HTTP_ERROR";
     private static final String TIMEOUT = "TIMEOUT";
+    private static final String CONSISTENCY_RETRY = "_consistency_retry";
     private static final String MISSING_FIELD = "Missing production signal field: ";
     record Signal(String operation, String route, String model, int attempt, String outcome, String batchId) {}
     private final Logger logger = (Logger) LoggerFactory.getLogger(OpenAiLlmStudyPackService.class);
@@ -70,9 +71,14 @@ final class ProductionCallSignals implements AutoCloseable {
         Set<Integer> parseFailures = new HashSet<>();
         Map<String, Integer> lastAttempt = new HashMap<>();
         int sequence = 0;
+        int retrySequence = 0;
         String sequentialGroup = null;
+        Signal parent = null;
+        ArmAssertingInterceptor.CallReceipt parentReceipt = null;
+        int parentRetries = 0;
         for (int index = 0; index < receipts.size(); index++) {
-            MeteringInterceptor.Call call = receipts.get(index).call();
+            ArmAssertingInterceptor.CallReceipt receipt = receipts.get(index);
+            MeteringInterceptor.Call call = receipt.call();
             String batch = call.generationId().startsWith(caseId + "-batch-") ? call.generationId() : null;
             Queue<Signal> matching = batch == null ? sequential : tagged.get(batch);
             Signal signal = matching == null ? null : matching.poll();
@@ -80,8 +86,36 @@ final class ProductionCallSignals implements AutoCloseable {
                     .contains(signal.outcome())) return mismatch();
             String group;
             if (batch == null) {
-                if (signal.attempt() == 1) sequentialGroup = caseId + "-seq-" + ++sequence;
-                group = sequentialGroup;
+                boolean verifiedRetry = parent != null && parentReceipt != null
+                        && signal.operation().endsWith(CONSISTENCY_RETRY)
+                        && signal.operation().equals(parent.operation() + CONSISTENCY_RETRY)
+                        && receipt.questionCount() == 1
+                        && signal.route().equals(parent.route()) && signal.model().equals(parent.model())
+                        && signal.attempt() == parent.attempt()
+                        && SCHEMA_OR_PARSE.equals(parent.outcome())
+                        && parentReceipt.call().status() >= 200 && parentReceipt.call().status() < 300
+                        && parentRetries < parentReceipt.questionCount();
+                if (verifiedRetry) {
+                    group = caseId + "-cretry-" + ++retrySequence;
+                    parentRetries++;
+                } else {
+                    if (signal.attempt() == 1) sequentialGroup = caseId + "-seq-" + ++sequence;
+                    group = sequentialGroup;
+                    parent = signal;
+                    parentReceipt = receipt;
+                    parentRetries = 0;
+                }
+                if (verifiedRetry) {
+                    groupIds.add(group);
+                    attempts.add(signal.attempt());
+                    kinds.add(switch (signal.outcome()) {
+                        case HTTP_ERROR -> AttemptOutcome.Kind.HTTP_ERROR;
+                        case TIMEOUT -> AttemptOutcome.Kind.TIMEOUT;
+                        default -> AttemptOutcome.Kind.OK;
+                    });
+                    if (SCHEMA_OR_PARSE.equals(signal.outcome())) parseFailures.add(index);
+                    continue;
+                }
             } else {
                 group = batch;
             }

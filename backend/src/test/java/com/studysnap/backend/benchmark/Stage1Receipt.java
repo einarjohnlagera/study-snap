@@ -105,7 +105,8 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                         status, attempt.generationId(), rejected ? call.call().errorCode() : null,
                         rejected ? call.call().errorType() : null,
                         rejected ? call.modelRemovedDigest() : null));
-                if (attempt.attempt() == 1)
+                if (attempt.attempt() == 1
+                        && !attempt.generationId().startsWith(outcome.caseArmId() + "-cretry-"))
                     indexedHashes.add(new IndexedHash(attempt.generationId(), index, call.modelRemovedDigest()));
             }
             List<String> bodyHashes = indexedHashes.stream()

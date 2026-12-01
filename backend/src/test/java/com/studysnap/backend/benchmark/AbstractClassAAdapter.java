@@ -107,7 +107,9 @@ abstract class AbstractClassAAdapter implements StageRunner.CaseCall {
             StageRunner.CallResult result) {
         int requested = 0;
         for (int index = 0; index < receipts.size(); index++)
-            if (result.signalAttempts().get(index) == 1) requested += receipts.get(index).questionCount();
+            if (result.signalAttempts().get(index) == 1
+                    && !result.callGroupIds().get(index).startsWith(item.caseId() + "-cretry-"))
+                requested += receipts.get(index).questionCount();
         return requested == item.requestedQuestionCount();
     }
 

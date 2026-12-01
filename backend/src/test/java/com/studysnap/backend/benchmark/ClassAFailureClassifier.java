@@ -2,8 +2,10 @@ package com.studysnap.backend.benchmark;
 
 import com.studysnap.backend.exception.AppException;
 import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Pure case-level attribution from aligned production signals. The caller handles INCONCLUSIVE first.
@@ -12,7 +14,7 @@ import java.util.Map;
  * Long batch 503 with a full fallback recovery) is outside this contract and would be misclassified here.
  * A 400/422 can be HTTP_ERROR only for a structured provider rejection of a manifest-built request:
  * receipt zero on a non-fan-out sequence, or any batch attempt in a fan-out case. A consistency
- * retry may embed earlier model output while opening a new seq group at attempt one, so later
+ * retry embeds earlier model output and its cretry group is never manifest-built, so later
  * sequential group names cannot establish that the request was manifest-built. This permits
  * Teacher, Note Adaptive, single-source Plan Adaptive and Interview at receipt zero, Board direct
  * receipt zero when unrecovered, and Long direct/pool batch calls. Board pool, aborted multi-source
@@ -58,11 +60,23 @@ final class ClassAFailureClassifier {
             return result(UNKNOWN, null, thrownOrNull, List.of(), "ALIGNMENT", deliveredCount, requestedCount);
 
         Map<String, Terminal> latest = new LinkedHashMap<>();
+        Map<String, Integer> latestIndices = new LinkedHashMap<>();
+        int retries = 0;
+        Set<Integer> staleParseIndices = new HashSet<>();
         boolean rejected = false;
         boolean validRejections = true;
         for (int index = 0; index < receipts.size(); index++) {
             MeteringInterceptor.Call call = receipts.get(index).call();
             String group = signals.callGroupIds().get(index);
+            if (group.startsWith(caseId + "-cretry-")) {
+                retries++;
+                for (int prior = index - 1; prior >= 0; prior--) {
+                    String priorGroup = signals.callGroupIds().get(prior);
+                    if (priorGroup.startsWith(caseId + "-batch-")) continue;
+                    staleParseIndices.add(prior);
+                    if (!priorGroup.startsWith(caseId + "-cretry-")) break;
+                }
+            }
             String outcome = switch (signals.signalKinds().get(index)) {
                 case HTTP_ERROR -> HTTP_ERROR;
                 case TIMEOUT -> TIMEOUT;
@@ -70,6 +84,7 @@ final class ClassAFailureClassifier {
                 default -> UNKNOWN;
             };
             latest.put(group, new Terminal(outcome, call.status()));
+            latestIndices.put(group, index);
             if (call.status() == 400 || call.status() == 422) {
                 rejected = true;
                 boolean manifestBuilt = fanOut ? group.startsWith(caseId + "-batch-")
@@ -79,11 +94,17 @@ final class ClassAFailureClassifier {
                         && call.errorCode() != null && manifestBuilt;
             }
         }
+        for (String group : latest.keySet()) {
+            Terminal terminal = latest.get(group);
+            if (staleParseIndices.contains(latestIndices.get(group))
+                    && SCHEMA_OR_PARSE.equals(terminal.outcome()))
+                latest.put(group, new Terminal(SUCCESS, terminal.status()));
+        }
         List<Terminal> terminals = List.copyOf(latest.values());
         if (rejected && (!validRejections || deliveredCount > 0 || !requestCountsMatch))
-            return result(UNKNOWN, null, thrownOrNull, terminals, "REJECTION", deliveredCount, requestedCount);
+            return withRetries(result(UNKNOWN, null, thrownOrNull, terminals, "REJECTION", deliveredCount, requestedCount), retries);
         if (!requestCountsMatch)
-            return result(INPUT_COUNT_MISMATCH, null, thrownOrNull, terminals, "COUNT", deliveredCount, requestedCount);
+            return withRetries(result(INPUT_COUNT_MISMATCH, null, thrownOrNull, terminals, "COUNT", deliveredCount, requestedCount), retries);
 
         boolean http = terminals.stream().anyMatch(t -> HTTP_ERROR.equals(t.outcome()));
         boolean timeout = terminals.stream().anyMatch(t -> TIMEOUT.equals(t.outcome()));
@@ -99,23 +120,44 @@ final class ClassAFailureClassifier {
                 default -> false;
             };
             if (!consistent)
-                return result(UNKNOWN, null, thrownOrNull, terminals, "THROWN", deliveredCount, requestedCount);
+                return withRetries(result(UNKNOWN, null, thrownOrNull, terminals, "THROWN", deliveredCount, requestedCount), retries);
         }
-        if (http) return result(HTTP_ERROR, null, thrownOrNull, terminals, "R1", deliveredCount, requestedCount);
-        if (timeout) return result(TIMEOUT, null, thrownOrNull, terminals, "R2", deliveredCount, requestedCount);
+        if (http) return withRetries(result(HTTP_ERROR, null, thrownOrNull, terminals, "R1", deliveredCount, requestedCount), retries);
+        if (timeout) return withRetries(result(TIMEOUT, null, thrownOrNull, terminals, "R2", deliveredCount, requestedCount), retries);
+        if (retries > 0 && thrownOrNull == null && duplicateDelivered)
+            return withRetries(result(DUPLICATE_DELIVERY, null, null, terminals, "R4", deliveredCount, requestedCount), retries);
+        if (retries > 0 && deliveredCount < requestedCount) {
+            String leg = receipts.getFirst().call().leg();
+            boolean separable = leg != null && (leg.startsWith("TEACHER_QUIZ:")
+                    || leg.startsWith("NOTE_ADAPTIVE:"));
+            boolean bounded = requestedCount - deliveredCount <= retries;
+            boolean cleanTerminal = terminals.stream().allMatch(t -> SUCCESS.equals(t.outcome()));
+            if (!separable || !bounded || (!cleanTerminal && !parse))
+                return withRetries(result(UNKNOWN, null, thrownOrNull, terminals,
+                        "CONSISTENCY_UNSEPARATED", deliveredCount, requestedCount), retries);
+            if (thrownOrNull == null && cleanTerminal)
+                return withRetries(result(SCHEMA_OR_PARSE, null, null, terminals,
+                        "CONSISTENCY", deliveredCount, requestedCount), retries);
+        }
         if (parse && terminals.stream().allMatch(t -> SCHEMA_OR_PARSE.equals(t.outcome())
                 || SUCCESS.equals(t.outcome())))
-            return result(SCHEMA_OR_PARSE, null, thrownOrNull, terminals, "R3", deliveredCount, requestedCount);
+            return withRetries(result(SCHEMA_OR_PARSE, null, thrownOrNull, terminals, "R3", deliveredCount, requestedCount), retries);
         if (terminals.stream().allMatch(t -> SUCCESS.equals(t.outcome()))) {
             if (thrownOrNull != null)
-                return result(UNKNOWN, null, thrownOrNull, terminals, "THROWN", deliveredCount, requestedCount);
+                return withRetries(result(UNKNOWN, null, thrownOrNull, terminals, "THROWN", deliveredCount, requestedCount), retries);
             if (duplicateDelivered)
-                return result(DUPLICATE_DELIVERY, null, null, terminals, "R4", deliveredCount, requestedCount);
+                return withRetries(result(DUPLICATE_DELIVERY, null, null, terminals, "R4", deliveredCount, requestedCount), retries);
             if (deliveredCount < requestedCount)
-                return result(SHORT_DELIVERY, deliveredCount, null, terminals, "R4", deliveredCount, requestedCount);
-            return result(null, null, null, terminals, "SUCCESS", deliveredCount, requestedCount);
+                return withRetries(result(SHORT_DELIVERY, deliveredCount, null, terminals, "R4", deliveredCount, requestedCount), retries);
+            return withRetries(result(null, null, null, terminals, "SUCCESS", deliveredCount, requestedCount), retries);
         }
-        return result(UNKNOWN, null, thrownOrNull, terminals, "R5", deliveredCount, requestedCount);
+        return withRetries(result(UNKNOWN, null, thrownOrNull, terminals, "R5", deliveredCount, requestedCount), retries);
+    }
+
+    private static Classification withRetries(Classification classification, int retries) {
+        if (retries == 0) return classification;
+        return new Classification(classification.failureClass(), classification.deliveredCount(),
+                classification.sourceEvidence() + ";retries=" + retries);
     }
 
     private static Classification result(String failure, Integer count, RuntimeException thrown,

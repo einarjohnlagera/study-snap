@@ -10,11 +10,8 @@ import java.util.Map;
  * "Three consecutive HTTP errors" result-null exemption no longer applies to that case;
  * a stopped ledger makes it INCONCLUSIVE. The runner still ends the path in its finally,
  * and stopRunOnly cannot throw. Stopped cases retain the adapter's failure class.
- * Known pre-existing limit: any consistency retry, even one fully recovered with
- * every requested question delivered, still fails
- * INPUT_COUNT_MISMATCH. The main call is flushed as SCHEMA_OR_PARSE, then the
- * replacement requests minItems=1 in a new attempt-1 sequential group; the base
- * request-count check sums N+1 instead of N and discards both arms' correct output.
+ * Verified consistency replacements use distinct call groups. A recovered replacement
+ * is a first-attempt failure and final success; its retry group does not make retried true.
  */
 record CaseArmOutcome(String caseArmId, List<AttemptOutcome> attempts, boolean firstAttemptClean,
                       boolean finalSuccess, boolean retried, String failureClass, State state,

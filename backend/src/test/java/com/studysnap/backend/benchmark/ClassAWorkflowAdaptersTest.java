@@ -56,6 +56,10 @@ class ClassAWorkflowAdaptersTest {
     private static final String DUPLICATE_DELIVERY = "DUPLICATE_DELIVERY";
     private static final String INPUT_COUNT_MISMATCH = "INPUT_COUNT_MISMATCH";
     private static final String TIMEOUT = "TIMEOUT";
+    private static final String CONSISTENCY_SUFFIX = "_consistency_retry";
+    private static final String RETRY_ONE = "-cretry-1";
+    private static final String RETRY_TWO = "-cretry-2";
+    private static final String RULE_CONSISTENCY = "rule=CONSISTENCY";
     private static final String RULE_R1 = "rule=R1";
     private static final String RULE_R3 = "rule=R3";
     private static final String RULE_REJECTION = "rule=REJECTION";
@@ -655,18 +659,20 @@ class ClassAWorkflowAdaptersTest {
         private final boolean badFirst;
         StubFactory(boolean badFirst) { this.badFirst = badFirst; }
         int status() { return 200; }
+        int status(JsonNode request) { return status(); }
         boolean timeout() { return false; }
+        boolean timeout(int callOrdinal) { return timeout(); }
         @Override public MockClientHttpRequest createRequest(java.net.URI uri, HttpMethod method) {
             return new MockClientHttpRequest(method, uri) {
                 @Override protected org.springframework.http.client.ClientHttpResponse executeInternal() throws IOException {
-                    if (timeout()) throw new java.net.SocketTimeoutException("offline timeout");
+                    if (timeout(forwarded.size() + 1)) throw new java.net.SocketTimeoutException("offline timeout");
                     byte[] body = getBodyAsBytes();
                     assertThat(java.util.Arrays.equals(body,
                             ArmAssertingInterceptor.inFlightRequestBody())).isTrue();
                     forwarded.add(body.clone());
                     JsonNode request = json.readTree(body);
                     String response = badFirst && forwarded.size() == 1 ? first(request) : valid(request);
-                    return new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), status());
+                    return new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), status(request));
                 }
             };
         }
@@ -690,5 +696,234 @@ class ClassAWorkflowAdaptersTest {
             response.putObject("usage").put(INPUT_TOKENS, 100).put(OUTPUT_TOKENS, 100);
             return json.writeValueAsString(response);
         }
+    }
+
+    private class ConsistencyStubFactory extends StubFactory {
+        private final int inconsistentMainItems;
+        private final boolean inconsistentRetry;
+        private final int retryStatus;
+        private final int firstRetryStatus;
+        private final boolean retryTimeout;
+        private final boolean laterValidationFailure;
+
+        ConsistencyStubFactory(int inconsistentMainItems, boolean inconsistentRetry,
+                int retryStatus, int firstRetryStatus, boolean retryTimeout, boolean badFirst) {
+            this(inconsistentMainItems, inconsistentRetry, retryStatus, firstRetryStatus,
+                    retryTimeout, badFirst, false);
+        }
+
+        ConsistencyStubFactory(int inconsistentMainItems, boolean inconsistentRetry,
+                int retryStatus, int firstRetryStatus, boolean retryTimeout, boolean badFirst,
+                boolean laterValidationFailure) {
+            super(badFirst);
+            this.inconsistentMainItems = inconsistentMainItems;
+            this.inconsistentRetry = inconsistentRetry;
+            this.retryStatus = retryStatus;
+            this.firstRetryStatus = firstRetryStatus;
+            this.retryTimeout = retryTimeout;
+            this.laterValidationFailure = laterValidationFailure;
+        }
+
+        private boolean retry(JsonNode request) {
+            return request.path("text").path("format").path("name")
+                    .asText().endsWith(CONSISTENCY_SUFFIX);
+        }
+
+        @Override int status(JsonNode request) {
+            if (!retry(request)) return 200;
+            return firstRetryStatus != 200 && forwarded.size() == 2 ? firstRetryStatus : retryStatus;
+        }
+
+        @Override boolean timeout(int callOrdinal) { return retryTimeout && callOrdinal == 2; }
+
+        @Override String valid(JsonNode request) throws IOException {
+            if (retry(request) && status(request) >= 400) return ERROR_ENVELOPE;
+            ObjectNode response = (ObjectNode) json.readTree(super.valid(request));
+            ObjectNode payload = (ObjectNode) json.readTree(response.path(OUTPUT_TEXT).asText());
+            ArrayNode questions = (ArrayNode) payload.path(QUESTIONS);
+            int bad = retry(request) ? inconsistentRetry ? 1 : 0
+                    : laterValidationFailure && forwarded.size() > 2 ? 0 : inconsistentMainItems;
+            for (int index = 0; index < bad; index++) {
+                ObjectNode question = (ObjectNode) questions.get(index);
+                question.putArray("choices").add("12 cm").add("15 cm").add("18 cm").add("21 cm");
+                question.put("answer", "A");
+                question.put("explanation", "The length is 15 cm.");
+            }
+            if (laterValidationFailure && !retry(request) && forwarded.size() == 1)
+                ((ObjectNode) questions.get(1)).put("answer", "Z");
+            response.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+            return json.writeValueAsString(response);
+        }
+    }
+
+    private ConsistencyStubFactory consistency(int badMain, boolean badRetry) {
+        return new ConsistencyStubFactory(badMain, badRetry, 200, 200, false, false);
+    }
+
+    /** Recovered Teacher and Note replacement: COMPLETE; firstAttemptClean=false, retried=false,
+     * finalSuccess=true, null class and evidence. */
+    @Test void recoveredConsistencyReplacementKeepsCompleteAndDistinctGroup() throws Exception {
+        for (var workflow : List.of(ClassACaseManifest.Workflow.TEACHER_QUIZ,
+                ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            AbstractClassAAdapter adapter = adapter(caseFor(workflow, 1));
+            CaseArmOutcome outcome = run(adapter, consistency(1, false));
+            assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+            assertThat(outcome.firstAttemptClean()).isFalse();
+            assertThat(outcome.retried()).isFalse();
+            assertThat(outcome.finalSuccess()).isTrue();
+            assertThat(outcome.failureClass()).isNull();
+            assertThat(outcome.failureEvidence()).isNull();
+            assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                    .containsExactly(adapter.id() + "-seq-1", adapter.id() + RETRY_ONE);
+        }
+    }
+
+    /** Two recovered Teacher/Note replacements: COMPLETE, two cretry groups, no seq-counter advance. */
+    @Test void twoConsistencyReplacementsStaySeparateAndComplete() throws Exception {
+        for (var workflow : List.of(ClassACaseManifest.Workflow.TEACHER_QUIZ,
+                ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            AbstractClassAAdapter adapter = adapter(caseFor(workflow, 1));
+            CaseArmOutcome outcome = run(adapter, consistency(2, false));
+            assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+            assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                    .containsExactly(adapter.id() + "-seq-1", adapter.id() + RETRY_ONE, adapter.id() + RETRY_TWO);
+            assertThat(outcome.attempts()).extracting(AttemptOutcome::attempt).containsExactly(1, 1, 1);
+        }
+    }
+
+    /** Omitted Teacher/Note/Plan replacement: FAILED SCHEMA_OR_PARSE CONSISTENCY, retries=1,
+     * delivered=9/10 or 4/5 in evidence; CaseArmOutcome count remains null. */
+    @Test void omittedReplacementIsBoundedConsistencyFailure() throws Exception {
+        for (var workflow : List.of(ClassACaseManifest.Workflow.TEACHER_QUIZ,
+                ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            AbstractClassAAdapter adapter = adapter(caseFor(workflow, 1));
+            CaseArmOutcome outcome = run(adapter, consistency(1, true));
+            assertFailure(outcome, SCHEMA_OR_PARSE, RULE_CONSISTENCY, "retries=1",
+                    workflow == ClassACaseManifest.Workflow.TEACHER_QUIZ ? "delivered=9/10" : "delivered=4/5");
+            assertThat(outcome.deliveredQuestionCount()).isNull();
+        }
+    }
+
+    /** Release-session audit change (advisor): PLAN_ADAPTIVE is NOT separable. Its collection path dedups silently
+     *  per source (`QuickReviewAdaptivePracticeService` about 505 to 525, no throw), so a recovered retry plus one
+     *  silent dedup loss would look like a consistency omission (shortfall 1 <= k). It stays UNKNOWN. */
+    @Test void planAdaptiveOmissionIsUnseparatedBecauseItsCollectionPathDedupsSilently() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 1)),
+                consistency(1, true));
+        assertFailure(outcome, "UNKNOWN", "rule=CONSISTENCY_UNSEPARATED", "retries=1", "delivered=4/5");
+    }
+
+    /** Retry 503 is FAILED HTTP_ERROR R1 with retries=1; a later retry can still be verified. */
+    @Test void operationalRetryKeepsHttpClassAndLaterRetryRecognition() throws Exception {
+        AbstractClassAAdapter one = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        CaseArmOutcome failed = run(one, new ConsistencyStubFactory(1, false, 503, 200, false, false));
+        assertFailure(failed, HTTP_ERROR, RULE_R1, "retries=1");
+        AbstractClassAAdapter two = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        CaseArmOutcome recovered = run(two, new ConsistencyStubFactory(2, false, 200, 503, false, false));
+        assertFailure(recovered, HTTP_ERROR, RULE_R1, "retries=2");
+        assertThat(recovered.attempts()).extracting(AttemptOutcome::generationId)
+                .containsExactly(two.id() + "-seq-1", two.id() + RETRY_ONE, two.id() + RETRY_TWO);
+    }
+
+    /** Retry timeout is FAILED TIMEOUT with retries=1. */
+    @Test void timedOutReplacementKeepsTimeoutClass() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new ConsistencyStubFactory(1, false, 200, 200, true, false));
+        assertFailure(outcome, TIMEOUT, "retries=1");
+    }
+
+    /** Retry 400/422 is FAILED UNKNOWN REJECTION with retries=1. */
+    @Test void replacementRejectionsAreNeverManifestBuilt() throws Exception {
+        for (int status : List.of(400, 422)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                    new ConsistencyStubFactory(1, false, status, 200, false, false));
+            assertFailure(outcome, UNKNOWN, RULE_REJECTION, "retries=1");
+        }
+    }
+
+    /** Wrapper attempt two replacement aligns without INCONCLUSIVE and keeps a cretry group. */
+    @Test void wrapperAttemptTwoConsistencyReplacementAligns() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        CaseArmOutcome outcome = run(adapter,
+                new ConsistencyStubFactory(1, false, 200, 200, false, true));
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                .containsExactly(adapter.id() + "-seq-1", adapter.id() + "-seq-1", adapter.id() + RETRY_ONE);
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::attempt).containsExactly(1, 2, 2);
+    }
+
+    /** Wrapper attempt two omission is FAILED SCHEMA_OR_PARSE CONSISTENCY with retries=1
+     * and delivered=9/10; its replacement keeps logged attempt 2 in a cretry group. */
+    @Test void wrapperAttemptTwoOmissionKeepsConsistencyFailure() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        CaseArmOutcome outcome = run(adapter,
+                new ConsistencyStubFactory(1, true, 200, 200, false, true));
+        assertFailure(outcome, SCHEMA_OR_PARSE, RULE_CONSISTENCY, "retries=1", "delivered=9/10");
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                .containsExactly(adapter.id() + "-seq-1", adapter.id() + "-seq-1", adapter.id() + RETRY_ONE);
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::attempt).containsExactly(1, 2, 2);
+    }
+
+    /** Form 1 replacement followed by later validation failure then wrapper attempt 2:
+     * COMPLETE, no seq counter advance and no parent-attempt advance from the replacement. */
+    @Test void earlierReplacementDoesNotAdvanceLaterWrapperAttempt() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        CaseArmOutcome outcome = run(adapter,
+                new ConsistencyStubFactory(1, false, 200, 200, false, false, true));
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                .containsExactly(adapter.id() + "-seq-1", adapter.id() + RETRY_ONE, adapter.id() + "-seq-1");
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::attempt).containsExactly(1, 1, 2);
+    }
+
+    /** A replacement in source one does not consume the seq number of source two. */
+    @Test void replacementDoesNotAdvanceNextSequentialSourceNumber() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 2));
+        CaseArmOutcome outcome = run(adapter, new ConsistencyStubFactory(1, false, 200, 200, false, false) {
+            @Override String valid(JsonNode request) throws IOException {
+                String response = super.valid(request);
+                if (forwarded.size() <= 2 || request.path("text").path("format")
+                        .path("name").asText().endsWith(CONSISTENCY_SUFFIX)) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                ObjectNode question = (ObjectNode) payload.path(QUESTIONS).get(0);
+                question.putArray("choices").add("Correct").add("Wrong B").add("Wrong C").add("Wrong D");
+                question.put("explanation", "Correct is supported by the synthetic note.");
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        });
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                .containsExactly(adapter.id() + "-seq-1", adapter.id() + RETRY_ONE, adapter.id() + "-seq-2");
+    }
+
+    /** Interview omission throws INVALID_INTERVIEW_PRACTICE_REQUEST, hence FAILED UNKNOWN THROWN. */
+    @Test void interviewOmissionRemainsThrownUnknown() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 1)),
+                consistency(1, true));
+        assertFailure(outcome, UNKNOWN, "rule=THROWN", "retries=1");
+    }
+
+    /** Board direct tolerates 11 of 12, so an omitted replacement is FAILED UNKNOWN
+     * CONSISTENCY_UNSEPARATED with its actual delivered count in evidence. */
+    @Test void boardDirectOmissionIsUnseparated() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 1)),
+                consistency(1, true));
+        assertFailure(outcome, UNKNOWN, "rule=CONSISTENCY_UNSEPARATED", "retries=1", "delivered=11/12");
+    }
+
+    /** An unrelated second attempt-one parent is a real extra request and still mismatches. */
+    @Test void unsuffixedExtraAttemptOneStillFailsCountRule() {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        String id = adapter.id();
+        var call = new MeteringInterceptor.Call(id + "-worker-1", adapter.cellId(), 1, 1, 200,
+                null, 0, List.of(), 0, true, 0, 0, 0,
+                BigDecimal.ZERO, BigDecimal.ZERO, null, false);
+        var receipt = new ArmAssertingInterceptor.CallReceipt(call, 10, "digest");
+        var result = new StageRunner.CallResult(false, Set.of(), null,
+                List.of(id + "-seq-1", id + "-seq-2"), Set.of(),
+                List.of(AttemptOutcome.Kind.OK, AttemptOutcome.Kind.OK), List.of(1, 1));
+        assertThat(adapter.requestCountsMatch(List.of(receipt, receipt), result)).isFalse();
     }
 }

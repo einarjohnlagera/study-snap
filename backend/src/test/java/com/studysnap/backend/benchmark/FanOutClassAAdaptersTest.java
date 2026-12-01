@@ -44,6 +44,7 @@ class FanOutClassAAdaptersTest {
     private static final String BATCH_ONE = "-batch-1";
     private static final String BATCH_TWO = "-batch-2";
     private static final String SEQUENTIAL_ONE = "-seq-1";
+    private static final String CONSISTENCY_SUFFIX = "_consistency_retry";
     private static final BigDecimal PRICE = BigDecimal.ONE;
     private final ObjectMapper json = new ObjectMapper();
     @TempDir Path tempDir;
@@ -222,6 +223,43 @@ class FanOutClassAAdaptersTest {
         assertThat(outcome.attempts().getLast().generationId()).isEqualTo(adapter.id() + SEQUENTIAL_ONE);
     }
 
+    /** Board pool recovered replacement is COMPLETE; an omitted replacement yields UNKNOWN
+     * CONSISTENCY_UNSEPARATED with delivered=0/24 and retries=1. */
+    @Test void boardPoolConsistencyReplacementAndOmission() throws Exception {
+        for (boolean omit : List.of(false, true)) {
+            AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 2);
+            CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+                @Override String valid(JsonNode body, int call) throws IOException {
+                    String response = super.valid(body, call);
+                    String name = body.path("text").path("format").path("name").asText();
+                    int count = body.path("text").path("format").path("schema")
+                            .path("properties").path(QUESTIONS).path("minItems").asInt();
+                    if (count != 12 && !(omit && name.endsWith(CONSISTENCY_SUFFIX))) return response;
+                    if (count == 12 && call != 1) return response;
+                    ObjectNode envelope = (ObjectNode) json.readTree(response);
+                    ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                    ObjectNode question = (ObjectNode) payload.path(QUESTIONS).get(0);
+                    question.putArray("choices").add("12 cm").add("15 cm").add("18 cm").add("21 cm");
+                    question.put("answer", "A");
+                    question.put("explanation", "The length is 15 cm.");
+                    envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                    return json.writeValueAsString(envelope);
+                }
+            });
+            assertThat(outcome.attempts()).extracting(AttemptOutcome::generationId)
+                    .contains(adapter.id() + "-cretry-1");
+            if (omit) {
+                assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+                assertThat(outcome.failureClass()).isEqualTo("UNKNOWN");
+                assertThat(outcome.failureEvidence())
+                        .contains("rule=CONSISTENCY_UNSEPARATED", "retries=1", "delivered=0/24");
+            } else {
+                assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+                assertThat(outcome.failureClass()).isNull();
+            }
+        }
+    }
+
     private CaseArmOutcome run(AbstractClassAAdapter adapter, StubFactory transport) throws Exception {
         StageRunner.RunInput input = new StageRunner.RunInput(MODEL, KEY, StageCapLedger.Stage.STAGE_1,
                 Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN),
@@ -297,7 +335,7 @@ class FanOutClassAAdaptersTest {
 
         private String broken() { return "{\"output_text\":\"broken\",\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}"; }
 
-        private String valid(JsonNode body, int call) throws IOException {
+        String valid(JsonNode body, int call) throws IOException {
             int count = body.path("text").path("format").path("schema").path("properties")
                     .path(QUESTIONS).path("minItems").asInt();
             ObjectNode payload = json.createObjectNode();
