@@ -42,6 +42,38 @@ class ProductionCallSignalsBatchTest {
         }
     }
 
+    @Test void batchTaggedConsistencySuffixStillMismatches() {
+        try (var signals = new ProductionCallSignals()) {
+            emit(CASE_ID + BATCH_ONE, "SCHEMA_OR_PARSE");
+            MDC.put(BatchTaggingExecutor.MDC_KEY, CASE_ID + BATCH_ONE);
+            try {
+                LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(
+                        "action=llm_call operation=note_lib_long_exam_consistency_retry "
+                                + "route=INTERACTIVE_QUIZ model=gpt-6-luna attempt=1 outcome=SUCCESS");
+            } finally {
+                MDC.remove(BatchTaggingExecutor.MDC_KEY);
+            }
+            var result = signals.result(CASE_ID, true, null,
+                    List.of(receipt(CASE_ID + BATCH_ONE), receipt(CASE_ID + BATCH_ONE)));
+            assertThat(result.failureClass()).isEqualTo(ProductionCallSignals.SIGNAL_MISMATCH);
+        }
+    }
+
+    @Test void unbatchedLongFallbackReplacementUsesConsistencyGroup() {
+        try (var signals = new ProductionCallSignals()) {
+            emit(CASE_ID + BATCH_ONE, SUCCESS);
+            LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(PREFIX + "SCHEMA_OR_PARSE");
+            LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(
+                    "action=llm_call operation=note_lib_long_exam_consistency_retry "
+                            + "route=INTERACTIVE_QUIZ model=gpt-6-luna attempt=1 outcome=SUCCESS");
+            var result = signals.result(CASE_ID, true, null, List.of(
+                    receipt(CASE_ID + BATCH_ONE), receipt(CASE_ID + "-worker-1"),
+                    receipt(CASE_ID + "-worker-1", 1)));
+            assertThat(result.callGroupIds()).containsExactly(
+                    CASE_ID + BATCH_ONE, CASE_ID + "-seq-1", CASE_ID + "-cretry-1");
+        }
+    }
+
     private static void emit(String batch, String outcome) {
         MDC.put(BatchTaggingExecutor.MDC_KEY, batch);
         try { LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(PREFIX + outcome); }
@@ -49,8 +81,12 @@ class ProductionCallSignalsBatchTest {
     }
 
     private static ArmAssertingInterceptor.CallReceipt receipt(String generationId) {
+        return receipt(generationId, 10);
+    }
+
+    private static ArmAssertingInterceptor.CallReceipt receipt(String generationId, int count) {
         var call = new MeteringInterceptor.Call(generationId, "LONG_EXAM:synthetic", 1, 1, 200,
                 null, 0, List.of(), 0, true, 0, 0, 0, BigDecimal.ZERO, BigDecimal.ZERO, null, false);
-        return new ArmAssertingInterceptor.CallReceipt(call, 10, "digest");
+        return new ArmAssertingInterceptor.CallReceipt(call, count, "digest");
     }
 }

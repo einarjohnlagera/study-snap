@@ -24,7 +24,8 @@ final class BoardExamPoolAdapter extends AbstractClassAAdapter {
         if (item.requestedQuestionCount() != harness().properties.getPricing().getBoardExamPoolSize()) return false;
         int firstAttempts = 0;
         for (int index = 0; index < receipts.size(); index++) {
-            if (result.signalAttempts().get(index) != 1) continue;
+            if (result.signalAttempts().get(index) != 1
+                    || result.callGroupIds().get(index).startsWith(item.caseId() + "-cretry-")) continue;
             firstAttempts++;
             if (receipts.get(index).questionCount() != 12) return false;
         }

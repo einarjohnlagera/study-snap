@@ -128,6 +128,50 @@ class Stage1ReceiptTest {
                 .isEqualTo(Stage1Receipt.Comparison.INCONCLUSIVE);
     }
 
+    @Test void retryBodiesStayInCallsButOutOfFrozenAttemptOneHashes() {
+        Stage1Receipt noRetry = syntheticRetryReceipt(false, "original");
+        Stage1Receipt retried = syntheticRetryReceipt(true, "rejected answer A");
+        Stage1Receipt recheck = syntheticRetryReceipt(true, "different rejected answer B");
+        assertThat(retried.cases().getFirst().attempt1BodyHashes())
+                .isEqualTo(noRetry.cases().getFirst().attempt1BodyHashes());
+        assertThat(retried.cases().getFirst().llmCalls()).extracting(Stage1Receipt.Signal::groupId)
+                .containsExactly(CASE + "-seq-1", CASE + "-cretry-1", CASE + "-cretry-2");
+        assertThat(Stage1Receipt.compare(retried, recheck).getFirst().result())
+                .isEqualTo(Stage1Receipt.Comparison.MATCH);
+    }
+
+    private Stage1Receipt syntheticRetryReceipt(boolean retries, String retryBody) {
+        List<ArmAssertingInterceptor.CallReceipt> calls = new java.util.ArrayList<>();
+        List<AttemptOutcome> attempts = new java.util.ArrayList<>();
+        calls.add(syntheticCall(CASE + "-seq-1", "frozen-main"));
+        attempts.add(new AttemptOutcome(CASE + "-seq-1", 1, AttemptOutcome.Kind.OK, true,
+                BigDecimal.ONE, BigDecimal.ONE));
+        if (retries) {
+            for (int index = 1; index <= 2; index++) {
+                String group = CASE + "-cretry-" + index;
+                calls.add(syntheticCall(group, retryBody + index));
+                attempts.add(new AttemptOutcome(group, 1, AttemptOutcome.Kind.OK, index == 1,
+                        BigDecimal.ONE, BigDecimal.ONE));
+            }
+        }
+        var outcome = CaseArmOutcome.classify(CASE, attempts, true, false, null);
+        var run = new StageRunner.RunSummary(List.of(outcome),
+                new StageCapLedger(Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN)),
+                Map.of(CASE, calls));
+        var freeze = new FreezeRecord(HEAD, HASH, HASH, Map.of(), Map.of(), Map.of(), Map.of(),
+                java.time.LocalDate.of(2026, 11, 14));
+        return Stage1Receipt.fromRun(FreezeGuard.dryEvidence(freeze, FREEZE, HEAD), BASELINE_MINI,
+                MINI, StageCapLedger.Stage.STAGE_1, Instant.now(), CASE_SET,
+                Map.of(CASE, HASH), Map.of(CASE, WORKFLOW), run);
+    }
+
+    private ArmAssertingInterceptor.CallReceipt syntheticCall(String group, String body) {
+        var call = new MeteringInterceptor.Call(group, WORKFLOW + ":synthetic", 1, 1, 200,
+                null, 0, List.of(), 0, true, 1, 1, 0, BigDecimal.ONE, BigDecimal.ONE, null, false);
+        return new ArmAssertingInterceptor.CallReceipt(call, 1, HASH,
+                ArmAssertingInterceptor.digest(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
     @Test void lunaNeedsCompleteMatchingBaselineCoverage() {
         Stage1Receipt baseline = receipt(BASELINE_MINI, MINI, HASH);
         var freeze = new FreezeRecord(HEAD, HASH, HASH, Map.of(), Map.of(),

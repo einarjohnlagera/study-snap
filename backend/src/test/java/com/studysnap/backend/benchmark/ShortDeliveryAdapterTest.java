@@ -149,7 +149,8 @@ class ShortDeliveryAdapterTest {
 
     /** Release-session audit addition: a survivor of the mutant "ignore requestCountsMatch in the COMPLETE gate".
      *  EVERY requested question delivered with no exception and a request-count mismatch (the shape of a fully
-     *  recovered consistency retry) stays FAILED INPUT_COUNT_MISMATCH, never COMPLETE (owner-recorded known limit). */
+     *  request-count mismatch not explained by a recognised consistency retry stays FAILED
+     *  INPUT_COUNT_MISMATCH, never COMPLETE. */
     @Test void fullyDeliveredCaseWithRequestCountMismatchStaysFailedInputCountMismatch() throws Exception {
         CaseArmOutcome outcome = run(questions(REQUESTED), false, false, true).outcomes().getFirst();
         assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
