@@ -141,10 +141,21 @@ class ShortDeliveryAdapterTest {
         assertThat(mismatched.deliveredQuestionCount()).isNull();
         assertThat(lastCallResult.deliveredQuestionCount()).isNull();
         CaseArmOutcome exception = run(List.of(), true, false).outcomes().getFirst();
-        assertThat(exception.failureClass()).isEqualTo("SyntheticOperationFailure");
+        assertThat(exception.failureClass()).isEqualTo("UNKNOWN");
         assertThat(exception.deliveredQuestionCount()).isNull();
         assertThat(lastCallResult.deliveredQuestionCount()).isNull();
         assertThat(AbstractClassAAdapter.structuralFailure(questions(REQUESTED), REQUESTED)).isNull();
+    }
+
+    /** Release-session audit addition: a survivor of the mutant "ignore requestCountsMatch in the COMPLETE gate".
+     *  EVERY requested question delivered with no exception and a request-count mismatch (the shape of a fully
+     *  recovered consistency retry) stays FAILED INPUT_COUNT_MISMATCH, never COMPLETE (owner-recorded known limit). */
+    @Test void fullyDeliveredCaseWithRequestCountMismatchStaysFailedInputCountMismatch() throws Exception {
+        CaseArmOutcome outcome = run(questions(REQUESTED), false, false, true).outcomes().getFirst();
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertThat(outcome.failureClass()).isEqualTo("INPUT_COUNT_MISMATCH");
+        assertThat(outcome.deliveredQuestionCount()).isNull();
+        assertThat(outcome.failureEvidence()).contains("rule=ZERO");
     }
 
     @Test void stoppedLedgerDropsCountBeforeReceiptConstruction() throws Exception {

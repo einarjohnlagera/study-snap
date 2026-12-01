@@ -13,17 +13,23 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.client.ClientHttpRequestFactory;
 import org.springframework.mock.http.client.MockClientHttpRequest;
 import org.springframework.mock.http.client.MockClientHttpResponse;
+import org.slf4j.LoggerFactory;
+import com.studysnap.backend.service.impl.OpenAiLlmStudyPackService;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
@@ -44,6 +50,30 @@ class ClassAWorkflowAdaptersTest {
     private static final String QUESTIONS = "questions";
     private static final String MEMBRANE = "Membrane";
     private static final String BIOLOGY = "Biology";
+    private static final String HTTP_ERROR = "HTTP_ERROR";
+    private static final String UNKNOWN = "UNKNOWN";
+    private static final String SHORT_DELIVERY = "SHORT_DELIVERY";
+    private static final String DUPLICATE_DELIVERY = "DUPLICATE_DELIVERY";
+    private static final String INPUT_COUNT_MISMATCH = "INPUT_COUNT_MISMATCH";
+    private static final String TIMEOUT = "TIMEOUT";
+    private static final String RULE_R1 = "rule=R1";
+    private static final String RULE_R3 = "rule=R3";
+    private static final String RULE_REJECTION = "rule=REJECTION";
+    private static final String RULE_ZERO = "rule=ZERO";
+    private static final String THROWN_NONE = "thrown=none";
+    private static final String TERMINAL_HTTP_400 = "terminals=HTTP_ERROR:400";
+    private static final String TERMINAL_PARSE_200 = "terminals=SCHEMA_OR_PARSE:200";
+    private static final String TERMINALS_NONE = "terminals=none";
+    private static final String CODE_UNAVAILABLE = "code=LLM_UNAVAILABLE";
+    private static final String CODE_INVALID_OUTPUT = "code=LLM_INVALID_OUTPUT";
+    private static final String ZERO_OF_FIVE = "delivered=0/5";
+    private static final String THROWN_WIRING = "thrown=SyntheticWiringFailure";
+    private static final String TRANSPORT_ASSERTION = "synthetic transport assertion";
+    private static final String ERROR_ENVELOPE = "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_json_schema\",\"message\":\"synthetic\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}";
+    private static final String TRANSIENT_ERROR_ENVELOPE = "{\"error\":{\"type\":\"server_error\",\"code\":\"backend_unavailable\",\"message\":\"synthetic\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}";
+    private static final String RATE_LIMIT_ERROR_ENVELOPE = "{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"synthetic\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}";
+    private static final String BLANK_BODY = "";
+    private static final String MALFORMED_LOG = "action=llm_call malformed";
     private static final BigDecimal PRICE = BigDecimal.ONE;
     private final ObjectMapper json = new ObjectMapper();
     @TempDir Path tempDir;
@@ -162,7 +192,7 @@ class ClassAWorkflowAdaptersTest {
                 base.quantitative(), base.sources(), 7, base.difficulty(), base.reserve());
         CaseArmOutcome outcome = run(adapter(wrong), new StubFactory(false));
         assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
-        assertThat(outcome.failureClass()).isEqualTo("INPUT_COUNT_MISMATCH");
+        assertThat(outcome.failureClass()).isEqualTo(INPUT_COUNT_MISMATCH);
     }
 
     @Test void boardExamTwoSourcesMakeTwoProductionCalls() throws Exception {
@@ -199,7 +229,7 @@ class ClassAWorkflowAdaptersTest {
         };
         CaseArmOutcome outcome = run(adapter, transport);
         assertThat(adapter.signals()).extracting(ProductionCallSignals.Signal::outcome)
-                .containsExactly("HTTP_ERROR");
+                .containsExactly(HTTP_ERROR);
         assertThat(outcome.attempts()).extracting(AttemptOutcome::kind)
                 .containsExactly(AttemptOutcome.Kind.HTTP_ERROR);
         assertThat(outcome.finalSuccess()).isFalse();
@@ -212,7 +242,7 @@ class ClassAWorkflowAdaptersTest {
         };
         CaseArmOutcome outcome = run(adapter, transport);
         assertThat(adapter.signals()).extracting(ProductionCallSignals.Signal::outcome)
-                .containsExactly("TIMEOUT");
+                .containsExactly(TIMEOUT);
         assertThat(outcome.attempts()).extracting(AttemptOutcome::kind)
                 .containsExactly(AttemptOutcome.Kind.TIMEOUT);
         assertThat(outcome.finalSuccess()).isFalse();
@@ -238,6 +268,346 @@ class ClassAWorkflowAdaptersTest {
                 .containsExactly(SCHEMA_OR_PARSE, SUCCESS);
         assertThat(outcome.firstAttemptClean()).isFalse();
         assertThat(outcome.finalSuccess()).isTrue();
+    }
+
+    /** Expected classes: 503/429 and enveloped 400/422 are HTTP_ERROR; bare 400/422
+     * are UNKNOWN; socket timeout is TIMEOUT; status-zero connect failure is HTTP_ERROR;
+     * invalid output is SCHEMA_OR_PARSE; duplicate Teacher output is UNKNOWN while
+     * swallowed Note duplicates are SHORT_DELIVERY(0); a pre-call throw is UNKNOWN.
+     * A blank 2xx response stops the ledger but keeps Teacher UNKNOWN or Note
+     * SCHEMA_OR_PARSE. Teacher propagates LLM exceptions; Note Adaptive swallows them.
+     * Every classifier-called failure carries content-free evidence in the outcome. */
+    @Test void teacherAndNote503AreOperationalWithDifferentThrownEvidence() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override int status() { return 503; }
+                @Override String valid(JsonNode body) { return TRANSIENT_ERROR_ENVELOPE; }
+            });
+            assertFailure(outcome, HTTP_ERROR, "terminals=HTTP_ERROR:503", RULE_R1,
+                    workflow == ClassACaseManifest.Workflow.TEACHER_QUIZ
+                            ? "thrown=AppException;code=LLM_REQUEST_FAILED" : THROWN_NONE);
+        }
+    }
+
+    @Test void teacher429IsOperational() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false) {
+                    @Override int status() { return 429; }
+                    @Override String valid(JsonNode body) { return RATE_LIMIT_ERROR_ENVELOPE; }
+                });
+        assertFailure(outcome, HTTP_ERROR, "terminals=HTTP_ERROR:429", RULE_R1);
+    }
+
+    @Test void enveloped400IsOperationalForTeacherAndNote() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            AbstractClassAAdapter adapter = adapter(caseFor(workflow, 1));
+            CaseArmOutcome outcome = run(adapter, new StubFactory(false) {
+                @Override int status() { return 400; }
+                @Override String valid(JsonNode body) { return ERROR_ENVELOPE; }
+            });
+            assertThat(adapter.signals()).as("aligned signals for " + workflow).hasSize(1);
+            assertFailure(outcome, HTTP_ERROR, TERMINAL_HTTP_400, RULE_R1);
+        }
+    }
+
+    @Test void bare400And422RemainUnknownButEnveloped422IsOperational() throws Exception {
+        for (int status : List.of(400, 422)) {
+            CaseArmOutcome bare = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                    new StubFactory(false) {
+                        @Override int status() { return status; }
+                        @Override String valid(JsonNode body) { return "<html>synthetic rejection</html>"; }
+                    });
+            assertFailure(bare, UNKNOWN, "terminals=HTTP_ERROR:" + status, RULE_REJECTION);
+        }
+        CaseArmOutcome empty = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false) {
+                    @Override int status() { return 400; }
+                    @Override String valid(JsonNode body) { return BLANK_BODY; }
+                });
+        assertFailure(empty, UNKNOWN, TERMINAL_HTTP_400, RULE_REJECTION);
+        CaseArmOutcome enveloped = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false) {
+                    @Override int status() { return 422; }
+                    @Override String valid(JsonNode body) { return ERROR_ENVELOPE; }
+                });
+        assertFailure(enveloped, HTTP_ERROR, "terminals=HTTP_ERROR:422", RULE_R1);
+    }
+
+    @Test void teacherSocketTimeoutAndConnectFailureHaveDistinctClasses() throws Exception {
+        CaseArmOutcome timeout = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false) { @Override boolean timeout() { return true; } });
+        assertFailure(timeout, TIMEOUT, CODE_UNAVAILABLE, "terminals=TIMEOUT:0", "rule=R2");
+        CaseArmOutcome connect = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false) {
+                    @Override public MockClientHttpRequest createRequest(java.net.URI uri, HttpMethod method) {
+                        return new MockClientHttpRequest(method, uri) {
+                            @Override protected org.springframework.http.client.ClientHttpResponse executeInternal()
+                                    throws IOException {
+                                throw new java.net.ConnectException("offline connection refused");
+                            }
+                        };
+                    }
+                });
+        assertFailure(connect, HTTP_ERROR, CODE_UNAVAILABLE, "terminals=HTTP_ERROR:0", RULE_R1);
+    }
+
+    @Test void emptyOutputAndTruncatedTextAreParseFailures() throws Exception {
+        for (String response : List.of(
+                "{\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}",
+                "{\"output_text\":\"{\\\"questions\\\":[\",\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}")) {
+            CaseArmOutcome teacher = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                    new StubFactory(false) { @Override String valid(JsonNode body) { return response; } });
+            assertFailure(teacher, SCHEMA_OR_PARSE, CODE_INVALID_OUTPUT,
+                    TERMINAL_PARSE_200, RULE_R3);
+            CaseArmOutcome note = run(adapter(caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1)),
+                    new StubFactory(false) { @Override String valid(JsonNode body) { return response; } });
+            assertFailure(note, SCHEMA_OR_PARSE, THROWN_NONE, RULE_R3);
+        }
+    }
+
+    @Test void duplicatesAreUnknownForTeacherAndShortForNote() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override String valid(JsonNode body) throws IOException {
+                    JsonNode response = json.readTree(super.valid(body));
+                    ObjectNode payload = (ObjectNode) json.readTree(response.path(OUTPUT_TEXT).asText());
+                    ArrayNode questions = (ArrayNode) payload.path(QUESTIONS);
+                    for (int index = 1; index < questions.size(); index++) questions.set(index, questions.get(0).deepCopy());
+                    ((ObjectNode) response).put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                    return json.writeValueAsString(response);
+                }
+            });
+            if (workflow == ClassACaseManifest.Workflow.TEACHER_QUIZ)
+                assertFailure(outcome, UNKNOWN, "thrown=GeneratedQuizGenerationFailedException", "rule=THROWN");
+            else {
+                assertFailure(outcome, SHORT_DELIVERY, THROWN_NONE, "rule=R4", ZERO_OF_FIVE);
+                assertThat(outcome.deliveredQuestionCount()).isZero();
+            }
+        }
+        // Production handles duplicate Teacher output before returning; this injected
+        // delivery checks the shared adapter's separate duplicate flag with SUCCESS signals.
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1);
+        AbstractClassAAdapter injected = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                List<com.studysnap.backend.dto.QuizItem> questions =
+                        new ArrayList<>(new TeacherQuizAdapter(item).invoke(harness));
+                questions.set(1, questions.getFirst());
+                return questions;
+            }
+        };
+        CaseArmOutcome direct = run(injected, new StubFactory(false));
+        assertFailure(direct, DUPLICATE_DELIVERY, THROWN_NONE, "terminals=SUCCESS:200", "rule=R4");
+    }
+
+    @Test void modelReturningOneFewerQuestionIsParseFailure() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override String valid(JsonNode body) throws IOException {
+                    JsonNode response = json.readTree(super.valid(body));
+                    ObjectNode payload = (ObjectNode) json.readTree(response.path(OUTPUT_TEXT).asText());
+                    ArrayNode questions = (ArrayNode) payload.path(QUESTIONS);
+                    questions.remove(questions.size() - 1);
+                    ((ObjectNode) response).put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                    return json.writeValueAsString(response);
+                }
+            });
+            assertFailure(outcome, SCHEMA_OR_PARSE, TERMINAL_PARSE_200, RULE_R3);
+        }
+    }
+
+    @Test void commentaryOnBothAttemptsIsParseFailure() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false) {
+                    @Override String valid(JsonNode body) throws IOException {
+                        String answer = json.readTree(super.valid(body)).path(OUTPUT_TEXT).asText();
+                        return json.writeValueAsString(twoItemEnvelope(COMMENTARY, answer));
+                    }
+                });
+        assertFailure(outcome, SCHEMA_OR_PARSE, CODE_INVALID_OUTPUT,
+                TERMINAL_PARSE_200, RULE_R3);
+        assertThat(outcome.attempts()).hasSize(2);
+    }
+
+    @Test void deliveredCountMismatchStaysInputMismatchAndEnvelopedRejectionWithMismatchIsUnknown()
+            throws Exception {
+        ClassACaseManifest.Case base = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        ClassACaseManifest.Case wrong = new ClassACaseManifest.Case(base.caseId(), base.workflow(),
+                base.stratum(), base.noteLevel(), base.domainContext(), base.subject(),
+                base.quantitative(), base.sources(), 7, base.difficulty(), base.reserve());
+        CaseArmOutcome delivered = run(adapter(wrong), new StubFactory(false));
+        assertFailure(delivered, INPUT_COUNT_MISMATCH, "rule=COUNT", "delivered=5/7");
+        CaseArmOutcome rejected = run(adapter(wrong), new StubFactory(false) {
+            @Override int status() { return 400; }
+            @Override String valid(JsonNode body) { return ERROR_ENVELOPE; }
+        });
+        assertFailure(rejected, UNKNOWN, TERMINAL_HTTP_400, RULE_REJECTION);
+    }
+
+    @Test void preCallWiringThrowIsUnknownWithZeroReceiptEvidence() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            ClassACaseManifest.Case item = caseFor(workflow, 1);
+            AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, workflow) {
+                @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                    throw new SyntheticWiringFailure();
+                }
+            };
+            CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+            assertFailure(outcome, UNKNOWN, THROWN_WIRING, TERMINALS_NONE, RULE_ZERO);
+        }
+    }
+
+    @Test void realNoteAdapterPrepareFailureBeforeHttpUsesZeroReceiptRule() throws Exception {
+        ClassACaseManifest.Case base = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        List<String> keyConcepts = new java.util.AbstractList<>() {
+            private int reads;
+            @Override public String get(int index) {
+                if (index != 0) throw new IndexOutOfBoundsException(index);
+                if (++reads > 1) throw new SyntheticWiringFailure();
+                return MEMBRANE;
+            }
+            @Override public int size() { return 1; }
+        };
+        ClassACaseManifest.Source original = base.sources().getFirst();
+        ClassACaseManifest.Source injected = new ClassACaseManifest.Source(original.title(),
+                original.noteText(), original.summary(), keyConcepts, original.tags(),
+                original.courseProgram(), original.subject(), original.domainContext(), original.noteLevel());
+        ClassACaseManifest.Case item = new ClassACaseManifest.Case(base.caseId(), base.workflow(),
+                base.stratum(), base.noteLevel(), base.domainContext(), base.subject(),
+                base.quantitative(), List.of(injected), base.requestedQuestionCount(),
+                base.difficulty(), base.reserve());
+        AbstractClassAAdapter adapter = adapter(item);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+        assertFailure(outcome, UNKNOWN, THROWN_WIRING, TERMINALS_NONE, RULE_ZERO);
+    }
+
+    @Test void noReceiptWithoutThrowKeepsShortClassAndCarriesZeroRuleEvidence() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                return List.of();
+            }
+            @Override protected boolean requestCountsMatch(
+                    List<ArmAssertingInterceptor.CallReceipt> receipts, StageRunner.CallResult result) {
+                return true;
+            }
+        };
+        CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+        assertFailure(outcome, SHORT_DELIVERY, THROWN_NONE, TERMINALS_NONE,
+                RULE_ZERO, ZERO_OF_FIVE);
+        assertThat(outcome.deliveredQuestionCount()).isZero();
+    }
+
+    @Test void malformedLogIsHarnessUnknown() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(MALFORMED_LOG);
+                return List.of();
+            }
+        };
+        CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+        assertFailure(outcome, UNKNOWN, "thrown=IllegalArgumentException;rule=HARNESS");
+    }
+
+    @Test void blankBodyStopsLedgerButKeepsAdapterClass() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override String valid(JsonNode body) { return BLANK_BODY; }
+            });
+            assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+            assertThat(outcome.failureClass()).isEqualTo(workflow == ClassACaseManifest.Workflow.TEACHER_QUIZ
+                    ? UNKNOWN : SCHEMA_OR_PARSE);
+            assertThat(outcome.failureEvidence()).contains("rule=");
+        }
+    }
+
+    @Test void transportAssertionErrorStillEscapesRuntimeWrap() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        StubFactory transport = new StubFactory(false) {
+            @Override public MockClientHttpRequest createRequest(java.net.URI uri, HttpMethod method) {
+                return new MockClientHttpRequest(method, uri) {
+                    @Override protected org.springframework.http.client.ClientHttpResponse executeInternal() {
+                        throw new AssertionError(TRANSPORT_ASSERTION);
+                    }
+                };
+            }
+        };
+        assertThatThrownBy(() -> run(adapter, transport)).isInstanceOf(AssertionError.class)
+                .hasMessageContaining(TRANSPORT_ASSERTION);
+        // Production keeps a thread-local pending call log after Error. Flush it in this test
+        // so the next fixture does not inherit a phantom SUCCESS signal.
+        run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)), new StubFactory(false));
+    }
+
+    @Test void lateMalformedLogDoesNotReplaceNonQuiescentClass() throws Exception {
+        CountDownLatch hold = new CountDownLatch(1);
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                harness.installBatchExecutor(1);
+                harness.batchExecutor().execute(() -> {
+                    LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(MALFORMED_LOG);
+                    try { hold.await(); }
+                    catch (InterruptedException exception) { Thread.currentThread().interrupt(); }
+                });
+                return List.of();
+            }
+            @Override protected Duration quiescenceBound() { return Duration.ofMillis(100); }
+        };
+        try {
+            CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+            assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+            assertThat(outcome.failureClass()).isEqualTo("INCONCLUSIVE_NON_QUIESCENT_BATCH");
+            assertThat(outcome.failureEvidence()).isNull();
+        } finally {
+            hold.countDown();
+        }
+    }
+
+    @Test void signalMismatchRemainsInconclusiveWithoutEvidence() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(
+                        "action=llm_call operation=note_lib_adaptive_quiz route=INTERACTIVE_QUIZ "
+                                + "model=gpt-6-luna attempt=1 outcome=SUCCESS");
+                return List.of();
+            }
+        };
+        CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+        assertThat(outcome.failureClass()).isEqualTo(ProductionCallSignals.SIGNAL_MISMATCH);
+        assertThat(outcome.failureEvidence()).isNull();
+    }
+
+    @Test void legacyResultAndOutcomeFormsKeepNullEvidence() {
+        List<StageRunner.CallResult> results = List.of(
+                new StageRunner.CallResult(false, Set.of(), UNKNOWN),
+                new StageRunner.CallResult(false, Set.of(), UNKNOWN,
+                        List.of(), Set.of(), List.of(), List.of()),
+                new StageRunner.CallResult(false, Set.of(), UNKNOWN,
+                        List.of(), Set.of(), List.of(), List.of(), 0));
+        List<CaseArmOutcome> outcomes = List.of(
+                new CaseArmOutcome("legacy-nine", List.of(), false, false, false, UNKNOWN,
+                        CaseArmOutcome.State.FAILED, BigDecimal.ZERO, BigDecimal.ZERO),
+                new CaseArmOutcome("legacy-ten", List.of(), false, false, false, UNKNOWN,
+                        CaseArmOutcome.State.FAILED, BigDecimal.ZERO, BigDecimal.ZERO, 0));
+        assertThat(results).allSatisfy(result -> assertThat(result.failureEvidence()).isNull());
+        assertThat(outcomes).allSatisfy(outcome -> assertThat(outcome.failureEvidence()).isNull());
+    }
+
+    private static final class SyntheticWiringFailure extends RuntimeException {}
+
+    private static void assertFailure(CaseArmOutcome outcome, String failureClass, String... evidence) {
+        assertThat(outcome.failureClass()).isEqualTo(failureClass);
+        assertThat(outcome.failureEvidence()).as("outcome %s", outcome).isNotNull().contains(evidence);
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
     }
 
     private ObjectNode twoItemEnvelope(String commentary, String finalAnswer) {

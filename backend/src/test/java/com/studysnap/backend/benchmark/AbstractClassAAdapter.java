@@ -33,41 +33,65 @@ abstract class AbstractClassAAdapter implements StageRunner.CaseCall {
 
     @Override public final StageRunner.CallResult execute(RestClient client, StudySnapProperties properties,
             ArmAssertingInterceptor path) {
-        harness = new ClassAServiceHarness(item, client, properties);
-        int before = path.receipts().size();
         String failureClass = null;
-        try (ProductionCallSignals production = new ProductionCallSignals()) {
-            try {
-                deliveredQuestions = List.copyOf(invoke(harness));
-            } catch (RuntimeException exception) {
-                failureClass = exception.getClass().getSimpleName();
-            }
-            BatchTaggingExecutor executor = harness.batchExecutor();
-            if (executor != null) {
-                if (!executor.awaitQuiescence(quiescenceBound())) {
-                    failureClass = NON_QUIESCENT;
-                    path.stopRun(failureClass);
+        try {
+            harness = new ClassAServiceHarness(item, client, properties);
+            int before = path.receipts().size();
+            RuntimeException thrown = null;
+            try (ProductionCallSignals production = new ProductionCallSignals()) {
+                try {
+                    deliveredQuestions = List.copyOf(invoke(harness));
+                } catch (RuntimeException exception) {
+                    thrown = exception;
+                    failureClass = exception.getClass().getSimpleName();
                 }
-                executor.close();
-            }
-            signals = production.signals();
-            List<ArmAssertingInterceptor.CallReceipt> receipts = path.receipts()
-                    .subList(before, path.receipts().size());
-            requestBodyDigests = receipts.stream().map(ArmAssertingInterceptor.CallReceipt::bodyDigest).toList();
-            if (NON_QUIESCENT.equals(failureClass))
-                return new StageRunner.CallResult(false, java.util.Set.of(), failureClass);
-            StageRunner.CallResult result = production.result(generationId(),
-                    failureClass == null && !deliveredQuestions.isEmpty(), failureClass, receipts);
-            if ((result.failureClass() == null || !result.failureClass().startsWith("INCONCLUSIVE_"))
-                    && !requestCountsMatch(receipts, result))
-                return production.result(generationId(), false, "INPUT_COUNT_MISMATCH", receipts);
-            if (result.failureClass() == null) {
+                BatchTaggingExecutor executor = harness.batchExecutor();
+                if (executor != null) {
+                    if (!executor.awaitQuiescence(quiescenceBound())) {
+                        failureClass = NON_QUIESCENT;
+                        path.stopRun(failureClass);
+                    }
+                    executor.close();
+                }
+                signals = production.signals();
+                List<ArmAssertingInterceptor.CallReceipt> receipts = path.receipts()
+                        .subList(before, path.receipts().size());
+                requestBodyDigests = receipts.stream().map(ArmAssertingInterceptor.CallReceipt::bodyDigest).toList();
+                if (NON_QUIESCENT.equals(failureClass))
+                    return new StageRunner.CallResult(false, java.util.Set.of(), failureClass);
+                StageRunner.CallResult result = production.result(generationId(),
+                        failureClass == null && !deliveredQuestions.isEmpty(), failureClass, receipts);
+                if (result.failureClass() != null && result.failureClass().startsWith("INCONCLUSIVE_"))
+                    return result;
+                boolean countsMatch = requestCountsMatch(receipts, result);
                 String structural = structuralFailure(deliveredQuestions, item.requestedQuestionCount());
-                if (structural != null)
-                    return production.result(generationId(), false, structural, receipts,
-                            SHORT_DELIVERY.equals(structural) ? deliveredQuestions.size() : null);
+                if (thrown == null && countsMatch && structural == null) return result;
+                StageRunner.CallResult today = !countsMatch
+                        ? production.result(generationId(), false, "INPUT_COUNT_MISMATCH", receipts)
+                        : thrown != null ? result
+                        : production.result(generationId(), false, structural, receipts,
+                                SHORT_DELIVERY.equals(structural) ? deliveredQuestions.size() : null);
+                ClassAFailureClassifier.Classification classification = ClassAFailureClassifier.classify(
+                        thrown, receipts, result, deliveredQuestions.size(),
+                        "DUPLICATE_DELIVERY".equals(structural), item.requestedQuestionCount(),
+                        countsMatch, generationId(), harness.batchExecutor() != null);
+                if (ClassAFailureClassifier.NO_RECEIPTS.equals(classification.failureClass())
+                        || classification.failureClass() == null)
+                    return new StageRunner.CallResult(today.delivered(), today.parseSchemaFailures(),
+                            today.failureClass(), today.callGroupIds(), today.parseFailureCallIndices(),
+                            today.signalKinds(), today.signalAttempts(), today.deliveredQuestionCount(),
+                            classification.sourceEvidence());
+                return new StageRunner.CallResult(false, result.parseSchemaFailures(),
+                        classification.failureClass(), result.callGroupIds(), result.parseFailureCallIndices(),
+                        result.signalKinds(), result.signalAttempts(), classification.deliveredCount(),
+                        classification.sourceEvidence());
             }
-            return result;
+        } catch (RuntimeException harnessFailure) {
+            if (NON_QUIESCENT.equals(failureClass))
+                return new StageRunner.CallResult(false, java.util.Set.of(), NON_QUIESCENT);
+            return new StageRunner.CallResult(false, java.util.Set.of(), "UNKNOWN", List.of(),
+                    java.util.Set.of(), List.of(), List.of(), null,
+                    "thrown=" + harnessFailure.getClass().getSimpleName() + ";rule=HARNESS");
         }
     }
 

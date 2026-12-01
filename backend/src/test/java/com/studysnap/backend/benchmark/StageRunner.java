@@ -43,10 +43,21 @@ final class StageRunner {
         }
     }
     record AttemptRef(String generationId, int attempt) {}
+    /** In-memory adapter result. A converted class-A harness throw is non-null, so the
+     * three-consecutive-HTTP-errors result-null exemption does not apply to it. The runner
+     * still ends the path in finally and retains the adapter class on a stopped ledger.
+     */
     record CallResult(boolean delivered, Set<AttemptRef> parseSchemaFailures, String failureClass,
                       List<String> callGroupIds, Set<Integer> parseFailureCallIndices,
                       List<AttemptOutcome.Kind> signalKinds, List<Integer> signalAttempts,
-                      Integer deliveredQuestionCount) {
+                      Integer deliveredQuestionCount, String failureEvidence) {
+        CallResult(boolean delivered, Set<AttemptRef> parseSchemaFailures, String failureClass,
+                   List<String> callGroupIds, Set<Integer> parseFailureCallIndices,
+                   List<AttemptOutcome.Kind> signalKinds, List<Integer> signalAttempts,
+                   Integer deliveredQuestionCount) {
+            this(delivered, parseSchemaFailures, failureClass, callGroupIds, parseFailureCallIndices,
+                    signalKinds, signalAttempts, deliveredQuestionCount, null);
+        }
         CallResult(boolean delivered, Set<AttemptRef> parseSchemaFailures, String failureClass,
                    List<String> callGroupIds, Set<Integer> parseFailureCallIndices,
                    List<AttemptOutcome.Kind> signalKinds, List<Integer> signalAttempts) {
@@ -252,7 +263,8 @@ final class StageRunner {
             String failureClass = result != null ? result.failureClass() : failure;
             outcomes.add(CaseArmOutcome.classify(item.id(), attempts,
                     result != null && result.delivered(), stoppedBeforeCompletion, failureClass,
-                    result == null ? null : result.deliveredQuestionCount()));
+                    result == null ? null : result.deliveredQuestionCount(),
+                    result == null ? null : result.failureEvidence()));
             if (result != null && result.delivered() && !stoppedBeforeCompletion
                     && item.deliveredContent() != null)
                 deliveredByCase.put(item.id(), item.deliveredContent());
