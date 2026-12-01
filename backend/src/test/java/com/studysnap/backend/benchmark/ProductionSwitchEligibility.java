@@ -32,8 +32,16 @@ import java.util.TreeSet;
  * cost files and ApprovedCaps are not bound to a run, freeze digest or lock. Workload parameters,
  * arm labels, solRecommended, externally noted heads, review-store completeness and binding, and
  * ABSOLUTE_QUALITY subjects remain owner-supplied trusted facts; composition does not require
- * ABSOLUTE_QUALITY subjects that were never listed. COST_APPROVAL is not yet recorded, so a
- * TRIGGERED or UNDETERMINED cost flag remains blocking. An eligible decision is advice for the
+ * ABSOLUTE_QUALITY subjects that were never listed. An opt-in owner cost approval can clear only
+ * COST_REVIEW_REQUIRED for fully approved TRIGGERED flags after the fresh ledger and composition
+ * checks; UNDETERMINED cannot be approved. The OWNER role is a stored claim, not authenticated
+ * identity, and the report digest binds what was reviewed, not when or by whom. Ledger cost flags
+ * (COST_SPEND_OVER_CAP, COST_CAPS_DIFFER_FROM_APPROVAL, COST_CAP_AMENDED, COST_STOP_RECORDED,
+ * COST_RESUMED, COST_UNRECONCILED_RESERVATION and COST_IN_FLIGHT_AT_END) are not approvable;
+ * they travel through input.costFlags and COST_FLAGS_DIFFER_FROM_LEDGER. A route without cost-review
+ * flags ignores a supplied missing or invalid report. The report's ledger section is not compared
+ * with switch-time costLedgers. The approval read inside derive is not bound to the noted heads:
+ * an approval appended during that read could count. An eligible decision is advice for the
  * owner's attended decision: it deploys nothing, saves no environment variable and switches no
  * model. Only the owner's attended Render save switches a model; each switch needs a fresh run
  * with freshly noted ledger heads.
@@ -55,6 +63,9 @@ final class ProductionSwitchEligibility {
     static final String OWNER_VETO_DIFFERS_FROM_LEDGER = "OWNER_VETO_DIFFERS_FROM_LEDGER";
     static final String COST_REVIEW_REQUIRED = "COST_REVIEW_REQUIRED";
     static final String COST_REVIEW_RECOMPUTATION_FAILED = "COST_REVIEW_RECOMPUTATION_FAILED";
+    static final String COST_APPROVAL_OPTIONS_INCOMPLETE = "COST_APPROVAL_OPTIONS_INCOMPLETE";
+    static final String COST_APPROVAL_VERIFICATION_FAILED = "COST_APPROVAL_VERIFICATION_FAILED";
+    static final String COST_APPROVAL_FLAGS_UNAPPROVED = "COST_APPROVAL_FLAGS_UNAPPROVED";
     static final String ASSERTION_OPTIONS_INCOMPLETE = "ASSERTION_OPTIONS_INCOMPLETE";
     static final String ASSERTION_SOURCES_MISSING = "ASSERTION_SOURCES_MISSING";
     static final String MISSING_REVIEWS_ASSERTION_DIFFERS = "MISSING_REVIEWS_ASSERTION_DIFFERS";
@@ -66,17 +77,34 @@ final class ProductionSwitchEligibility {
 
     record Decision(boolean eligible, List<String> reasons) {}
     record CostLedgerInput(Path ledgerFile, ApprovedCaps approved) {}
+    static final class InvalidCostApprovalInput extends RuntimeException {
+        InvalidCostApprovalInput(String message) { super(message); }
+    }
+    record CostApprovalInput(Path reportFile, String reportSha256) {
+        CostApprovalInput {
+            if (reportFile == null || reportSha256 == null
+                    || !reportSha256.matches("[0-9a-f]{64}"))
+                throw new InvalidCostApprovalInput("Cost report path and lowercase SHA-256 required");
+        }
+    }
     record SwitchOptions(List<CostLedgerInput> costLedgers, boolean recomputeReport,
             boolean requireOwnerAttestations, boolean requireOperationalCostReview,
-            FrbBundleAssembler.Sources reassemblySources, boolean requireVerifiedAssertions) {
+            FrbBundleAssembler.Sources reassemblySources, boolean requireVerifiedAssertions,
+            CostApprovalInput costApproval) {
+        SwitchOptions(List<CostLedgerInput> costLedgers, boolean recomputeReport,
+                boolean requireOwnerAttestations, boolean requireOperationalCostReview,
+                FrbBundleAssembler.Sources reassemblySources, boolean requireVerifiedAssertions) {
+            this(costLedgers, recomputeReport, requireOwnerAttestations,
+                    requireOperationalCostReview, reassemblySources, requireVerifiedAssertions, null);
+        }
         SwitchOptions(List<CostLedgerInput> costLedgers, boolean recomputeReport,
                 boolean requireOwnerAttestations, boolean requireOperationalCostReview) {
             this(costLedgers, recomputeReport, requireOwnerAttestations,
-                    requireOperationalCostReview, null, false);
+                    requireOperationalCostReview, null, false, null);
         }
         SwitchOptions(List<CostLedgerInput> costLedgers, boolean recomputeReport,
                 boolean requireOwnerAttestations) {
-            this(costLedgers, recomputeReport, requireOwnerAttestations, false, null, false);
+            this(costLedgers, recomputeReport, requireOwnerAttestations, false, null, false, null);
         }
     }
 
@@ -122,11 +150,12 @@ final class ProductionSwitchEligibility {
             reasons.add(EVALUATION_FAILED);
             return decision(reasons);
         }
+        Map<String, OperationalCostReview.Result> costReview = null;
         if (options.requireOperationalCostReview()) {
             try {
-                var review = ResultsPipeline.operationalCostReview(run);
+                costReview = ResultsPipeline.operationalCostReview(run);
                 var parametersForCost = FrozenGateParameters.load(run.parameters());
-                if (!OperationalCostReview.flagsByRoute(review, parametersForCost)
+                if (!OperationalCostReview.flagsByRoute(costReview, parametersForCost)
                         .getOrDefault(route, new TreeSet<>()).isEmpty())
                     reasons.add(COST_REVIEW_REQUIRED);
             } catch (IOException | RuntimeException exception) {
@@ -250,6 +279,35 @@ final class ProductionSwitchEligibility {
             } catch (RuntimeException exception) {
                 if (!options.requireVerifiedAssertions()) throw exception;
                 reasons.add(COMPOSITION_FAILED);
+            }
+            if (options.costApproval() != null) {
+                if (!options.requireOperationalCostReview() || !options.requireOwnerAttestations()
+                        || !options.recomputeReport()) {
+                    reasons.add(COST_APPROVAL_OPTIONS_INCOMPLETE);
+                    if (!options.requireOperationalCostReview()) reasons.add(COST_REVIEW_REQUIRED);
+                } else if (freshMatched && reasons.contains(COST_REVIEW_REQUIRED)) {
+                    try {
+                        FrozenGateParameters costParameters = FrozenGateParameters.load(run.parameters());
+                        Set<String> flags = OperationalCostReview.flagsByRoute(costReview, costParameters)
+                                .getOrDefault(route, new TreeSet<>());
+                        if (!flags.isEmpty()) {
+                            List<FindingsLedger> routeLedgers = new ArrayList<>();
+                            for (String lock : original.lockSha256s())
+                                routeLedgers.add(ledgersByLockSha256.get(lock));
+                            CostApprovals.Result approvals = CostApprovals.derive(routeLedgers, route,
+                                    costReview, costParameters, EvidenceMapping.load(run.mapping()),
+                                    FreezeRecord.load(run.freeze()), FreezeRecord.sha256(run.freeze()),
+                                    options.costApproval().reportFile(), options.costApproval().reportSha256());
+                            Set<String> unapproved = new TreeSet<>(flags);
+                            unapproved.removeAll(approvals.approvedFlagsByRoute().getOrDefault(route,
+                                    new TreeSet<>()));
+                            if (unapproved.isEmpty()) reasons.remove(COST_REVIEW_REQUIRED);
+                            else reasons.add(COST_APPROVAL_FLAGS_UNAPPROVED);
+                        }
+                    } catch (IOException | RuntimeException exception) {
+                        reasons.add(COST_APPROVAL_VERIFICATION_FAILED);
+                    }
+                }
             }
             if (options.requireVerifiedAssertions()) {
                 if (!options.requireOwnerAttestations() || !options.recomputeReport()

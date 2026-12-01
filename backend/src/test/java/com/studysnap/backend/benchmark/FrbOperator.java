@@ -74,14 +74,25 @@ final class FrbOperator {
     /**
      * The flow's inputs. The frb supplies ONLY the provenance, the reserve record and the
      * verification: its bundle and its route classifications are ignored and replaced by the flow.
-     * costLedgers may be null (no ledger-backed cost evidence).
+     * costLedgers may be null (no ledger-backed cost evidence). costApproval is an optional
+     * switch-time report reference; it changes only the switch check, not written classification.
      */
     record Sources(FrbBundleAssembler.Sources bundleSources, ResultsPipeline.FrbRunInput run,
             ResultsPipeline.FrbInput frb, Map<Path, String> notedAnchorTextByAccessLog,
             RouteClassificationInputs.RouteLedgers ledgers,
             Map<String, FindingsLedger.ExternalHeads> freshNotedHeadsByLockSha256,
             RouteClassificationInputs.OwnerFacts owner,
-            List<ProductionSwitchEligibility.CostLedgerInput> costLedgers) {
+            List<ProductionSwitchEligibility.CostLedgerInput> costLedgers,
+            ProductionSwitchEligibility.CostApprovalInput costApproval) {
+        Sources(FrbBundleAssembler.Sources bundleSources, ResultsPipeline.FrbRunInput run,
+                ResultsPipeline.FrbInput frb, Map<Path, String> notedAnchorTextByAccessLog,
+                RouteClassificationInputs.RouteLedgers ledgers,
+                Map<String, FindingsLedger.ExternalHeads> freshNotedHeadsByLockSha256,
+                RouteClassificationInputs.OwnerFacts owner,
+                List<ProductionSwitchEligibility.CostLedgerInput> costLedgers) {
+            this(bundleSources, run, frb, notedAnchorTextByAccessLog, ledgers,
+                    freshNotedHeadsByLockSha256, owner, costLedgers, null);
+        }
         Sources {
             if (bundleSources == null || run == null || frb == null || notedAnchorTextByAccessLog == null
                     || ledgers == null || freshNotedHeadsByLockSha256 == null || owner == null
@@ -200,7 +211,7 @@ final class FrbOperator {
         try {
             ProductionSwitchEligibility.SwitchOptions options =
                     new ProductionSwitchEligibility.SwitchOptions(sources.costLedgers(), true, true, true,
-                            sources.bundleSources(), true);
+                            sources.bundleSources(), true, sources.costApproval());
             for (String route : new TreeSet<>(built.reports().keySet())) {
                 ProductionSwitchEligibility.Decision decision = checker.check(route, built.reports().get(route),
                         built.inputs().get(route), sources.run(), frbFinal, sources.ledgers().ledgersByLockSha256(),
