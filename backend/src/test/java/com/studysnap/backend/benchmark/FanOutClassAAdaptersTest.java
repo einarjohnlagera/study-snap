@@ -49,6 +49,21 @@ class FanOutClassAAdaptersTest {
     private static final String CRETRY_TWO = "-cretry-2";
     private static final String UNKNOWN = "UNKNOWN";
     private static final String HTTP_ERROR = "HTTP_ERROR";
+    private static final String SHORT_DELIVERY = "SHORT_DELIVERY";
+    private static final String SCHEMA_OR_PARSE = "SCHEMA_OR_PARSE";
+    private static final String INPUT_COUNT_MISMATCH = "INPUT_COUNT_MISMATCH";
+    private static final String RULE_R1 = "rule=R1";
+    private static final String RULE_R3 = "rule=R3";
+    private static final String RULE_R4 = "rule=R4";
+    private static final String RULE_REJECTION = "rule=REJECTION";
+    private static final String RULE_COUNT = "rule=COUNT";
+    private static final String ZERO_OF_TWENTY_FIVE = "delivered=0/25";
+    private static final String ZERO_OF_FORTY_EIGHT = "delivered=0/48";
+    private static final String ZERO_OF_TWENTY_FOUR = "delivered=0/24";
+    private static final String HTTP_400_TERMINAL = "HTTP_ERROR:400";
+    private static final String ERROR_ENVELOPE = "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_json_schema\",\"message\":\"synthetic\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}";
+    private static final String BROKEN_RESPONSE = "{\"output_text\":\"broken\",\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}";
+    private static final String FIRST_BATCH_QUESTION = "Synthetic generated question 1-0?";
     private static final String RULE_CONSISTENCY_UNSEPARATED = "rule=CONSISTENCY_UNSEPARATED";
     private static final String HTTP_503_TERMINAL = "HTTP_ERROR:503";
     private static final String TERMINALS_TOKEN = "terminals=";
@@ -391,6 +406,189 @@ class FanOutClassAAdaptersTest {
         assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
         assertThat(outcome.failureClass()).isEqualTo(HTTP_ERROR);
         assertThat(outcome.failureEvidence()).contains("rule=R1", HTTP_503_TERMINAL, RETRIES_ONE);
+    }
+
+    /** Both manifest-built batch 400s fail; two broken 200 sequential attempts leave Long direct
+     * FAILED HTTP_ERROR R1, with HTTP_ERROR:400 and delivered=0/25. This kills fanOut=false. */
+    @Test void directBatchRejectionsRemainOperationalAfterBrokenFallback() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of(0)) {
+            @Override int status(int batch, int attempt) { return batch == 0 ? 200 : 400; }
+            @Override String valid(JsonNode body, int call) throws IOException {
+                return BatchTaggingExecutor.currentBatch() == null ? super.valid(body, call) : ERROR_ENVELOPE;
+            }
+        });
+        assertThat(adapter.harness().batchExecutor()).isNotNull();
+        assertFailure(outcome, HTTP_ERROR, RULE_R1, HTTP_400_TERMINAL, ZERO_OF_TWENTY_FIVE);
+    }
+
+    /** Release-session audit addition (AX-1b-b): Codex reported a surviving boundary (only batch ATTEMPT ONE counts
+     *  as manifest-built) because every fixture used attempt-one 400s. The classifier javadoc says a batch attempt
+     *  TWO qualifies: each batch's first attempt is a broken 200 and its wrapper attempt two is the enveloped 400;
+     *  the broken sequential fallback leaves delivered 0: FAILED HTTP_ERROR R1, HTTP_ERROR:400, delivered=0/25. */
+    @Test void directBatchAttemptTwoRejectionsAreStillManifestBuilt() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(1, 2), Set.of(0)) {
+            @Override int status(int batch, int attempt) { return batch == 0 || attempt == 1 ? 200 : 400; }
+            @Override String valid(JsonNode body, int call) throws IOException {
+                return BatchTaggingExecutor.currentBatch() == null ? super.valid(body, call) : ERROR_ENVELOPE;
+            }
+        });
+        assertThat(adapter.harness().batchExecutor()).isNotNull();
+        assertFailure(outcome, HTTP_ERROR, RULE_R1, HTTP_400_TERMINAL, ZERO_OF_TWENTY_FIVE);
+    }
+
+    /** The same batch rejection and broken fallback in Long pool is swallowed by pool generation:
+     * FAILED HTTP_ERROR R1, HTTP_ERROR:400, delivered=0/48. This also kills fanOut=false. */
+    @Test void longPoolBatchRejectionsRemainOperationalAfterBrokenFallback() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.LONG_EXAM_POOL, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of(0)) {
+            @Override int status(int batch, int attempt) { return batch == 0 ? 200 : 400; }
+            @Override String valid(JsonNode body, int call) throws IOException {
+                return BatchTaggingExecutor.currentBatch() == null ? super.valid(body, call) : ERROR_ENVELOPE;
+            }
+        });
+        assertThat(adapter.harness().batchExecutor()).isNotNull();
+        assertFailure(outcome, HTTP_ERROR, RULE_R1, HTTP_400_TERMINAL, ZERO_OF_FORTY_EIGHT);
+    }
+
+    /** A successful first batch, rejected second batch and rejected sequential salvage precede
+     * two broken full-fallback 200s: FAILED UNKNOWN REJECTION. The later sequential 400 is not
+     * manifest-built. This does not kill fanOut=false. */
+    @Test void rejectedSequentialSalvageMakesLongDirectUnknown() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+            @Override int status(int batch, int attempt) {
+                return batch == 2 || batch == 0 && attempt == 1 ? 400 : 200;
+            }
+            @Override String valid(JsonNode body, int call) throws IOException {
+                return call == 2 || call == 3 ? ERROR_ENVELOPE
+                        : call > 3 ? BROKEN_RESPONSE : super.valid(body, call);
+            }
+        });
+        assertFailure(outcome, UNKNOWN, RULE_REJECTION, HTTP_400_TERMINAL, ZERO_OF_TWENTY_FIVE);
+    }
+
+    /** Both Long pool batches and both full fallback attempts return broken 200 bodies:
+     * FAILED SCHEMA_OR_PARSE R3, delivered=0/48; the pool swallows generation failure. */
+    @Test void longPoolAllParseIsSchemaFailure() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.LONG_EXAM_POOL, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of(0, 1, 2)));
+        assertFailure(outcome, SCHEMA_OR_PARSE, RULE_R3, ZERO_OF_FORTY_EIGHT);
+    }
+
+    /** Batch two 503 forces salvage; its valid ten-item response repeats one first-batch question.
+     * Dedup alone leaves Long direct FAILED HTTP_ERROR R1, delivered=24/25. */
+    @Test void directFallbackDedupLeavesShortHttpFailure() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+            @Override int status(int batch, int attempt) { return batch == 2 ? 503 : 200; }
+            @Override String valid(JsonNode body, int call) throws IOException {
+                String response = super.valid(body, call);
+                if (call != 3) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                ((ObjectNode) payload.path(QUESTIONS).get(0)).put("question", FIRST_BATCH_QUESTION);
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        });
+        assertFailure(outcome, HTTP_ERROR, RULE_R1, HTTP_503_TERMINAL, "delivered=24/25");
+    }
+
+    /** In a three-source Long direct request the second source's batches and full fallback parse
+     * fail; the other sources contribute 9 and 8: FAILED SCHEMA_OR_PARSE R3, delivered=17/25. */
+    @Test void directSecondSourceParseFailureKeepsOtherContributors() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 3), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of(0, 3, 4)));
+        assertFailure(outcome, SCHEMA_OR_PARSE, RULE_R3, "delivered=17/25");
+        assertThat(adapter.harness().batchExecutor().submissions()).isEqualTo(6);
+    }
+
+    /** First Board pool 503 prevents its second production call: FAILED INPUT_COUNT_MISMATCH
+     * COUNT, delivered=0/24. Flip target, pending AX-1b-c. */
+    @Test void boardPoolFirstFailureHasCountMismatch() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+            @Override int status(int batch, int attempt) { return attempt == 1 ? 503 : 200; }
+        });
+        assertThat(adapter.harness().batchExecutor()).isNull();
+        assertFailure(outcome, INPUT_COUNT_MISMATCH, RULE_COUNT, ZERO_OF_TWENTY_FOUR);
+    }
+
+    /** Second Board pool 503 follows a successful first call: FAILED HTTP_ERROR R1,
+     * delivered=0/24, because the pool swallows the exception. */
+    @Test void boardPoolSecondFailureIsHttpError() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+            @Override int status(int batch, int attempt) { return attempt == 2 ? 503 : 200; }
+        });
+        assertThat(adapter.harness().batchExecutor()).isNull();
+        assertFailure(outcome, HTTP_ERROR, RULE_R1, HTTP_503_TERMINAL, ZERO_OF_TWENTY_FOUR);
+    }
+
+    /** Board pool first-call and second-call 400s remain FAILED UNKNOWN REJECTION because
+     * fanOut is false and the two-call count or later index denies manifest attribution. */
+    @Test void boardPoolRejectionsRemainUnknown() throws Exception {
+        for (int rejectedCall : List.of(1, 2)) {
+            AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 1);
+            CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+                @Override int status(int batch, int attempt) { return attempt == rejectedCall ? 400 : 200; }
+                @Override String valid(JsonNode body, int call) throws IOException {
+                    return call == rejectedCall ? ERROR_ENVELOPE : super.valid(body, call);
+                }
+            });
+            assertThat(adapter.harness().batchExecutor()).isNull();
+            assertFailure(outcome, UNKNOWN, RULE_REJECTION, HTTP_400_TERMINAL, ZERO_OF_TWENTY_FOUR);
+        }
+    }
+
+    /** The Board pool's second successful 12-item response repeats one first-call question.
+     * The pool rejects 23/24 and delivers zero: FAILED SHORT_DELIVERY(0) R4 with only 200 receipts. */
+    @Test void boardPoolCrossCallDuplicateIsSilentShortDelivery() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+            @Override String valid(JsonNode body, int call) throws IOException {
+                String response = super.valid(body, call);
+                if (call != 2) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                ((ObjectNode) payload.path(QUESTIONS).get(0)).put("question", FIRST_BATCH_QUESTION);
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        });
+        assertFailure(outcome, SHORT_DELIVERY, RULE_R4, ZERO_OF_TWENTY_FOUR);
+        assertThat(outcome.attempts()).allSatisfy(attempt ->
+                assertThat(attempt.kind()).isEqualTo(AttemptOutcome.Kind.OK));
+    }
+
+    /** Six valid second-batch questions repeat first-batch texts, so merged Long direct output
+     * has 24 items: FAILED SHORT_DELIVERY(24) R4 with only successful 200 receipts. */
+    @Test void directBatchDedupIsSilentShortDelivery() throws Exception {
+        AbstractClassAAdapter adapter = adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1);
+        CaseArmOutcome outcome = run(adapter, new StubFactory(Set.of(), Set.of()) {
+            @Override String valid(JsonNode body, int call) throws IOException {
+                String response = super.valid(body, call);
+                if (call != 2) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                for (int index = 0; index < 6; index++)
+                    ((ObjectNode) payload.path(QUESTIONS).get(index))
+                            .put("question", "Synthetic generated question 1-" + index + "?");
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        });
+        assertFailure(outcome, SHORT_DELIVERY, RULE_R4, "delivered=24/25");
+        assertThat(outcome.attempts()).allSatisfy(attempt ->
+                assertThat(attempt.kind()).isEqualTo(AttemptOutcome.Kind.OK));
+    }
+
+    private static void assertFailure(CaseArmOutcome outcome, String failureClass, String... evidence) {
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertThat(outcome.failureClass()).isEqualTo(failureClass);
+        assertThat(outcome.failureEvidence()).contains(evidence);
     }
 
     private static void assertCompleteConsistency(AbstractClassAAdapter adapter, CaseArmOutcome outcome,
