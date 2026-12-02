@@ -86,6 +86,9 @@ record FreezeRecord(String gitCommit, String preregistrationSha256, String param
                         item.getKey().isBlank() || item.getValue() == null
                         || item.getValue().signum() <= 0))
                 throw new InvalidFreeze("Incomplete freeze record");
+            for (String value : record.recheckEligibleFailureClasses())
+                if (!RecheckPlan.RECHECK_ALLOWLIST.contains(value))
+                    throw new InvalidFreeze("Freeze lists a non-recheckable failure class: " + value);
             record.manifests().values().forEach(FreezeRecord::requireDigest);
             record.prompts().values().forEach(FreezeRecord::requireDigest);
             record.baselineModelsByRoute().forEach((route, model) -> {

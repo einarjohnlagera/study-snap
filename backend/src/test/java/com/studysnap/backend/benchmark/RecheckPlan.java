@@ -13,7 +13,10 @@ final class RecheckPlan {
     record Refused(String caseId, String reason) {}
     record Decision(List<Eligible> eligible, List<Refused> refused,
                     Set<String> freezeEligibleFailureClasses) {}
-    private static final Set<String> NEVER = Set.of("HTTP_ERROR", "TIMEOUT", "INPUT_DEFECT", "ARM_MISMATCH");
+    private static final Set<String> NEVER = Set.of("HTTP_ERROR", "TIMEOUT", "INPUT_DEFECT", "ARM_MISMATCH", "UNKNOWN");
+    static final Set<String> RECHECK_ALLOWLIST = Set.of("SCHEMA_OR_PARSE", "SHORT_DELIVERY",
+            "DUPLICATE_DELIVERY", "EMPTY_DELIVERED_OUTPUT", "ASK_COMPANION_UNAVAILABLE",
+            "PROVIDER_REJECTION");
     static final String PROVIDER_REJECTION = "PROVIDER_REJECTION";
     private static final String ASK_UNAVAILABLE = "ASK_COMPANION_UNAVAILABLE";
     private RecheckPlan() {}
@@ -60,6 +63,8 @@ final class RecheckPlan {
         boolean rejection = frozen.contains(PROVIDER_REJECTION) && isRejectionCase(row);
         if (!rejection && (NEVER.contains(failure) || failure.startsWith("INCONCLUSIVE")))
             return "Failure class is never a T1 recheck trigger: " + failure;
+        if (!rejection && !RECHECK_ALLOWLIST.contains(failure))
+            return "Failure class is not a preregistered T1 recheck trigger: " + failure;
         if (!rejection && !frozen.contains(failure)) return "Failure class absent from freeze record: " + failure;
         if (ASK_UNAVAILABLE.equals(failure) && row.llmCalls().stream()
                 .noneMatch(call -> call.httpStatus() >= 200 && call.httpStatus() < 300))

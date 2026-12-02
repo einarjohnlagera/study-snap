@@ -29,7 +29,7 @@ import java.util.Set;
  * HTTP status is absent from production exceptions, so this uses the metered receipt. Interceptor
  * exception wrapping is unverified. Optional request-digest hardening is deferred. Class B is unchanged.
  * A mixed batch retry operational error is UNKNOWN only when a separate non-retry failure remains.
- * UNKNOWN is recheck eligible only when the freeze record explicitly allows that class.
+ * UNKNOWN is never recheck-eligible (AX-3 allowlist).
  */
 final class ClassAFailureClassifier {
     static final String NO_RECEIPTS = "NO_RECEIPTS";
