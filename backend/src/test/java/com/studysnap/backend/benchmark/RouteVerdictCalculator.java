@@ -810,14 +810,14 @@ final class RouteVerdictCalculator {
         }
     }
 
-    private enum RejectionOutcome { SAME_REJECTION, SAME_REJECTION_DELIVERED, SUCCESS,
+    enum RejectionOutcome { SAME_REJECTION, SAME_REJECTION_DELIVERED, SUCCESS,
         DIFFERENT_REJECTION, TIMEOUT, OTHER }
 
     private static boolean rejectionPairApplies(ArmResult arm, boolean candidate) {
         return arm.providerRejected() && (candidate || arm.finalFailureClass() != null);
     }
 
-    private static RejectionOutcome rejectionOutcome(Recheck check) {
+    static RejectionOutcome rejectionOutcome(Recheck check) {
         if (NOT_APPLICABLE.equals(check.rejectionEquivalence())) {
             if (check.evidence() != Evidence.SCORED) return RejectionOutcome.OTHER;
             if ("TIMEOUT".equals(check.finalFailureClass())) return RejectionOutcome.TIMEOUT;

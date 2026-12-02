@@ -91,6 +91,14 @@ final class ResultsPipeline {
                                 Stage1Receipt.CaseRow row, boolean rechecked, int requestedQuestions,
                                 String unresolvedCause) {}
     private static final String SUCCESS_OUTCOME = "SUCCESS";
+    private static final String PARSE_OUTCOME = "SCHEMA_OR_PARSE";
+    private static final String EMPTY_OUTCOME = "EMPTY";
+    private static final String HTTP_ERROR_CLASS = "HTTP_ERROR";
+    private static final String TIMEOUT_CLASS = "TIMEOUT";
+    private static final String UNMETERED_OUTCOME = "UNMETERED";
+    private static final String DUPLICATE_DELIVERY_CLASS = "DUPLICATE_DELIVERY";
+    private static final String EMPTY_DELIVERED_OUTPUT_CLASS = "EMPTY_DELIVERED_OUTPUT";
+    private static final String ASK_COMPANION_UNAVAILABLE_CLASS = "ASK_COMPANION_UNAVAILABLE";
     private static final String SHORT_DELIVERY_CLASS = "SHORT_DELIVERY";
     private static final String BASELINE_ROLE = "BASELINE";
     private static final String CANDIDATE_ROLE = "CANDIDATE";
@@ -115,6 +123,80 @@ final class ResultsPipeline {
             .map(Enum::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
     private ResultsPipeline() {}
+
+    enum SystematicAttribution { NOT_FAILED, MODEL_FAILURE, OPERATIONAL_SIGNAL, UNKNOWN }
+
+    /** Revision 2.3 Part A: classify the original row only; U5-c will consume this result. */
+    static SystematicAttribution systematicAttribution(Stage1Receipt.CaseRow row, boolean classB,
+            List<RouteVerdictCalculator.Recheck> rechecks, int t1RecheckCount) {
+        if (row == null || row.state() == CaseArmOutcome.State.COMPLETE)
+            return SystematicAttribution.NOT_FAILED;
+        if (row.state() != CaseArmOutcome.State.FAILED) return SystematicAttribution.UNKNOWN;
+        List<Stage1Receipt.Signal> calls = row.llmCalls();
+        if (calls == null || calls.isEmpty() || calls.stream()
+                .anyMatch(call -> UNMETERED_OUTCOME.equals(call.outcome())))
+            return SystematicAttribution.UNKNOWN;
+
+        Map<String, Stage1Receipt.Signal> terminals = new LinkedHashMap<>();
+        for (Stage1Receipt.Signal call : calls) terminals.put(call.groupId(), call);
+        boolean other4xx = calls.stream().anyMatch(call -> call.httpStatus() >= 400
+                && call.httpStatus() < 500 && call.httpStatus() != 400
+                && call.httpStatus() != 422 && call.httpStatus() != 429);
+        String failure = row.failureClass();
+        boolean parseOrEmpty = calls.stream().anyMatch(call -> is2xx(call.httpStatus())
+                && (PARSE_OUTCOME.equals(call.outcome()) || EMPTY_OUTCOME.equals(call.outcome())));
+        boolean cleanTerminals = terminals.values().stream().allMatch(call -> is2xx(call.httpStatus())
+                && modelOutcome(call.outcome()));
+
+        if (PARSE_OUTCOME.equals(failure) && cleanTerminals && parseOrEmpty)
+            return SystematicAttribution.MODEL_FAILURE;
+        if (classB && (EMPTY_DELIVERED_OUTPUT_CLASS.equals(failure)
+                || ASK_COMPANION_UNAVAILABLE_CLASS.equals(failure)) && calls.size() == 1
+                && is2xx(calls.getFirst().httpStatus()) && modelOutcome(calls.getFirst().outcome())
+                && (SUCCESS_OUTCOME.equals(calls.getFirst().outcome())
+                    || EMPTY_OUTCOME.equals(calls.getFirst().outcome())))
+            return SystematicAttribution.MODEL_FAILURE;
+        if ((SHORT_DELIVERY_CLASS.equals(failure) || DUPLICATE_DELIVERY_CLASS.equals(failure))
+                && calls.stream().allMatch(call -> is2xx(call.httpStatus()) && modelOutcome(call.outcome())))
+            return SystematicAttribution.MODEL_FAILURE;
+
+        if (RecheckPlan.isRejectionCase(row)) {
+            boolean rejectionEnvelope = calls.stream().filter(call -> call.httpStatus() == 400
+                    || call.httpStatus() == 422).allMatch(call -> call.errorCode() != null
+                            && !call.errorCode().isBlank() && call.errorType() != null
+                            && !call.errorType().isBlank());
+            boolean forbiddenCall = calls.stream().anyMatch(call -> call.httpStatus() == 0
+                    || call.httpStatus() == 429 || call.httpStatus() >= 500
+                    || TIMEOUT_CLASS.equals(call.outcome())) || other4xx;
+            if (rejectionEnvelope && !forbiddenCall && rechecks != null && t1RecheckCount > 0
+                    && rechecks.size() == t1RecheckCount && rechecks.stream().allMatch(check ->
+                        "EQUIVALENT".equals(check.rejectionEquivalence())
+                            && RouteVerdictCalculator.rejectionOutcome(check)
+                                == RouteVerdictCalculator.RejectionOutcome.SAME_REJECTION))
+                return SystematicAttribution.MODEL_FAILURE;
+            return SystematicAttribution.UNKNOWN;
+        }
+
+        // Round 4 Q-A: a recovered operational failure with SUCCESS calls beside it stays OPERATIONAL_SIGNAL; only an actual
+        // 2xx model-failure signal (SCHEMA_OR_PARSE or EMPTY) beside an operational one makes the case UNKNOWN.
+        boolean modelSignal = calls.stream().anyMatch(call -> is2xx(call.httpStatus())
+                && (PARSE_OUTCOME.equals(call.outcome()) || EMPTY_OUTCOME.equals(call.outcome())));
+        if ((HTTP_ERROR_CLASS.equals(failure) || TIMEOUT_CLASS.equals(failure)) && !other4xx
+                && !modelSignal && terminals.values().stream().anyMatch(call ->
+                    TIMEOUT_CLASS.equals(call.outcome())
+                        || HTTP_ERROR_CLASS.equals(call.outcome())
+                            && (call.httpStatus() == 0 || call.httpStatus() == 429
+                                || call.httpStatus() >= 500)))
+            return SystematicAttribution.OPERATIONAL_SIGNAL;
+        return SystematicAttribution.UNKNOWN;
+    }
+
+    private static boolean is2xx(int status) { return status >= 200 && status < 300; }
+
+    private static boolean modelOutcome(String outcome) {
+        return SUCCESS_OUTCOME.equals(outcome) || PARSE_OUTCOME.equals(outcome)
+                || EMPTY_OUTCOME.equals(outcome);
+    }
 
     static Result run(Input input) {
         try {
