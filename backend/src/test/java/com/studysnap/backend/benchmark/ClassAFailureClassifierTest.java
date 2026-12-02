@@ -19,6 +19,7 @@ class ClassAFailureClassifierTest {
     private static final String SEQ_1 = CASE_ID + "-seq-1";
     private static final String SEQ_2 = CASE_ID + "-seq-2";
     private static final String BATCH_1 = CASE_ID + "-batch-1";
+    private static final String BATCH_2 = CASE_ID + "-batch-2";
     private static final String CRETRY_1 = CASE_ID + "-cretry-1";
     private static final String REQUEST_FAILED = "LLM_REQUEST_FAILED";
     private static final String UNAVAILABLE = "LLM_UNAVAILABLE";
@@ -34,7 +35,16 @@ class ClassAFailureClassifierTest {
     private static final String CODE = "invalid_json_schema";
 
     private record Attempt(String group, int attempt, AttemptOutcome.Kind kind, int status,
-                           boolean parse, String errorCode, String errorType) {}
+                           boolean parse, String errorCode, String errorType, String generationId) {
+        Attempt(String group, int attempt, AttemptOutcome.Kind kind, int status,
+                boolean parse, String errorCode, String errorType) {
+            this(group, attempt, kind, status, parse, errorCode, errorType, group);
+        }
+    }
+
+    private static Attempt batchRetry(String chain, AttemptOutcome.Kind kind, int status) {
+        return new Attempt(CRETRY_1, 1, kind, status, false, null, null, chain);
+    }
 
     private static Attempt success() { return new Attempt(SEQ_1, 1, AttemptOutcome.Kind.OK, 200, false, null, null); }
     private static Attempt parse() { return new Attempt(SEQ_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null); }
@@ -62,7 +72,7 @@ class ClassAFailureClassifierTest {
         Set<Integer> parseIndices = new HashSet<>();
         for (int index = 0; index < attempts.length; index++) {
             Attempt attempt = attempts[index];
-            var call = new MeteringInterceptor.Call(attempt.group(), leg, attempt.attempt(), 0,
+            var call = new MeteringInterceptor.Call(attempt.generationId(), leg, attempt.attempt(), 0,
                     attempt.status(), null, 0, List.of(), 0, false, 0, 0, 0, BigDecimal.ZERO,
                     BigDecimal.ZERO, "", false, attempt.errorCode(), attempt.errorType());
             receipts.add(new ArmAssertingInterceptor.CallReceipt(call, 5, "synthetic-digest"));
@@ -276,5 +286,101 @@ class ClassAFailureClassifierTest {
     @Test void noVerifiedRetryMeansNoRetriesToken() {
         assertThat(classify(null, 3, false, true, false, http(503)).sourceEvidence()).doesNotContain("retries=");
         assertThat(classify(null, 5, false, true, false, success()).sourceEvidence()).doesNotContain("retries=");
+    }
+
+    /** A batch retry neutralises only its own parent; the earlier sequential parse stays SCHEMA_OR_PARSE. */
+    @Test void batchRetryDoesNotNeutraliseSequentialTerminal() {
+        var result = classify(llm(INVALID_OUTPUT), 5, false, true, true,
+                parse(), new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                batchRetry(BATCH_1, AttemptOutcome.Kind.OK, 200));
+        assertThat(result.failureClass()).isEqualTo(SCHEMA_OR_PARSE);
+        assertThat(result.sourceEvidence()).contains("terminals=SCHEMA_OR_PARSE:200,SUCCESS:200,SUCCESS:200",
+                "retries=1");
+    }
+
+    /** Release-session audit addition (AX-1c-b): a surviving mutant (the walk-back's chain filter). With a sequential
+     *  SCHEMA_OR_PARSE interleaved between a batch parent and its retry, the walk-back must SKIP the other chain,
+     *  neutralise the batch parent and leave the genuine sequential parse failure intact. */
+    @Test void walkBackSkipsAnInterleavedSequentialCallOfAnotherChain() {
+        var result = classify(llm(INVALID_OUTPUT), 5, false, true, true,
+                new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                parse(), batchRetry(BATCH_1, AttemptOutcome.Kind.OK, 200));
+        assertThat(result.failureClass()).isEqualTo(SCHEMA_OR_PARSE);
+        assertThat(result.sourceEvidence()).contains("terminals=SUCCESS:200,SCHEMA_OR_PARSE:200,SUCCESS:200",
+                "retries=1");
+    }
+
+    /** A retry in batch one cannot neutralise the still-failing parent of batch two. */
+    @Test void batchRetryDoesNotCrossIntoOtherBatch() {
+        var result = classify(llm(INVALID_OUTPUT), 5, false, true, true,
+                new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                new Attempt(BATCH_2, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                batchRetry(BATCH_1, AttemptOutcome.Kind.OK, 200));
+        assertThat(result.failureClass()).isEqualTo(SCHEMA_OR_PARSE);
+        assertThat(result.sourceEvidence()).contains("terminals=SUCCESS:200,SCHEMA_OR_PARSE:200,SUCCESS:200");
+    }
+
+    /** Mixed batch failure is UNKNOWN while preserving the retry's HTTP_ERROR:503 terminal evidence. */
+    @Test void batchRetryHttpWithIndependentParseUsesRuleB() {
+        var result = classify(null, 4, false, true, true,
+                new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                new Attempt(BATCH_2, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                batchRetry(BATCH_1, AttemptOutcome.Kind.HTTP_ERROR, 503));
+        assertThat(result.failureClass()).isEqualTo(UNKNOWN);
+        assertThat(result.sourceEvidence()).contains("rule=CONSISTENCY_UNSEPARATED",
+                "terminals=SUCCESS:200,SCHEMA_OR_PARSE:200,HTTP_ERROR:503", "retries=1");
+    }
+
+    /** Mixed batch timeout is UNKNOWN and retains TIMEOUT:0 in evidence. */
+    @Test void batchRetryTimeoutWithIndependentParseUsesRuleB() {
+        var result = classify(null, 4, false, true, true,
+                new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                new Attempt(BATCH_2, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                batchRetry(BATCH_1, AttemptOutcome.Kind.TIMEOUT, 0));
+        assertThat(result.failureClass()).isEqualTo(UNKNOWN);
+        assertThat(result.sourceEvidence()).contains("rule=CONSISTENCY_UNSEPARATED", "TIMEOUT:0", "retries=1");
+    }
+
+    /** A causal batch retry HTTP error alone keeps R1; a causal timeout alone keeps R2. */
+    @Test void causalBatchRetryOperationalErrorsKeepR1R2() {
+        Attempt parent = new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null);
+        var http = classify(null, 4, false, true, true,
+                parent, batchRetry(BATCH_1, AttemptOutcome.Kind.HTTP_ERROR, 503));
+        assertThat(http.failureClass()).isEqualTo(HTTP_ERROR);
+        assertThat(http.sourceEvidence()).contains("rule=R1", "HTTP_ERROR:503");
+        var timedOut = classify(null, 4, false, true, true,
+                parent, batchRetry(BATCH_1, AttemptOutcome.Kind.TIMEOUT, 0));
+        assertThat(timedOut.failureClass()).isEqualTo(TIMEOUT);
+        assertThat(timedOut.sourceEvidence()).contains("rule=R2", "TIMEOUT:0");
+    }
+
+    /** An independently established batch HTTP error preserves R1 even beside a retry 503. */
+    @Test void independentHttpKeepsR1BesideBatchRetry503() {
+        var result = classify(null, 4, false, true, true,
+                new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                new Attempt(BATCH_2, 1, AttemptOutcome.Kind.HTTP_ERROR, 503, false, null, null),
+                batchRetry(BATCH_1, AttemptOutcome.Kind.HTTP_ERROR, 503));
+        assertThat(result.failureClass()).isEqualTo(HTTP_ERROR);
+        assertThat(result.sourceEvidence()).contains("rule=R1", "terminals=SUCCESS:200,HTTP_ERROR:503,HTTP_ERROR:503");
+    }
+
+    /** A sequential retry 503 is not covered by Rule B, even with a separate parse failure. */
+    @Test void sequentialRetryHttpKeepsR1() {
+        var result = classify(null, 4, false, true, false,
+                parse(), new Attempt(SEQ_2, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                new Attempt(CRETRY_1, 1, AttemptOutcome.Kind.HTTP_ERROR, 503, false, null, null, SEQ_1));
+        assertThat(result.failureClass()).isEqualTo(HTTP_ERROR);
+        assertThat(result.sourceEvidence()).contains("rule=R1", "HTTP_ERROR:503");
+    }
+
+    /** An unrelated EMPTY terminal does not satisfy Rule B's non-cretry failure condition;
+     * retry HTTP_ERROR:503 remains causal R1 in evidence. */
+    @Test void unrelatedEmptyTerminalDoesNotTriggerRuleB() {
+        var result = classify(null, 4, false, true, true,
+                new Attempt(BATCH_1, 1, AttemptOutcome.Kind.OK, 200, true, null, null),
+                new Attempt(BATCH_2, 1, AttemptOutcome.Kind.EMPTY, 200, false, null, null),
+                batchRetry(BATCH_1, AttemptOutcome.Kind.HTTP_ERROR, 503));
+        assertThat(result.failureClass()).isEqualTo(HTTP_ERROR);
+        assertThat(result.sourceEvidence()).contains("rule=R1", "terminals=SUCCESS:200,UNKNOWN:200,HTTP_ERROR:503");
     }
 }

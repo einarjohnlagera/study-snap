@@ -28,6 +28,8 @@ import java.util.Set;
  * can also produce SCHEMA_OR_PARSE. The upstream
  * HTTP status is absent from production exceptions, so this uses the metered receipt. Interceptor
  * exception wrapping is unverified. Optional request-digest hardening is deferred. Class B is unchanged.
+ * A mixed batch retry operational error is UNKNOWN only when a separate non-retry failure remains.
+ * UNKNOWN is recheck eligible only when the freeze record explicitly allows that class.
  */
 final class ClassAFailureClassifier {
     static final String NO_RECEIPTS = "NO_RECEIPTS";
@@ -42,6 +44,9 @@ final class ClassAFailureClassifier {
     private static final String REQUEST_FAILED_CODE = "LLM_REQUEST_FAILED";
     private static final String UNAVAILABLE_CODE = "LLM_UNAVAILABLE";
     private static final String INVALID_OUTPUT_CODE = "LLM_INVALID_OUTPUT";
+    private static final String CRETRY_MARKER = "-cretry-";
+    private static final String BATCH_MARKER = "-batch-";
+    private static final String CONSISTENCY_UNSEPARATED = "CONSISTENCY_UNSEPARATED";
 
     record Classification(String failureClass, Integer deliveredCount, String sourceEvidence) {}
 
@@ -68,11 +73,12 @@ final class ClassAFailureClassifier {
         for (int index = 0; index < receipts.size(); index++) {
             MeteringInterceptor.Call call = receipts.get(index).call();
             String group = signals.callGroupIds().get(index);
-            if (group.startsWith(caseId + "-cretry-")) {
+            if (group.startsWith(caseId + CRETRY_MARKER)) {
                 retries++;
+                String chain = chainOf(receipts.get(index), caseId);
                 for (int prior = index - 1; prior >= 0; prior--) {
+                    if (!chainOf(receipts.get(prior), caseId).equals(chain)) continue;
                     String priorGroup = signals.callGroupIds().get(prior);
-                    if (priorGroup.startsWith(caseId + "-batch-")) continue;
                     staleParseIndices.add(prior);
                     if (!priorGroup.startsWith(caseId + "-cretry-")) break;
                 }
@@ -87,7 +93,7 @@ final class ClassAFailureClassifier {
             latestIndices.put(group, index);
             if (call.status() == 400 || call.status() == 422) {
                 rejected = true;
-                boolean manifestBuilt = fanOut ? group.startsWith(caseId + "-batch-")
+                boolean manifestBuilt = fanOut ? group.startsWith(caseId + BATCH_MARKER)
                         : index == 0 && group.equals(caseId + "-seq-1")
                                 && signals.signalAttempts().get(index) == 1;
                 validRejections &= call.errorType() != null && !call.errorType().isBlank()
@@ -122,6 +128,19 @@ final class ClassAFailureClassifier {
             if (!consistent)
                 return withRetries(result(UNKNOWN, null, thrownOrNull, terminals, "THROWN", deliveredCount, requestedCount), retries);
         }
+        boolean batchRetryOnlyOperational = (http || timeout) && latest.entrySet().stream()
+                .filter(entry -> HTTP_ERROR.equals(entry.getValue().outcome())
+                        || TIMEOUT.equals(entry.getValue().outcome()))
+                .allMatch(entry -> entry.getKey().startsWith(caseId + CRETRY_MARKER)
+                        && !chainOf(receipts.get(latestIndices.get(entry.getKey())), caseId).isEmpty());
+        boolean nonRetryFailure = latest.entrySet().stream().anyMatch(entry ->
+                !entry.getKey().startsWith(caseId + CRETRY_MARKER)
+                        && (SCHEMA_OR_PARSE.equals(entry.getValue().outcome())
+                            || HTTP_ERROR.equals(entry.getValue().outcome())
+                            || TIMEOUT.equals(entry.getValue().outcome())));
+        if (batchRetryOnlyOperational && nonRetryFailure)
+            return withRetries(result(UNKNOWN, null, thrownOrNull, terminals,
+                    CONSISTENCY_UNSEPARATED, deliveredCount, requestedCount), retries);
         if (http) return withRetries(result(HTTP_ERROR, null, thrownOrNull, terminals, "R1", deliveredCount, requestedCount), retries);
         if (timeout) return withRetries(result(TIMEOUT, null, thrownOrNull, terminals, "R2", deliveredCount, requestedCount), retries);
         if (retries > 0 && thrownOrNull == null && duplicateDelivered)
@@ -134,7 +153,7 @@ final class ClassAFailureClassifier {
             boolean cleanTerminal = terminals.stream().allMatch(t -> SUCCESS.equals(t.outcome()));
             if (!separable || !bounded || (!cleanTerminal && !parse))
                 return withRetries(result(UNKNOWN, null, thrownOrNull, terminals,
-                        "CONSISTENCY_UNSEPARATED", deliveredCount, requestedCount), retries);
+                        CONSISTENCY_UNSEPARATED, deliveredCount, requestedCount), retries);
             if (thrownOrNull == null && cleanTerminal)
                 return withRetries(result(SCHEMA_OR_PARSE, null, null, terminals,
                         "CONSISTENCY", deliveredCount, requestedCount), retries);
@@ -152,6 +171,11 @@ final class ClassAFailureClassifier {
             return withRetries(result(null, null, null, terminals, "SUCCESS", deliveredCount, requestedCount), retries);
         }
         return withRetries(result(UNKNOWN, null, thrownOrNull, terminals, "R5", deliveredCount, requestedCount), retries);
+    }
+
+    private static String chainOf(ArmAssertingInterceptor.CallReceipt receipt, String caseId) {
+        String generationId = receipt.call().generationId();
+        return generationId != null && generationId.startsWith(caseId + BATCH_MARKER) ? generationId : "";
     }
 
     private static Classification withRetries(Classification classification, int retries) {

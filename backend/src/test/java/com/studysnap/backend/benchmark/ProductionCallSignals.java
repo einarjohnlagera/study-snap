@@ -15,7 +15,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.slf4j.LoggerFactory;
 
-/** Captures and aligns all production calls by batch for preregistration sections 5 and 7. */
+/** Captures and aligns all production calls by batch for preregistration sections 5 and 7.
+ * A verified retry may itself log SCHEMA_OR_PARSE after a later item fails validation; its own
+ * outcome does not affect recognition against the parent in the same receipt chain.
+ */
 final class ProductionCallSignals implements AutoCloseable {
     static final String SIGNAL_MISMATCH = "INCONCLUSIVE_SIGNAL_MISMATCH";
     private static final String SCHEMA_OR_PARSE = "SCHEMA_OR_PARSE";
@@ -24,6 +27,7 @@ final class ProductionCallSignals implements AutoCloseable {
     private static final String CONSISTENCY_RETRY = "_consistency_retry";
     private static final String MISSING_FIELD = "Missing production signal field: ";
     record Signal(String operation, String route, String model, int attempt, String outcome, String batchId) {}
+    private record Chain(Signal parent, ArmAssertingInterceptor.CallReceipt parentReceipt, int retries) {}
     private final Logger logger = (Logger) LoggerFactory.getLogger(OpenAiLlmStudyPackService.class);
     private final Queue<ILoggingEvent> events = new ConcurrentLinkedQueue<>();
     private final AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
@@ -73,9 +77,7 @@ final class ProductionCallSignals implements AutoCloseable {
         int sequence = 0;
         int retrySequence = 0;
         String sequentialGroup = null;
-        Signal parent = null;
-        ArmAssertingInterceptor.CallReceipt parentReceipt = null;
-        int parentRetries = 0;
+        Map<String, Chain> chains = new HashMap<>();
         for (int index = 0; index < receipts.size(); index++) {
             ArmAssertingInterceptor.CallReceipt receipt = receipts.get(index);
             MeteringInterceptor.Call call = receipt.call();
@@ -84,41 +86,38 @@ final class ProductionCallSignals implements AutoCloseable {
             Signal signal = matching == null ? null : matching.poll();
             if (signal == null || !Set.of("SUCCESS", SCHEMA_OR_PARSE, HTTP_ERROR, TIMEOUT)
                     .contains(signal.outcome())) return mismatch();
+            String key = batch == null ? "" : batch;
+            Chain chain = chains.get(key);
+            boolean verifiedRetry = chain != null
+                    && signal.operation().equals(chain.parent().operation() + CONSISTENCY_RETRY)
+                    && receipt.questionCount() == 1
+                    && signal.route().equals(chain.parent().route())
+                    && signal.model().equals(chain.parent().model())
+                    && signal.attempt() == chain.parent().attempt()
+                    && SCHEMA_OR_PARSE.equals(chain.parent().outcome())
+                    && chain.parentReceipt().call().status() >= 200
+                    && chain.parentReceipt().call().status() < 300
+                    && chain.retries() < chain.parentReceipt().questionCount();
+            if (verifiedRetry) {
+                chains.put(key, new Chain(chain.parent(), chain.parentReceipt(), chain.retries() + 1));
+                groupIds.add(caseId + "-cretry-" + ++retrySequence);
+                attempts.add(signal.attempt());
+                kinds.add(switch (signal.outcome()) {
+                    case HTTP_ERROR -> AttemptOutcome.Kind.HTTP_ERROR;
+                    case TIMEOUT -> AttemptOutcome.Kind.TIMEOUT;
+                    default -> AttemptOutcome.Kind.OK;
+                });
+                if (SCHEMA_OR_PARSE.equals(signal.outcome())) parseFailures.add(index);
+                continue;
+            }
             String group;
             if (batch == null) {
-                boolean verifiedRetry = parent != null && parentReceipt != null
-                        && signal.operation().endsWith(CONSISTENCY_RETRY)
-                        && signal.operation().equals(parent.operation() + CONSISTENCY_RETRY)
-                        && receipt.questionCount() == 1
-                        && signal.route().equals(parent.route()) && signal.model().equals(parent.model())
-                        && signal.attempt() == parent.attempt()
-                        && SCHEMA_OR_PARSE.equals(parent.outcome())
-                        && parentReceipt.call().status() >= 200 && parentReceipt.call().status() < 300
-                        && parentRetries < parentReceipt.questionCount();
-                if (verifiedRetry) {
-                    group = caseId + "-cretry-" + ++retrySequence;
-                    parentRetries++;
-                } else {
-                    if (signal.attempt() == 1) sequentialGroup = caseId + "-seq-" + ++sequence;
-                    group = sequentialGroup;
-                    parent = signal;
-                    parentReceipt = receipt;
-                    parentRetries = 0;
-                }
-                if (verifiedRetry) {
-                    groupIds.add(group);
-                    attempts.add(signal.attempt());
-                    kinds.add(switch (signal.outcome()) {
-                        case HTTP_ERROR -> AttemptOutcome.Kind.HTTP_ERROR;
-                        case TIMEOUT -> AttemptOutcome.Kind.TIMEOUT;
-                        default -> AttemptOutcome.Kind.OK;
-                    });
-                    if (SCHEMA_OR_PARSE.equals(signal.outcome())) parseFailures.add(index);
-                    continue;
-                }
+                if (signal.attempt() == 1) sequentialGroup = caseId + "-seq-" + ++sequence;
+                group = sequentialGroup;
             } else {
                 group = batch;
             }
+            chains.put(key, new Chain(signal, receipt, 0));
             if (group == null || signal.attempt() != lastAttempt.getOrDefault(group, 0) + 1)
                 return mismatch();
             lastAttempt.put(group, signal.attempt());
