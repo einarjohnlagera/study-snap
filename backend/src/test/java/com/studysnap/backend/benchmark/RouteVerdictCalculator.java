@@ -61,12 +61,21 @@ final class RouteVerdictCalculator {
     record ArmResult(Evidence evidence, Set<String> t3Components, boolean critical,
                      String finalFailureClass, List<Recheck> rechecks, boolean providerRejected,
                      boolean unusable, int criticalQuestions, int unresolvedQuestions,
-                     String unresolvedCause) {
+                     String unresolvedCause, boolean structuralSuccess) {
         ArmResult {
             if (criticalQuestions < 0 || unresolvedQuestions < 0 || critical != (criticalQuestions > 0))
                 throw new InvalidCaseSet("Inconsistent arm critical counts");
+            if (structuralSuccess && (finalFailureClass != null
+                    || evidence != Evidence.SCORED && evidence != Evidence.UNSCORABLE))
+                throw new InvalidCaseSet("Invalid structural success carrier");
             t3Components = t3Components == null ? Set.of() : Set.copyOf(t3Components);
             rechecks = rechecks == null ? List.of() : List.copyOf(rechecks);
+        }
+        ArmResult(Evidence evidence, Set<String> t3Components, boolean critical,
+                  String finalFailureClass, List<Recheck> rechecks, boolean providerRejected,
+                  boolean unusable, int criticalQuestions, int unresolvedQuestions, String unresolvedCause) {
+            this(evidence, t3Components, critical, finalFailureClass, rechecks, providerRejected,
+                    unusable, criticalQuestions, unresolvedQuestions, unresolvedCause, false);
         }
         ArmResult(Evidence evidence, Set<String> t3Components, boolean critical,
                   String finalFailureClass, List<Recheck> rechecks, boolean providerRejected,
@@ -607,13 +616,15 @@ final class RouteVerdictCalculator {
                 if (baseline.cause != null) causes.add(baseline.cause);
                 if (candidate.cause != null) causes.add(candidate.cause);
             }
-            boolean baselineOriginalSucceeded = record.baseline().finalFailureClass() == null
-                    && record.baseline().evidence() == Evidence.SCORED;
+            boolean baselineT1Succeeded = record.baseline().finalFailureClass() == null
+                    && (record.baseline().evidence() == Evidence.SCORED
+                        || p.frbEnabled && !p.frbClassBWorkflows.contains(name)
+                            && record.baseline().structuralSuccess());
             MutableGroup group = record.subgroup() == null ? null : groups.get(record.subgroup());
             if (candidate.confirmedT1 && baseline.confirmedT1) {
                 sharedT1++;
                 if (group != null) group.sharedT1++;
-            } else if (candidate.confirmedT1 && !baseline.incomplete && baselineOriginalSucceeded) {
+            } else if (candidate.confirmedT1 && baselineT1Succeeded) {
                 candidateT1++;
                 if (group != null) group.candidateT1++;
             } else if (baseline.confirmedT1 && !candidate.incomplete) {
@@ -624,11 +635,11 @@ final class RouteVerdictCalculator {
                 incomplete = true;
                 unresolved.add(Tier.T1);
             }
-            if (candidate.confirmedT1 && !baselineOriginalSucceeded && !baseline.confirmedT1) {
+            if (candidate.confirmedT1 && !baselineT1Succeeded && !baseline.confirmedT1) {
                 incomplete = true;
                 unresolved.add(Tier.T1);
             }
-            if (candidate.confirmedT1 && baselineOriginalSucceeded && !baseline.confirmedT1)
+            if (candidate.confirmedT1 && baselineT1Succeeded && !baseline.confirmedT1)
                 failures.add(Tier.T1);
             if (!p.frbEnabled && record.candidate().providerRejected()
                     && !record.baseline().providerRejected()) failures.add(Tier.T1);

@@ -166,7 +166,7 @@ class ProviderRejectionFrbPipelineTest {
         return (boolean) method.invoke(null, CASE, frozen, evidence);
     }
 
-    @Test void repeatedRejectionsConfirmT1AndFailedFirstRepeatDoesNotBreakPacketLoad() throws Exception {
+    @Test void repeatedRejectionsConfirmT1WithStructuralBaselineAndFailedFirstRepeatDoesNotBreakPacketLoad() throws Exception {
         Prepared prepared = prepared(RepeatKind.SAME, RepeatKind.SAME);
         ResultsPipeline.Result result = ResultsPipeline.runFrb(prepared.run(), prepared.frb());
         assertThat(result.routes().get(ROUTE).verdict()).isEqualTo(RouteVerdictCalculator.Verdict.FAIL);
