@@ -32,7 +32,20 @@ record RecheckReceipt(String head, String freezeSha256, String arm, String model
                   RouteVerdictCalculator.Evidence evidence, String protocolDeviation,
                   String deliveredOutputSha256, String deliveredOutputsFileSha256,
                   boolean providerRejected,
-                  @JsonInclude(JsonInclude.Include.NON_NULL) List<RejectedCall> rejectedCalls) {
+                  @JsonInclude(JsonInclude.Include.NON_NULL) List<RejectedCall> rejectedCalls,
+                  @JsonInclude(JsonInclude.Include.NON_NULL) String failureEvidence) {
+        Repeat {
+            Stage1Receipt.validateFailureEvidence(
+                    finalFailureClass == null ? CaseArmOutcome.State.COMPLETE : CaseArmOutcome.State.FAILED,
+                    finalFailureClass, failureEvidence);
+        }
+        Repeat(int recheckIndex, String finalFailureClass,
+               RouteVerdictCalculator.Evidence evidence, String protocolDeviation,
+               String deliveredOutputSha256, String deliveredOutputsFileSha256,
+               boolean providerRejected, List<RejectedCall> rejectedCalls) {
+            this(recheckIndex, finalFailureClass, evidence, protocolDeviation,
+                    deliveredOutputSha256, deliveredOutputsFileSha256, providerRejected, rejectedCalls, null);
+        }
         Repeat(int recheckIndex, String finalFailureClass,
                RouteVerdictCalculator.Evidence evidence, String protocolDeviation,
                String deliveredOutputSha256, String deliveredOutputsFileSha256,
@@ -44,7 +57,7 @@ record RecheckReceipt(String head, String freezeSha256, String arm, String model
                RouteVerdictCalculator.Evidence evidence, String protocolDeviation,
                String deliveredOutputSha256, String deliveredOutputsFileSha256) {
             this(recheckIndex, finalFailureClass, evidence, protocolDeviation,
-                    deliveredOutputSha256, deliveredOutputsFileSha256, false, null);
+                    deliveredOutputSha256, deliveredOutputsFileSha256, false);
         }
     }
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();

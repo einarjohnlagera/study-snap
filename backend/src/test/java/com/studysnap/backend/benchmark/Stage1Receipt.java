@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Sections 5, 7 and 10 private, content-free execution and paired-input receipts. */
 record Stage1Receipt(String head, String freezeSha256, String arm, String model,
@@ -21,6 +22,25 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                      int ledgerRecordCount, boolean unreconciled, String caseSetSha256,
                      List<CaseRow> cases, Map<String, RouteVerdictCalculator.Tier> triggers,
                      String deliveredOutputsFileSha256) {
+    static final class InvalidFailureEvidence extends RuntimeException {
+        InvalidFailureEvidence(String message) { super(message); }
+    }
+    private static final int MAX_FAILURE_EVIDENCE_LENGTH = 8192;
+    private static final String TERMINAL = "(?:HTTP_ERROR|TIMEOUT|SCHEMA_OR_PARSE|SUCCESS|UNKNOWN):[0-9]{1,3}";
+    private static final Pattern FAILURE_EVIDENCE = Pattern.compile(
+            "thrown=(?:none|[A-Za-z0-9_$]{0,128})(?:;code=[A-Za-z0-9_]{0,64})?"
+                    + "(?:;terminals=(?:none|" + TERMINAL + "(?:," + TERMINAL + ")*);rule="
+                    + "(?:ZERO|ALIGNMENT|REJECTION|COUNT|THROWN|CONSISTENCY_UNSEPARATED|CONSISTENCY|R[1-5]|SUCCESS)"
+                    + ";delivered=[0-9]{1,6}/[0-9]{1,6}(?:;retries=[1-9][0-9]{0,5})?|;rule=HARNESS)");
+
+    /** Class-B adapters supply no failure evidence; this validates only an optional class-A report. */
+    static void validateFailureEvidence(CaseArmOutcome.State state, String failureClass, String evidence) {
+        if (evidence == null) return;
+        if (state == CaseArmOutcome.State.COMPLETE || failureClass == null
+                || evidence.length() > MAX_FAILURE_EVIDENCE_LENGTH
+                || !FAILURE_EVIDENCE.matcher(evidence).matches())
+            throw new InvalidFailureEvidence("Invalid failure evidence");
+    }
     Stage1Receipt(String head, String freezeSha256, String arm, String model,
                   StageCapLedger.Stage stage, Instant startedAt, Instant endedAt,
                   int ledgerRecordCount, boolean unreconciled, String caseSetSha256,
@@ -45,7 +65,8 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                    String failureClass, BigDecimal conservativeUsd, BigDecimal billedUsd,
                    List<Signal> llmCalls, List<String> attempt1BodyHashes,
                    String deliveredOutputSha256,
-                   @JsonInclude(JsonInclude.Include.NON_NULL) Integer deliveredQuestionCount) {
+                   @JsonInclude(JsonInclude.Include.NON_NULL) Integer deliveredQuestionCount,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) String failureEvidence) {
         static final class InvalidDeliveryCount extends RuntimeException {
             InvalidDeliveryCount(String message) { super(message); }
         }
@@ -53,6 +74,16 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
             if (deliveredQuestionCount != null && (deliveredQuestionCount < 0
                     || state != CaseArmOutcome.State.FAILED || !"SHORT_DELIVERY".equals(failureClass)))
                 throw new InvalidDeliveryCount("Count requires a failed short delivery");
+            validateFailureEvidence(state, failureClass, failureEvidence);
+        }
+        CaseRow(String id, String workflow, String manifestRowSha256,
+                CaseArmOutcome.State state, boolean firstAttemptClean, boolean finalSuccess,
+                String failureClass, BigDecimal conservativeUsd, BigDecimal billedUsd,
+                List<Signal> llmCalls, List<String> attempt1BodyHashes, String deliveredOutputSha256,
+                Integer deliveredQuestionCount) {
+            this(id, workflow, manifestRowSha256, state, firstAttemptClean, finalSuccess,
+                    failureClass, conservativeUsd, billedUsd, llmCalls, attempt1BodyHashes,
+                    deliveredOutputSha256, deliveredQuestionCount, null);
         }
         CaseRow(String id, String workflow, String manifestRowSha256,
                 CaseArmOutcome.State state, boolean firstAttemptClean, boolean finalSuccess,
@@ -117,7 +148,8 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                     rowHashes.get(outcome.caseArmId()), outcome.state(), outcome.firstAttemptClean(),
                     outcome.finalSuccess(), outcome.failureClass(), outcome.conservativeUsd(),
                     outcome.billedUsd(), List.copyOf(signals), bodyHashes,
-                    delivered.lineSha256().get(outcome.caseArmId()), outcome.deliveredQuestionCount()));
+                    delivered.lineSha256().get(outcome.caseArmId()), outcome.deliveredQuestionCount(),
+                    outcome.failureEvidence()));
         }
         return new Stage1Receipt(freeze.head(), freeze.sha256(), arm, model, stage, started,
                 Instant.now(), run.ledger().recordCount(), run.ledger().unreconciled(),

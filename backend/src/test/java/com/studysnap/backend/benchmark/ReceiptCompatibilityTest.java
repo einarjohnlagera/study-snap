@@ -43,7 +43,31 @@ class ReceiptCompatibilityTest {
         Files.writeString(oldStage, stageBytes);
         Files.writeString(oldRecheck, recheckBytes);
         assertThat(Stage1Receipt.read(oldStage).cases().getFirst().llmCalls().getFirst().errorCode()).isNull();
+        assertThat(Stage1Receipt.read(oldStage).cases().getFirst().failureEvidence()).isNull();
         assertThat(RecheckReceipt.read(oldRecheck).cases().getFirst().repeats().getFirst().rejectedCalls())
                 .isNull();
+        assertThat(RecheckReceipt.read(oldRecheck).cases().getFirst().repeats().getFirst().failureEvidence())
+                .isNull();
+    }
+
+    @Test void evidenceIsLastAndDeterministicInBothReceiptRows() throws Exception {
+        String evidence = "thrown=none;terminals=none;rule=ZERO;delivered=0/1";
+        Stage1Receipt.CaseRow row = new Stage1Receipt.CaseRow("case", "workflow", "hash",
+                CaseArmOutcome.State.FAILED, false, false, "NO_RECEIPTS", BigDecimal.ZERO,
+                BigDecimal.ZERO, List.of(), List.of(), null, null, evidence);
+        String stageRow = """
+                {"id":"case","workflow":"workflow","manifestRowSha256":"hash","state":"FAILED","firstAttemptClean":false,"finalSuccess":false,"failureClass":"NO_RECEIPTS","conservativeUsd":0,"billedUsd":0,"llmCalls":[],"attempt1BodyHashes":[],"deliveredOutputSha256":null,"failureEvidence":"thrown=none;terminals=none;rule=ZERO;delivered=0/1"}
+                """.strip();
+        assertThat(JSON.writeValueAsString(row)).isEqualTo(stageRow);
+        assertThat(JSON.writeValueAsString(JSON.readValue(stageRow, Stage1Receipt.CaseRow.class)))
+                .isEqualTo(stageRow);
+        RecheckReceipt.Repeat repeat = new RecheckReceipt.Repeat(1, "NO_RECEIPTS",
+                RouteVerdictCalculator.Evidence.SCORED, null, null, "file", false, null, evidence);
+        String recheckRow = """
+                {"recheckIndex":1,"finalFailureClass":"NO_RECEIPTS","evidence":"SCORED","protocolDeviation":null,"deliveredOutputSha256":null,"deliveredOutputsFileSha256":"file","providerRejected":false,"failureEvidence":"thrown=none;terminals=none;rule=ZERO;delivered=0/1"}
+                """.strip();
+        assertThat(JSON.writeValueAsString(repeat)).isEqualTo(recheckRow);
+        assertThat(JSON.writeValueAsString(JSON.readValue(recheckRow, RecheckReceipt.Repeat.class)))
+                .isEqualTo(recheckRow);
     }
 }
