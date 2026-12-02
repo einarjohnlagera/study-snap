@@ -292,6 +292,11 @@ class ShortDeliveryAttributionTest {
         RouteVerdictCalculator.CaseRecord record = result.caseRecords().get(ROUTE).stream()
                 .filter(value -> CASE.equals(value.id())).findFirst().orElseThrow();
         assertThat(record.candidate().unresolvedCause()).isNull();
+        assertThat(record.baseline().structuralSuccess()).isTrue();
+        assertThat(record.baseline().evidence()).isEqualTo(RouteVerdictCalculator.Evidence.UNSCORABLE);
+        assertThat(result.routes().get(ROUTE).verdict()).isEqualTo(RouteVerdictCalculator.Verdict.FAIL);
+        assertThat(result.routes().get(ROUTE).failedTiers()).contains(RouteVerdictCalculator.Tier.T1);
+        assertThat(note(result).candidateOnlyT1()).isEqualTo(1);
         assertThat(note(result).causes()).doesNotContain(CANDIDATE_CAUSE);
         JsonNode delivery = JSON.readTree(result.report().toFile()).path(SHORT_DELIVERY_FIELD).get(0);
         assertThat(delivery.path(TREATMENT_FIELD).asText()).isEqualTo(RECHECKED);

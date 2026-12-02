@@ -346,7 +346,8 @@ final class ResultsPipeline {
                                 .anyMatch(call -> SUCCESS_OUTCOME.equals(call.outcome()));
                     c = new RouteVerdictCalculator.ArmResult(c.evidence(), c.t3Components(), c.critical(),
                             c.finalFailureClass(), c.rechecks(), baselineSuccess, c.unusable(),
-                            c.criticalQuestions(), c.unresolvedQuestions());
+                            c.criticalQuestions(), c.unresolvedQuestions(), c.unresolvedCause(),
+                            c.structuralSuccess());
                 }
                 if (excluded && !recheckedFailure && !findings.isEmpty()) {
                     String baselineCause = findings.stream().filter(f -> BASELINE_ROLE.equals(f.role()))
@@ -714,7 +715,7 @@ final class ResultsPipeline {
             RouteVerdictCalculator.ArmResult arm, String cause) {
         return new RouteVerdictCalculator.ArmResult(arm.evidence(), arm.t3Components(), arm.critical(),
                 arm.finalFailureClass(), arm.rechecks(), arm.providerRejected(), arm.unusable(),
-                arm.criticalQuestions(), arm.unresolvedQuestions(), cause);
+                arm.criticalQuestions(), arm.unresolvedQuestions(), cause, arm.structuralSuccess());
     }
 
     /** Receipt-side class-A attribution only. A stopped row is inconclusive, while legacy short
@@ -824,8 +825,14 @@ final class ResultsPipeline {
                     facts != null && facts.critical(), row.failureClass(), rechecks, rejected, !successCall);
         int critical = counts == null ? 0 : counts.criticalQuestions();
         int unresolved = counts == null ? fixture.requiredQuestions() : counts.unresolvedQuestions();
+        boolean structuralSuccess = facts == null && !CLASS_B_WORKFLOWS.contains(fixture.workflow())
+                && !unmetered && successCall && row.state() == CaseArmOutcome.State.COMPLETE
+                && row.finalSuccess() && row.failureClass() == null
+                && structurallyComplete(output, fixture) && output.content().isArray()
+                && output.content().size() == fixture.requiredQuestions();
         return new RouteVerdictCalculator.ArmResult(evidence, components, critical > 0,
-                row.failureClass(), rechecks, rejected, !successCall, critical, unresolved);
+                row.failureClass(), rechecks, rejected, !successCall, critical, unresolved,
+                null, structuralSuccess);
     }
 
     static boolean recoveredFallback(Stage1Receipt.CaseRow row) {
