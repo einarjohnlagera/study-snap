@@ -22,6 +22,7 @@ import java.util.TreeSet;
 final class RouteVerdictCalculator {
     private static final String ISOLATED_FINAL_FAILURE = "ISOLATED_FINAL_FAILURE";
     private static final String HARNESS_REGRESSION = "HARNESS_REGRESSION";
+    private static final String SYSTEMATIC_FAILURE_UNATTRIBUTED = "SYSTEMATIC_FAILURE_UNATTRIBUTED";
     private static final String RECHECK_MIXED = "RECHECK_MIXED";
     private static final String RECHECK_UNRESOLVED = "RECHECK_UNRESOLVED";
     private static final String EQUIVALENT = "EQUIVALENT";
@@ -61,12 +62,15 @@ final class RouteVerdictCalculator {
     record ArmResult(Evidence evidence, Set<String> t3Components, boolean critical,
                      String finalFailureClass, List<Recheck> rechecks, boolean providerRejected,
                      boolean unusable, int criticalQuestions, int unresolvedQuestions,
-                     String unresolvedCause, boolean structuralSuccess) {
+                     String unresolvedCause, boolean structuralSuccess, boolean unattributedFailure) {
         ArmResult {
             if (criticalQuestions < 0 || unresolvedQuestions < 0 || critical != (criticalQuestions > 0))
                 throw new InvalidCaseSet("Inconsistent arm critical counts");
+            if (unusable && unattributedFailure)
+                throw new InvalidCaseSet("Arm failure attribution is mutually exclusive");
             if (structuralSuccess && (finalFailureClass != null
-                    || evidence != Evidence.SCORED && evidence != Evidence.UNSCORABLE))
+                    || evidence != Evidence.SCORED && evidence != Evidence.UNSCORABLE
+                    || unusable || unattributedFailure))
                 throw new InvalidCaseSet("Invalid structural success carrier");
             t3Components = t3Components == null ? Set.of() : Set.copyOf(t3Components);
             rechecks = rechecks == null ? List.of() : List.copyOf(rechecks);
@@ -76,6 +80,13 @@ final class RouteVerdictCalculator {
                   boolean unusable, int criticalQuestions, int unresolvedQuestions, String unresolvedCause) {
             this(evidence, t3Components, critical, finalFailureClass, rechecks, providerRejected,
                     unusable, criticalQuestions, unresolvedQuestions, unresolvedCause, false);
+        }
+        ArmResult(Evidence evidence, Set<String> t3Components, boolean critical,
+                  String finalFailureClass, List<Recheck> rechecks, boolean providerRejected,
+                  boolean unusable, int criticalQuestions, int unresolvedQuestions,
+                  String unresolvedCause, boolean structuralSuccess) {
+            this(evidence, t3Components, critical, finalFailureClass, rechecks, providerRejected,
+                    unusable, criticalQuestions, unresolvedQuestions, unresolvedCause, structuralSuccess, false);
         }
         ArmResult(Evidence evidence, Set<String> t3Components, boolean critical,
                   String finalFailureClass, List<Recheck> rechecks, boolean providerRejected,
@@ -585,7 +596,7 @@ final class RouteVerdictCalculator {
         int d = 0, candidateT3 = 0, baselineT3 = 0, sharedT3 = 0;
         int candidateT2 = 0, baselineT2 = 0, sharedT2 = 0;
         int candidateT1 = 0, baselineT1 = 0, sharedT1 = 0;
-        int unusable = 0;
+        int unusable = 0, unattributed = 0;
         int included = 0;
         Set<String> candidateOnlyCriticalIds = new LinkedHashSet<>();
         Map<String, Integer> candidateComponents = new LinkedHashMap<>();
@@ -593,6 +604,8 @@ final class RouteVerdictCalculator {
         Map<String, MutableGroup> groups = new LinkedHashMap<>();
         for (String group : p.workflows.get(name).subgroups().keySet()) groups.put(group, new MutableGroup());
         for (CaseRecord record : cases) {
+            if (p.frbEnabled && record.candidate() != null
+                    && record.candidate().unattributedFailure()) unattributed++;
             if (p.frbEnabled) {
                 String outcomes = armOutcomes(BASELINE, record.baseline(), false, p.t1RecheckCount);
                 String candidateOutcomes = armOutcomes(CANDIDATE, record.candidate(), true, p.t1RecheckCount);
@@ -677,6 +690,13 @@ final class RouteVerdictCalculator {
         }
         if (cases.size() >= p.unusableMinCases
                 && unusable / (double) cases.size() >= p.unusableFraction) failures.add(Tier.T1);
+        if (p.frbEnabled && cases.size() >= p.unusableMinCases
+                && unusable / (double) cases.size() < p.unusableFraction
+                && (unusable + unattributed) / (double) cases.size() >= p.unusableFraction) {
+            incomplete = true;
+            unresolved.add(Tier.T1);
+            causes.add(SYSTEMATIC_FAILURE_UNATTRIBUTED);
+        }
         int reserveCandidateOnly = 0;
         boolean deviation = !p.frbEnabled && candidateT2 == 0 && reserve != null;
         Set<String> reserveIds = new HashSet<>();
