@@ -23,12 +23,41 @@ class RecheckPlanTest {
     private static final String ASK = "ASK_COMPANION_UNAVAILABLE";
     private static final String SHORT = "SHORT_DELIVERY";
     private static final String DUPLICATE = "DUPLICATE_DELIVERY";
+    private static final String UNKNOWN = "UNKNOWN";
+    private static final String INPUT_COUNT = "INPUT_COUNT_MISMATCH";
+    private static final String APP_EXCEPTION = "AppException";
+    private static final String CLASS_B_EMPTY = "EMPTY_DELIVERED_OUTPUT";
     @TempDir Path temp;
 
     private FreezeRecord freeze(Set<String> eligible) {
         return new FreezeRecord("b".repeat(40), HASH, HASH, Map.of(), Map.of(),
                 Map.of(ARM, new FreezeRecord.Arm(MODEL, List.of(WORKFLOW))),
                 Map.of(WORKFLOW, MODEL), LocalDate.of(2026, 11, 14), eligible);
+    }
+
+    private RecheckPlan.Decision singleFailure(String failure, Set<String> frozen) throws Exception {
+        String id = "single";
+        Path file = temp.resolve("single-" + failure + ".jsonl");
+        CaseArmOutcome outcome = CaseArmOutcome.classify(id, List.of(), false, false, failure);
+        DeliveredOutputs.Written written = DeliveredOutputs.write(file, ARM, 0, List.of(outcome),
+                Map.of(id, WORKFLOW), Map.of(id, HASH), Map.of());
+        Stage1Receipt.CaseRow row = new Stage1Receipt.CaseRow(id, WORKFLOW, HASH,
+                CaseArmOutcome.State.FAILED, false, false, failure, BigDecimal.ZERO, BigDecimal.ZERO,
+                List.of(new Stage1Receipt.Signal("SUCCESS", 1, 1, 200)), List.of(HASH),
+                written.lineSha256().get(id));
+        Stage1Receipt receipt = new Stage1Receipt("b".repeat(40), HASH, ARM, MODEL,
+                StageCapLedger.Stage.STAGE_1, Instant.now(), Instant.now(), 1, false, HASH,
+                List.of(row), Map.of(), written.fileSha256());
+        return RecheckPlan.build(receipt, file, freeze(frozen), Map.of(id, HASH));
+    }
+
+    @Test void inMemoryFreezeCannotBypassNeverOrPreregisteredAllowlist() throws Exception {
+        assertThat(singleFailure(UNKNOWN, Set.of(UNKNOWN)).refused().getFirst().reason())
+                .isEqualTo("Failure class is never a T1 recheck trigger: UNKNOWN");
+        for (String failure : List.of(INPUT_COUNT, APP_EXCEPTION))
+            assertThat(singleFailure(failure, Set.of(failure)).refused().getFirst().reason())
+                    .isEqualTo("Failure class is not a preregistered T1 recheck trigger: " + failure);
+        assertThat(singleFailure(CLASS_B_EMPTY, Set.of(CLASS_B_EMPTY)).eligible()).hasSize(1);
     }
 
     @Test void frozenSetAndHttpStatusControlEligibilityWhileForbiddenClassesStayRefused() throws Exception {

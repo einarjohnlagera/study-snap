@@ -28,6 +28,9 @@ class RouteVerdictCalculatorTest {
     private static final String QUALITY_COMPONENT = "QUALITY";
     private static final String COST_COMPONENT = "COST";
     private static final String PARSE_FAILURE = "PARSE";
+    private static final String SCHEMA_FAILURE = "SCHEMA_OR_PARSE";
+    private static final String HTTP_FAILURE = "HTTP_ERROR";
+    private static final String UNKNOWN_FAILURE = "UNKNOWN";
     private static final String FIRST_COMPONENT = "FIRST";
     private static final String SECOND_COMPONENT = "SECOND";
     private static final String DIRECT_SUBGROUP = "DIRECT";
@@ -211,6 +214,33 @@ class RouteVerdictCalculatorTest {
         records.set(0, withArms(records.get(0), emptyArm(), failed));
         assertThat(calculate(p, CRITIQUE, records, Map.of()).failedTiers())
                 .contains(RouteVerdictCalculator.Tier.T1);
+    }
+
+    @Test void operationalRechecksCannotConfirmAnOriginalSchemaFailure() throws Exception {
+        FrozenGateParameters p = parameters();
+        List<RouteVerdictCalculator.CaseRecord> records = cases(p, CRITIQUE);
+        RouteVerdictCalculator.ArmResult failed = new RouteVerdictCalculator.ArmResult(
+                RouteVerdictCalculator.Evidence.UNSCORABLE, Set.of(), false, SCHEMA_FAILURE,
+                List.of(recheck(HTTP_FAILURE, null), recheck(HTTP_FAILURE, null)), false, false);
+        records.set(0, withArms(records.get(0), emptyArm(), failed));
+        RouteVerdictCalculator.RouteReport report = calculate(p, CRITIQUE, records, Map.of());
+        assertThat(report.verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
+        assertThat(report.workflows().get(ASK).candidateOnlyT1()).isZero();
+    }
+
+    /** CHARACTERIZES A HAZARD (AX-3): the calculator alone confirms a T1 from three equal UNKNOWN classes. The producer-side
+     *  guards (`FreezeRecord.load`, `RecheckPlan.refusal`) are what prevent it. Invert this test when a consumer-side
+     *  eligibility check is added to the results pipeline; do NOT "fix" it by reverting the guards. */
+    @Test void calculatorAloneWouldConfirmRepeatedUnknownWithoutEligibilityGuards() throws Exception {
+        FrozenGateParameters p = parameters();
+        List<RouteVerdictCalculator.CaseRecord> records = cases(p, CRITIQUE);
+        RouteVerdictCalculator.ArmResult failed = new RouteVerdictCalculator.ArmResult(
+                RouteVerdictCalculator.Evidence.UNSCORABLE, Set.of(), false, UNKNOWN_FAILURE,
+                List.of(recheck(UNKNOWN_FAILURE, null), recheck(UNKNOWN_FAILURE, null)), false, false);
+        records.set(0, withArms(records.get(0), emptyArm(), failed));
+        RouteVerdictCalculator.RouteReport report = calculate(p, CRITIQUE, records, Map.of());
+        assertThat(report.failedTiers()).contains(RouteVerdictCalculator.Tier.T1);
+        assertThat(report.workflows().get(ASK).candidateOnlyT1()).isEqualTo(1);
     }
 
     @Test void t1BothSameClassDifferentClassAndOneSuccess() throws Exception {
