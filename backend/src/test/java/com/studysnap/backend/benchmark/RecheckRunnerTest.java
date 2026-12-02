@@ -32,6 +32,7 @@ class RecheckRunnerTest {
     private static final String MODEL = "gpt-6-luna";
     private static final String KEY = "fake-secret-key";
     private static final String FAILURE = "SCHEMA_OR_PARSE";
+    private static final String FAILURE_EVIDENCE = "thrown=none;terminals=none;rule=ZERO;delivered=0/1";
     private static final String HASH = "a".repeat(64);
     private static final String HEAD = "b".repeat(40);
     private static final String INPUT = "cells have membranes";
@@ -65,7 +66,13 @@ class RecheckRunnerTest {
     private static final class SyntheticCall implements StageRunner.CaseCall {
         private final boolean delivered;
         private final String input;
-        SyntheticCall(boolean delivered, String input) { this.delivered = delivered; this.input = input; }
+        private final String failureEvidence;
+        SyntheticCall(boolean delivered, String input) { this(delivered, input, null); }
+        SyntheticCall(boolean delivered, String input, String failureEvidence) {
+            this.delivered = delivered;
+            this.input = input;
+            this.failureEvidence = failureEvidence;
+        }
         @Override public String id() { return CASE; }
         @Override public String cellId() { return CELL; }
         @Override public String generationId() { return CASE; }
@@ -78,8 +85,27 @@ class RecheckRunnerTest {
                                                         ArmAssertingInterceptor path) {
             client.post().uri("/responses").body(Map.of("model", MODEL, "input", input))
                     .retrieve().body(String.class);
-            return new StageRunner.CallResult(delivered, Set.of(), delivered ? null : FAILURE);
+            return new StageRunner.CallResult(delivered, Set.of(), delivered ? null : FAILURE,
+                    List.of(), Set.of(), List.of(), List.of(), null, failureEvidence);
         }
+    }
+
+    @Test void repeatPersistsFailureEvidenceFromRunnerOutcome() throws Exception {
+        AtomicInteger dispatches = new AtomicInteger();
+        ClientHttpRequestFactory stub = transport(dispatches);
+        StageCapLedger ledger = new StageCapLedger(Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.ONE));
+        Original original = original(ledger, stub);
+        Supplier<List<StageRunner.CaseCall>> calls = () -> List.of(new SyntheticCall(false, INPUT, FAILURE_EVIDENCE));
+        Path outputRoot = temp.resolve("evidence-rechecks");
+        RecheckReceipt rechecks = RecheckRunner.runOffline(input(temp.resolve("unused")), calls,
+                Map.of(CASE, HASH), original.receipt(), original.output(), ledger,
+                Map.of(CASE, new BigDecimal("0.002")), outputRoot, stub, freeze());
+        assertThat(rechecks.cases().getFirst().repeats())
+                .extracting(RecheckReceipt.Repeat::failureEvidence)
+                .containsExactly(FAILURE_EVIDENCE, FAILURE_EVIDENCE);
+        assertThat(RecheckReceipt.read(outputRoot.resolve("recheck-receipt.json")))
+                .isEqualTo(rechecks);
+        assertThat(dispatches.get()).isEqualTo(3);
     }
 
     private record Original(Stage1Receipt receipt, Path output) {}
