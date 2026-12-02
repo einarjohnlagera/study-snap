@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.http.HttpMethod;
@@ -71,6 +72,14 @@ class ClassAWorkflowAdaptersTest {
     private static final String CODE_UNAVAILABLE = "code=LLM_UNAVAILABLE";
     private static final String CODE_INVALID_OUTPUT = "code=LLM_INVALID_OUTPUT";
     private static final String ZERO_OF_FIVE = "delivered=0/5";
+    private static final String ZERO_OF_TWELVE = "delivered=0/12";
+    private static final String ZERO_OF_TWENTY_FOUR = "delivered=0/24";
+    private static final String TWENTY_OF_THIRTY = "delivered=20/30";
+    private static final String RULE_COUNT = "rule=COUNT";
+    private static final String RULE_R2 = "rule=R2";
+    private static final String RULE_THROWN = "rule=THROWN";
+    private static final String RETRIES_ONE = "retries=1";
+    private static final String CODE_REQUEST_FAILED = "code=LLM_REQUEST_FAILED";
     private static final String THROWN_WIRING = "thrown=SyntheticWiringFailure";
     private static final String TRANSPORT_ASSERTION = "synthetic transport assertion";
     private static final String ERROR_ENVELOPE = "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_json_schema\",\"message\":\"synthetic\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":100}}";
@@ -758,6 +767,187 @@ class ClassAWorkflowAdaptersTest {
 
     private ConsistencyStubFactory consistency(int badMain, boolean badRetry) {
         return new ConsistencyStubFactory(badMain, badRetry, 200, 200, false, false);
+    }
+
+    private ClassACaseManifest.Case boardThirty() {
+        ClassACaseManifest.Case base = caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 3);
+        return new ClassACaseManifest.Case(base.caseId(), base.workflow(), base.stratum(),
+                base.noteLevel(), base.domainContext(), base.subject(), base.quantitative(),
+                base.sources(), 30, base.difficulty(), base.reserve());
+    }
+
+    private StubFactory statusAt(int ordinal, int status, String envelope) {
+        return new StubFactory(false) {
+            @Override int status() { return forwarded.size() == ordinal ? status : 200; }
+            @Override String valid(JsonNode body) throws IOException {
+                return forwarded.size() == ordinal ? envelope : super.valid(body);
+            }
+        };
+    }
+
+    /** Plan single-source 503 and manifest-built 400: FAILED HTTP_ERROR R1,
+     * thrown=none, delivered=0/5. */
+    @Test void planSingleSourceHttpFailuresAreR1() throws Exception {
+        for (int status : List.of(503, 400)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 1)),
+                    statusAt(1, status, status == 400 ? ERROR_ENVELOPE : TRANSIENT_ERROR_ENVELOPE));
+            assertFailure(outcome, HTTP_ERROR, THROWN_NONE, "terminals=HTTP_ERROR:" + status,
+                    RULE_R1, ZERO_OF_FIVE);
+        }
+    }
+
+    /** Plan first-source 503: FAILED INPUT_COUNT_MISMATCH COUNT, delivered=0/5.
+     * Flip target, pending AX-1b-c. */
+    @Test void planFirstSource503AbortsWithCountMismatch() throws Exception {
+        StubFactory transport = statusAt(1, 503, TRANSIENT_ERROR_ENVELOPE);
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 2)), transport);
+        assertThat(transport.forwarded).hasSize(1);
+        assertFailure(outcome, INPUT_COUNT_MISMATCH, THROWN_NONE, RULE_COUNT, ZERO_OF_FIVE);
+    }
+
+    /** Plan second-source 503: FAILED HTTP_ERROR R1; second-source enveloped 400:
+     * FAILED UNKNOWN REJECTION, delivered=0/5 in both cases. */
+    @Test void planSecondSourceStatusUsesItsReceipt() throws Exception {
+        for (int status : List.of(503, 400)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 2)),
+                    statusAt(2, status, status == 400 ? ERROR_ENVELOPE : TRANSIENT_ERROR_ENVELOPE));
+            assertFailure(outcome, status == 400 ? UNKNOWN : HTTP_ERROR,
+                    status == 400 ? RULE_REJECTION : RULE_R1, ZERO_OF_FIVE);
+        }
+    }
+
+    /** Interview single-source 503 and manifest-built 400: FAILED HTTP_ERROR R1,
+     * thrown LLM_REQUEST_FAILED, delivered=0/5. */
+    @Test void interviewSingleSourceHttpFailuresAreR1() throws Exception {
+        for (int status : List.of(503, 400)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 1)),
+                    statusAt(1, status, status == 400 ? ERROR_ENVELOPE : TRANSIENT_ERROR_ENVELOPE));
+            assertFailure(outcome, HTTP_ERROR, CODE_REQUEST_FAILED, RULE_R1, ZERO_OF_FIVE);
+        }
+    }
+
+    /** Interview first-source timeout: FAILED INPUT_COUNT_MISMATCH COUNT,
+     * thrown LLM_UNAVAILABLE, delivered=0/5. Flip target, pending AX-1b-c. */
+    @Test void interviewFirstSourceTimeoutAbortsWithCountMismatch() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 2)),
+                new StubFactory(false) { @Override boolean timeout() { return true; } });
+        assertFailure(outcome, INPUT_COUNT_MISMATCH, CODE_UNAVAILABLE, RULE_COUNT, ZERO_OF_FIVE);
+    }
+
+    /** Interview first-source enveloped 400: FAILED UNKNOWN REJECTION despite the count
+     * mismatch; second-source 400: FAILED UNKNOWN REJECTION, delivered=0/5. */
+    @Test void interviewSourceRejectionsRemainUnknown() throws Exception {
+        for (int ordinal : List.of(1, 2)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 2)),
+                    statusAt(ordinal, 400, ERROR_ENVELOPE));
+            assertFailure(outcome, UNKNOWN, CODE_REQUEST_FAILED, RULE_REJECTION, ZERO_OF_FIVE);
+        }
+    }
+
+    /** Board direct single-source 503 and manifest-built 400: FAILED HTTP_ERROR R1,
+     * thrown=none, delivered=0/12. */
+    @Test void boardSingleSourceHttpFailuresAreR1() throws Exception {
+        for (int status : List.of(503, 400)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 1)),
+                    statusAt(1, status, status == 400 ? ERROR_ENVELOPE : TRANSIENT_ERROR_ENVELOPE));
+            assertFailure(outcome, HTTP_ERROR, THROWN_NONE, RULE_R1, ZERO_OF_TWELVE);
+        }
+    }
+
+    /** Board direct first-source 400 with two sources: FAILED HTTP_ERROR R1, delivered=0/24
+     * because the contributor floor discards source two. Three sources: FAILED UNKNOWN
+     * REJECTION, delivered=20/30. A later-source 400 is also UNKNOWN REJECTION. */
+    @Test void boardRejectionRequiresFirstReceiptAndZeroDelivery() throws Exception {
+        CaseArmOutcome two = run(adapter(caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 2)),
+                statusAt(1, 400, ERROR_ENVELOPE));
+        assertFailure(two, HTTP_ERROR, RULE_R1, ZERO_OF_TWENTY_FOUR);
+        for (int ordinal : List.of(1, 2)) {
+            CaseArmOutcome three = run(adapter(boardThirty()), statusAt(ordinal, 400, ERROR_ENVELOPE));
+            assertFailure(three, UNKNOWN, RULE_REJECTION, TWENTY_OF_THIRTY);
+        }
+    }
+
+    /** Board direct three-source first-source parse failure on both attempts: FAILED
+     * SCHEMA_OR_PARSE R3, delivered=20/30; two-source floor gives delivered=0/24. */
+    @Test void boardFirstSourceParseFailureKeepsPartialCount() throws Exception {
+        for (ClassACaseManifest.Case item : List.of(boardThirty(),
+                caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 2))) {
+            CaseArmOutcome outcome = run(adapter(item), new StubFactory(false) {
+                @Override String valid(JsonNode body) throws IOException {
+                    return forwarded.size() <= 2 ? first(body) : super.valid(body);
+                }
+            });
+            assertFailure(outcome, SCHEMA_OR_PARSE, RULE_R3,
+                    item.sources().size() == 3 ? TWENTY_OF_THIRTY : ZERO_OF_TWENTY_FOUR);
+        }
+    }
+
+    /** Board direct three-source first-source timeout: FAILED TIMEOUT R2,
+     * delivered=20/30; two-source floor gives delivered=0/24. */
+    @Test void boardFirstSourceTimeoutKeepsPartialCount() throws Exception {
+        for (ClassACaseManifest.Case item : List.of(boardThirty(),
+                caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 2))) {
+            AtomicInteger calls = new AtomicInteger();
+            CaseArmOutcome outcome = run(adapter(item), new StubFactory(false) {
+                @Override boolean timeout(int ignoredOrdinal) { return calls.incrementAndGet() == 1; }
+            });
+            assertFailure(outcome, TIMEOUT, RULE_R2,
+                    item.sources().size() == 3 ? TWENTY_OF_THIRTY : ZERO_OF_TWENTY_FOUR);
+        }
+    }
+
+    /** Plan collection deduplicates a repeated second-source question without throwing:
+     * FAILED SHORT_DELIVERY R4, thrown=none, delivered=4/5. */
+    @Test void planCollectionDedupSilentlyShortensDelivery() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 2)),
+                new StubFactory(false) {
+                    @Override String valid(JsonNode body) throws IOException {
+                        ObjectNode response = (ObjectNode) json.readTree(super.valid(body));
+                        if (forwarded.size() == 2) {
+                            ObjectNode payload = (ObjectNode) json.readTree(response.path(OUTPUT_TEXT).asText());
+                            ((ObjectNode) payload.path(QUESTIONS).get(0))
+                                    .put("question", "Synthetic generated question 1-0?");
+                            response.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                        }
+                        return json.writeValueAsString(response);
+                    }
+                });
+        assertFailure(outcome, SHORT_DELIVERY, THROWN_NONE, "rule=R4", "delivered=4/5");
+    }
+
+    /** Plan recovered replacement: COMPLETE; retry 503: FAILED HTTP_ERROR R1,
+     * retries=1, delivered=4/5. */
+    @Test void planConsistencyRecoveryAndRetry503() throws Exception {
+        CaseArmOutcome recovered = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 1)),
+                consistency(1, false));
+        assertThat(recovered.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        CaseArmOutcome failed = run(adapter(caseFor(ClassACaseManifest.Workflow.PLAN_ADAPTIVE, 1)),
+                new ConsistencyStubFactory(1, false, 503, 200, false, false));
+        assertFailure(failed, HTTP_ERROR, RULE_R1, RETRIES_ONE, "delivered=4/5");
+    }
+
+    /** Interview recovered replacement: COMPLETE; retry 503: FAILED UNKNOWN THROWN,
+     * retries=1, delivered=0/5 because omission throws INVALID_INTERVIEW_PRACTICE_REQUEST.
+     * Teacher gives R1 for the same fixture; owner-visibility item O2. */
+    @Test void interviewConsistencyRecoveryAndRetry503() throws Exception {
+        CaseArmOutcome recovered = run(adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 1)),
+                consistency(1, false));
+        assertThat(recovered.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        CaseArmOutcome failed = run(adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 1)),
+                new ConsistencyStubFactory(1, false, 503, 200, false, false));
+        assertFailure(failed, UNKNOWN, "code=INVALID_INTERVIEW_PRACTICE_REQUEST", RULE_THROWN,
+                RETRIES_ONE, ZERO_OF_FIVE);
+    }
+
+    /** Board direct recovered replacement: COMPLETE; retry 503: FAILED HTTP_ERROR R1,
+     * retries=1, delivered=11/12; the sequential chain does not invoke Rule B. */
+    @Test void boardConsistencyRecoveryAndRetry503() throws Exception {
+        CaseArmOutcome recovered = run(adapter(caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 1)),
+                consistency(1, false));
+        assertThat(recovered.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        CaseArmOutcome failed = run(adapter(caseFor(ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, 1)),
+                new ConsistencyStubFactory(1, false, 503, 200, false, false));
+        assertFailure(failed, HTTP_ERROR, RULE_R1, RETRIES_ONE, "delivered=11/12");
     }
 
     /** Recovered Teacher and Note replacement: COMPLETE; firstAttemptClean=false, retried=false,
