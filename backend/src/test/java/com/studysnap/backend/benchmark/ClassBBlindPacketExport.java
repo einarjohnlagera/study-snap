@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -17,6 +18,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.SortedSet;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 
@@ -29,6 +31,8 @@ final class ClassBBlindPacketExport {
     record Output(String caseId, ClassBScoreAggregator.Arm arm, String text) {}
     record Export(List<ClassBScoreFiles.BlindItem> manifest, List<ClassBScoreAggregator.Key> armKey) {}
     record SealedResult(Export export, Path exclusionsFileOrNull, String exclusionsSha256OrNull) {}
+    record ScopedExport(Export export, Path exclusionsFile, String exclusionsSha256,
+                        SortedMap<String, SortedSet<String>> excludedArmsByCaseId) {}
 
     static final Pattern LEAK = Pattern.compile("(?i)(?:\\bbaseline\\b|\\bcandidate\\b|\\bluna\\b|"
             + "\\bsol\\b|\\bgpt(?:[-_. ]?[0-9])?\\b|\\b(?:codex|claude|gemini|openai|model|"
@@ -37,10 +41,156 @@ final class ClassBBlindPacketExport {
     private static final String NEWLINE = "\n";
     private static final String EXCLUSIONS_SUFFIX = ".exclusions.jsonl";
     private static final String RESERVE_EXPORT_PREFIX = "CLASS_B_RESERVE:";
+    private static final String PRIMARY_EXPORT_ID = "CLASS_B_PRIMARY";
+    private static final String PAID = "BASELINE_41";
+    private static final String MINI = "BASELINE_MINI";
+    private static final String SCOPED_TARGET_EXISTS = "Scoped export target already exists";
+    private static final String SCOPED_BAD_LABEL = "Scoped export arm labels differ from freeze";
+    private static final String SCOPED_MISSING_ROW = "Scoped receipt lacks case ";
     private static final String PRIVATE_DIRECTORY = "Private evaluation directory is unavailable to this exporter";
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
     @FunctionalInterface private interface PlacementChoice { boolean firstInA(String group, String caseId); }
     private ClassBBlindPacketExport() {}
+
+    /** Exports paired primary class-B fixtures from the exact pinned split manifest.
+     * A missing row in the required receipt refuses the export before selection, whereas the
+     * pipeline treats it as unusable. A selected non-textual output refuses only a paired fixture;
+     * the pipeline accepts non-textual non-array content and non-empty arrays at width one.
+     * Recheck row-hash disagreement is a selector-level evidence refusal, not an exclusion.
+     * Identity, workflow, row-hash and recheck consistency checks are owned by
+     * {@link ScopedOutputSelector}; the original receipt's head and case-set hash against the
+     * freeze are checked downstream, where the complete class-A and class-B case set exists.
+     * The sidecar seal binds exclusion case ids and reasons; artifact arms are audit-only and
+     * protected by their own detached digest. Consumers must reconcile the two after unlock.
+     * Scoped refusals throw ClassABlindPacketExport.InvalidScopedExport; the freeze anchor and
+     * sealed writer throw InvalidPlacementSeal, delivered evidence throws
+     * DeliveredOutputs.InvalidOutput, and packet content can throw InvalidPacket.
+     * This refusal is the class-B instance of ENG-25 (OPEN; resolve before any freeze): a candidate failing a whole small class-B workflow would make the export refuse after paid spend.
+     */
+    static ScopedExport exportScoped(List<ClassABlindPacketExport.ArmSource> sources,
+            Map<String, ClassBScoreAggregator.Arm> armLabels, Path packetDirectory,
+            Path armKeyPath, Path freezeFile, Path manifestFile, PlacementSecret secret) throws IOException {
+        if (sources == null || sources.isEmpty() || armLabels == null || packetDirectory == null
+                || armKeyPath == null || manifestFile == null)
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export input is missing");
+        Path exclusions = armKeyPath.resolveSibling(armKeyPath.getFileName() + EXCLUSIONS_SUFFIX);
+        if (Files.exists(PlacementSidecar.beside(armKeyPath), LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(armKeyPath, LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(exclusions, LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(IntegritySupport.detached(exclusions), LinkOption.NOFOLLOW_LINKS))
+            throw new ClassABlindPacketExport.InvalidScopedExport(SCOPED_TARGET_EXISTS);
+        List<Stage1Receipt> receipts = new ArrayList<>();
+        Map<String, ClassABlindPacketExport.ArmSource> byArm = new HashMap<>();
+        for (ClassABlindPacketExport.ArmSource source : sources) {
+            if (source == null || source.receipt() == null || source.receipt().arm() == null
+                    || source.deliveredOutputs() == null)
+                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export source is missing");
+            String arm = source.receipt().arm();
+            if (byArm.putIfAbsent(arm, source) != null)
+                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export duplicate arm: " + arm);
+            receipts.add(source.receipt());
+        }
+        PlacementFreezeAnchor.Binding placement = PlacementFreezeAnchor.require(freezeFile,
+                receipts, PRIMARY_EXPORT_ID);
+        if (secret == null || !secret.commitment().equals(placement.commitment()))
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export secret differs from freeze");
+        FreezeRecord freeze;
+        try { freeze = FreezeRecord.load(freezeFile); }
+        catch (FreezeRecord.InvalidFreeze exception) {
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export freeze is invalid");
+        }
+        if (!FreezeRecord.sha256(manifestFile).equals(
+                freeze.manifests().get(manifestFile.toAbsolutePath().toString())))
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export manifest is not pinned by exact path");
+        List<String> raw = Files.readAllLines(manifestFile, StandardCharsets.UTF_8);
+        List<ClassBCaseManifest.Case> fixtures;
+        try { fixtures = ClassBCaseManifest.loadRows(manifestFile); }
+        catch (RuntimeException exception) {
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export manifest is malformed");
+        }
+        if (fixtures.isEmpty() || fixtures.size() != raw.size()
+                || fixtures.stream().anyMatch(ClassBCaseManifest.Case::reserve))
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export requires primary fixtures");
+        FreezeRecord.Arm paid = freeze.arms().get(PAID);
+        FreezeRecord.Arm mini = freeze.arms().get(MINI);
+        if (paid == null || mini == null || armLabels.size() != byArm.size()
+                || !armLabels.keySet().equals(byArm.keySet()))
+            throw new ClassABlindPacketExport.InvalidScopedExport(SCOPED_BAD_LABEL);
+        String candidate = null;
+        for (Map.Entry<String, ClassBScoreAggregator.Arm> entry : armLabels.entrySet()) {
+            String arm = entry.getKey();
+            if (!freeze.arms().containsKey(arm) || entry.getValue() == null
+                    || entry.getValue() == ClassBScoreAggregator.Arm.BASELINE
+                        && !Set.of(PAID, MINI).contains(arm)
+                    || entry.getValue() == ClassBScoreAggregator.Arm.CANDIDATE
+                        && arm.startsWith("BASELINE_"))
+                throw new ClassABlindPacketExport.InvalidScopedExport(SCOPED_BAD_LABEL);
+            if (entry.getValue() == ClassBScoreAggregator.Arm.CANDIDATE) {
+                if (candidate != null)
+                    throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export has multiple candidates");
+                candidate = arm;
+            }
+        }
+        if (candidate == null)
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export requires one candidate");
+        List<ClassBCaseManifest.Case> paired = new ArrayList<>();
+        List<Output> outputs = new ArrayList<>();
+        SortedMap<String, SortedSet<String>> excludedArms = new TreeMap<>();
+        Set<String> workflows = new java.util.HashSet<>();
+        Set<String> pairedWorkflows = new java.util.HashSet<>();
+        for (int index = 0; index < fixtures.size(); index++) {
+            ClassBCaseManifest.Case fixture = fixtures.get(index);
+            String id = fixture.fixtureId();
+            String workflow = fixture.workflow().name();
+            String hash = FreezeRecord.sha256(raw.get(index).getBytes(StandardCharsets.UTF_8));
+            String baseline = paid.workflows().contains(workflow) ? PAID : MINI;
+            if (!byArm.containsKey(baseline) || armLabels.get(baseline) != ClassBScoreAggregator.Arm.BASELINE)
+                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export lacks baseline: " + baseline);
+            workflows.add(workflow);
+            ClassABlindPacketExport.ArmSource baselineSource = byArm.get(baseline);
+            ClassABlindPacketExport.ArmSource candidateSource = byArm.get(candidate);
+            requireScopedRow(baselineSource.receipt(), id, baseline);
+            requireScopedRow(candidateSource.receipt(), id, candidate);
+            DeliveredOutputs.Line baselineLine = ScopedOutputSelector.select(baselineSource.receipt(),
+                    baselineSource.deliveredOutputs(), baselineSource.rechecksOrNull(),
+                    baselineSource.recheckDirectoryOrNull(), id, workflow, hash, 1);
+            DeliveredOutputs.Line candidateLine = ScopedOutputSelector.select(candidateSource.receipt(),
+                    candidateSource.deliveredOutputs(), candidateSource.rechecksOrNull(),
+                    candidateSource.recheckDirectoryOrNull(), id, workflow, hash, 1);
+            if (baselineLine == null || candidateLine == null) {
+                SortedSet<String> missing = new TreeSet<>();
+                if (baselineLine == null) missing.add(baseline);
+                if (candidateLine == null) missing.add(candidate);
+                excludedArms.put(id, missing);
+                continue;
+            }
+            if (!baselineLine.content().isTextual() || !candidateLine.content().isTextual())
+                throw new ClassABlindPacketExport.InvalidScopedExport(
+                        "Scoped class-B paired output is not text: " + id);
+            paired.add(fixture);
+            pairedWorkflows.add(workflow);
+            outputs.add(new Output(id, ClassBScoreAggregator.Arm.BASELINE, baselineLine.content().textValue()));
+            outputs.add(new Output(id, ClassBScoreAggregator.Arm.CANDIDATE, candidateLine.content().textValue()));
+        }
+        if (paired.isEmpty())
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export has no paired fixtures");
+        for (String workflow : workflows)
+            if (!pairedWorkflows.contains(workflow))
+                throw new ClassABlindPacketExport.InvalidScopedExport(
+                        "Scoped export would omit workflow: " + workflow);
+        List<PlacementSidecar.Excluded> excluded = excludedArms.keySet().stream()
+                .map(id -> new PlacementSidecar.Excluded(id, PlacementSidecar.MISSING_ARM_OUTPUT)).toList();
+        SealedResult sealed = exportSealed(paired, outputs, packetDirectory, armKeyPath,
+                PRIMARY_EXPORT_ID, secret, placement.commitment(), placement.freezeSha256(),
+                PlacementSidecar.FILE_WRITER, excluded, true, excludedArms);
+        return new ScopedExport(sealed.export(), sealed.exclusionsFileOrNull(),
+                sealed.exclusionsSha256OrNull(), excludedArms);
+    }
+
+    private static void requireScopedRow(Stage1Receipt receipt, String id, String arm) {
+        if (receipt.cases().stream().noneMatch(row -> id.equals(row.id())))
+            throw new ClassABlindPacketExport.InvalidScopedExport(SCOPED_MISSING_ROW + id + " in " + arm);
+    }
 
     static Export export(List<ClassBCaseManifest.Case> fixtures, List<Output> outputs,
                          Path packetDirectory, Path armKeyPath, long seed) {
