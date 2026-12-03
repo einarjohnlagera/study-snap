@@ -19,6 +19,7 @@ final class PlacementSidecar {
     static final int SCHEMA_VERSION = 1;
     static final String CLASS_A = "CLASS_A";
     static final String CLASS_B = "CLASS_B";
+    static final String MISSING_ARM_OUTPUT = "MISSING_ARM_OUTPUT";
     record Group(String groupKey, List<String> caseIds) {}
     record Excluded(String caseId, String reason) {}
     record Reveal(int schemaVersion, String kind, String exportId, String commitment,
@@ -163,8 +164,10 @@ final class PlacementSidecar {
                 || reveal.groups() == null || reveal.excluded() == null
                 || reveal.freezeSha256() != null && !IntegritySupport.digest(reveal.freezeSha256()))
             throw new InvalidPlacementSeal();
-        if (CLASS_B.equals(reveal.kind()) && (!reveal.excluded().isEmpty()
-                || !"BASELINE".equals(reveal.firstArm()) || !"CANDIDATE".equals(reveal.secondArm())))
+        if (CLASS_B.equals(reveal.kind()) && (!"BASELINE".equals(reveal.firstArm())
+                || !"CANDIDATE".equals(reveal.secondArm())
+                || reveal.excluded().stream().anyMatch(row -> row == null
+                        || !MISSING_ARM_OUTPUT.equals(row.reason()))))
             throw new InvalidPlacementSeal();
         Set<String> ids = new HashSet<>();
         String previousGroup = null;
