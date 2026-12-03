@@ -15,6 +15,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 /** Arm-blind class-B human packet for preregistration section 7, Revision 2.2. */
@@ -25,12 +28,14 @@ final class ClassBBlindPacketExport {
     }
     record Output(String caseId, ClassBScoreAggregator.Arm arm, String text) {}
     record Export(List<ClassBScoreFiles.BlindItem> manifest, List<ClassBScoreAggregator.Key> armKey) {}
+    record SealedResult(Export export, Path exclusionsFileOrNull, String exclusionsSha256OrNull) {}
 
     static final Pattern LEAK = Pattern.compile("(?i)(?:\\bbaseline\\b|\\bcandidate\\b|\\bluna\\b|"
             + "\\bsol\\b|\\bgpt(?:[-_. ]?[0-9])?\\b|\\b(?:codex|claude|gemini|openai|model|"
             + "modelName|modelId|token|tokens|tokenCount|token_count|inputTokens|outputTokens|"
             + "input_tokens|output_tokens|reasoning_tokens|usage|costUsd)\\b)");
     private static final String NEWLINE = "\n";
+    private static final String EXCLUSIONS_SUFFIX = ".exclusions.jsonl";
     private static final String RESERVE_EXPORT_PREFIX = "CLASS_B_RESERVE:";
     private static final String PRIVATE_DIRECTORY = "Private evaluation directory is unavailable to this exporter";
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
@@ -40,7 +45,8 @@ final class ClassBBlindPacketExport {
     static Export export(List<ClassBCaseManifest.Case> fixtures, List<Output> outputs,
                          Path packetDirectory, Path armKeyPath, long seed) {
         return exportBody(fixtures, outputs, packetDirectory, armKeyPath, seed,
-                null, null, null, PlacementSidecar.FILE_WRITER, ClassBCaseManifest.Workflow::ordinal, null);
+                null, null, null, PlacementSidecar.FILE_WRITER, ClassBCaseManifest.Workflow::ordinal, null,
+                List.of(), false, null).export();
     }
 
     /** Test-fixture labels: receipt arms literally named BASELINE and CANDIDATE. */
@@ -136,10 +142,38 @@ final class ClassBBlindPacketExport {
                          Path packetDirectory, Path armKeyPath, String exportId,
                          PlacementSecret secret, String expectedCommitment, String freezeSha256OrNull,
                          PlacementSidecar.Writer writer) {
+        return exportSealed(fixtures, outputs, packetDirectory, armKeyPath, exportId, secret,
+                expectedCommitment, freezeSha256OrNull, writer, List.of(), false, null).export();
+    }
+
+    /** Test seam and shared entry; the scoped overload of Brief 5h-3b-1a is its production caller.
+     * The arms in the artifact are key-side data: no key-free or FRB path may read it before unlock.
+     * The seal pins only the sidecar's case ids and reasons, never the arms.
+     * Invalid declarations and I/O failures throw InvalidPlacementSeal; a packet leak throws InvalidPacket.
+     */
+    static SealedResult exportSealed(List<ClassBCaseManifest.Case> fixtures, List<Output> outputs,
+                                    Path packetDirectory, Path armKeyPath, String exportId,
+                                    PlacementSecret secret, String expectedCommitment, String freezeSha256OrNull,
+                                    PlacementSidecar.Writer writer, List<PlacementSidecar.Excluded> excluded,
+                                    boolean writeExclusionsArtifact,
+                                    SortedMap<String, SortedSet<String>> excludedArmsOrNull) {
         if (secret == null || !IntegritySupport.digest(expectedCommitment)
                 || !secret.commitment().equals(expectedCommitment) || fixtures == null
                 || fixtures.isEmpty() || writer == null)
             throw new InvalidPlacementSeal();
+        if (excluded == null || (!writeExclusionsArtifact && (!excluded.isEmpty() || excludedArmsOrNull != null)))
+            throw new InvalidPlacementSeal();
+        if (writeExclusionsArtifact) {
+            if (excludedArmsOrNull == null) throw new InvalidPlacementSeal();
+            Set<String> excludedIds = new java.util.HashSet<>();
+            for (PlacementSidecar.Excluded row : excluded)
+                if (row == null || row.caseId() == null || !excludedIds.add(row.caseId()))
+                    throw new InvalidPlacementSeal();
+            if (!excludedIds.equals(excludedArmsOrNull.keySet())
+                    || excludedArmsOrNull.values().stream().anyMatch(arms -> arms == null || arms.isEmpty()
+                            || arms.stream().anyMatch(arm -> arm == null || arm.isBlank())))
+                throw new InvalidPlacementSeal();
+        }
         if ("CLASS_B_PRIMARY".equals(exportId)) {
             if (fixtures.stream().anyMatch(fixture -> fixture == null || fixture.reserve()))
                 throw new InvalidPlacementSeal();
@@ -152,19 +186,25 @@ final class ClassBBlindPacketExport {
         Path sidecar = PlacementSidecar.beside(armKeyPath);
         if (Files.exists(sidecar, LinkOption.NOFOLLOW_LINKS)) throw new InvalidPlacementSeal();
         PlacementSidecar.requireOutsidePackets(sidecar, packetDirectory);
+        List<PlacementSidecar.Excluded> sorted = excluded.stream()
+                .sorted(java.util.Comparator.comparing(PlacementSidecar.Excluded::caseId)).toList();
         return exportBody(fixtures, outputs, packetDirectory, armKeyPath, secret.seedLong(),
                 secret, exportId, freezeSha256OrNull, writer,
                 workflow -> workflow.name().hashCode(),
-                (group, caseId) -> PlacementPlan.firstArmInA(secret, exportId, group, caseId));
+                (group, caseId) -> PlacementPlan.firstArmInA(secret, exportId, group, caseId),
+                sorted, writeExclusionsArtifact, excludedArmsOrNull);
     }
 
-    private static Export exportBody(List<ClassBCaseManifest.Case> fixtures, List<Output> outputs,
+    private static SealedResult exportBody(List<ClassBCaseManifest.Case> fixtures, List<Output> outputs,
                                      Path packetDirectory, Path armKeyPath, long seed,
                                      PlacementSecret secret, String exportId, String freezeSha256OrNull,
                                      PlacementSidecar.Writer writer,
                                      java.util.function.ToIntFunction<ClassBCaseManifest.Workflow> groupKey,
-                                     PlacementChoice placement) {
+                                     PlacementChoice placement, List<PlacementSidecar.Excluded> excluded,
+                                     boolean writeExclusionsArtifact,
+                                     SortedMap<String, SortedSet<String>> excludedArmsOrNull) {
         boolean sealed = secret != null;
+        if (!sealed && writeExclusionsArtifact) throw new InvalidPlacementSeal();
         List<Path> created = new ArrayList<>();
         try {
             Path repo = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize());
@@ -253,6 +293,11 @@ final class ClassBBlindPacketExport {
             if (sealed) {
                 List<Path> targets = new ArrayList<>(packetBytes.keySet());
                 targets.add(armKeyPath);
+                if (writeExclusionsArtifact) {
+                    Path exclusionsPath = armKeyPath.resolveSibling(armKeyPath.getFileName() + EXCLUSIONS_SUFFIX);
+                    targets.add(exclusionsPath);
+                    targets.add(IntegritySupport.detached(exclusionsPath));
+                }
                 for (Path target : targets)
                     if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw new InvalidPlacementSeal();
             }
@@ -268,16 +313,38 @@ final class ClassBBlindPacketExport {
             Files.writeString(armKeyPath, String.join(NEWLINE, keyLines) + (keyLines.isEmpty() ? "" : NEWLINE),
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE, sealed ? StandardOpenOption.WRITE : StandardOpenOption.TRUNCATE_EXISTING);
+            Path exclusionsPath = null;
+            String exclusionsSha256 = null;
             if (sealed) {
+                if (writeExclusionsArtifact) {
+                    exclusionsPath = armKeyPath.resolveSibling(armKeyPath.getFileName() + EXCLUSIONS_SUFFIX);
+                    List<String> lines = new ArrayList<>();
+                    for (PlacementSidecar.Excluded row : excluded) {
+                        ObjectNode artifactRow = IntegritySupport.JSON.createObjectNode();
+                        artifactRow.put("caseId", row.caseId()).put("reason", row.reason());
+                        var arms = artifactRow.putArray("arms");
+                        new TreeSet<>(excludedArmsOrNull.get(row.caseId())).forEach(arms::add);
+                        lines.add(IntegritySupport.JSON.writeValueAsString(artifactRow));
+                    }
+                    created.add(exclusionsPath);
+                    Files.writeString(exclusionsPath, lines.isEmpty() ? "" : String.join(NEWLINE, lines) + NEWLINE,
+                            StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                    exclusionsSha256 = FreezeRecord.sha256(exclusionsPath);
+                    Path detached = IntegritySupport.detached(exclusionsPath);
+                    created.add(detached);
+                    Files.writeString(detached, exclusionsSha256 + NEWLINE,
+                            StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                }
                 Path sidecar = PlacementSidecar.beside(armKeyPath);
                 created.add(sidecar);
                 PlacementSidecar.write(sidecar, new PlacementSidecar.Reveal(PlacementSidecar.SCHEMA_VERSION,
                         PlacementSidecar.CLASS_B, exportId, secret.commitment(), secret,
                         System.getProperty("java.version"), "BASELINE", "CANDIDATE",
                         sealedGroups.stream().sorted(java.util.Comparator.comparing(PlacementSidecar.Group::groupKey))
-                                .toList(), List.of(), freezeSha256OrNull), writer);
+                                .toList(), excluded, freezeSha256OrNull), writer);
             }
-            return new Export(List.copyOf(manifest), List.copyOf(key));
+            return new SealedResult(new Export(List.copyOf(manifest), List.copyOf(key)),
+                    exclusionsPath, exclusionsSha256);
         } catch (IOException | IllegalArgumentException ex) {
             if (ex instanceof InvalidPacket invalid) throw invalid;
             if (sealed) { rollback(created); throw new InvalidPlacementSeal(); }
