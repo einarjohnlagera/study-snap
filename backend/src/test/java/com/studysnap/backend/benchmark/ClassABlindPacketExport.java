@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -22,8 +23,13 @@ import java.util.Set;
 /** Arm-blind keyed-question packets for preregistration section 7 and Revision 2.2. */
 final class ClassABlindPacketExport {
     record Output(String caseId, String arm, JsonNode questions) {}
+    record ArmSource(Stage1Receipt receipt, Path deliveredOutputs, RecheckReceipt rechecksOrNull,
+                     Path recheckDirectoryOrNull) {}
+    static final class InvalidScopedExport extends RuntimeException {
+        InvalidScopedExport(String message) { super(message); }
+    }
     /** {@code exclusions} (arm-side, private, next to the arm key) lists every fixture left out of the packet and why;
-     * the results pipeline must treat each as INCONCLUSIVE, never as a pass or a failure of the candidate. */
+     * the results pipeline treats an excluded case as INCONCLUSIVE only when it is not a rechecked failure. */
     record Export(List<Path> packets, Path armKey, int itemCount, Path exclusions, Map<String, String> excluded,
                   String exclusionsSha256) {
         Export(List<Path> packets, Path armKey, int itemCount, Path exclusions, Map<String, String> excluded) {
@@ -36,6 +42,16 @@ final class ClassABlindPacketExport {
     }
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
     private static final String NEWLINE = "\n";
+    private static final String CLASS_A_PREFIX = "CLASS_A:";
+    private static final String EXCLUSIONS_SUFFIX = ".exclusions.jsonl";
+    private static final String QUESTION_FORMAT = "questionFormat";
+    private static final String CASE_ID_FIELD = "caseId";
+    private static final String EXPLANATION_FIELD = "explanation";
+    private static final String EXPLANATION_MISSING = "Delivered explanation missing";
+    private static final String PAID = "BASELINE_41";
+    private static final String MINI = "BASELINE_MINI";
+    private static final String MISSING_ARM_OUTPUT = "MISSING_ARM_OUTPUT";
+    private static final String SHORT_DELIVERY = "SHORT_DELIVERY";
     @FunctionalInterface private interface PlacementChoice { boolean firstInA(String group, String caseId); }
     private ClassABlindPacketExport() {}
 
@@ -83,6 +99,144 @@ final class ClassABlindPacketExport {
         return List.copyOf(selected.values());
     }
 
+    /**
+     * Exports the class-A cases assigned by the pinned manifest to this baseline pair.
+     * InvalidScopedExport covers fixed scope/preflight refusals; DeliveredOutputs.InvalidOutput
+     * covers mismatched output or recheck evidence; InvalidPacket covers malformed packet content;
+     * InvalidPlacementSeal covers the existing freeze anchor and sealed export checks.
+     */
+    static Export exportScoped(ArmSource first, ArmSource second, String firstArm, String secondArm,
+            Path packetDirectory, Path armKeyPath, Path freezeFile, Path manifestFile,
+            String exportId, PlacementSecret secret) throws IOException {
+        if (first == null || second == null || first.receipt() == null || second.receipt() == null
+                || firstArm == null || secondArm == null || firstArm.equals(secondArm)
+                || !firstArm.equals(first.receipt().arm()) || !secondArm.equals(second.receipt().arm())
+                || !(CLASS_A_PREFIX + firstArm + "-" + secondArm).equals(exportId))
+            throw new InvalidScopedExport("Scoped export arm or id differs from receipts");
+        if (armKeyPath == null || packetDirectory == null || manifestFile == null)
+            throw new InvalidScopedExport("Scoped export path is missing");
+        Path exclusions = armKeyPath.resolveSibling(armKeyPath.getFileName() + EXCLUSIONS_SUFFIX);
+        if (Files.exists(PlacementSidecar.beside(armKeyPath), LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(armKeyPath, LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(exclusions, LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(IntegritySupport.detached(exclusions), LinkOption.NOFOLLOW_LINKS))
+            throw new InvalidScopedExport("Scoped export target already exists");
+        PlacementFreezeAnchor.Binding placement = PlacementFreezeAnchor.require(freezeFile,
+                List.of(first.receipt(), second.receipt()), exportId);
+        if (secret == null || !secret.commitment().equals(placement.commitment()))
+            throw new InvalidScopedExport("Scoped export secret differs from freeze");
+        FreezeRecord freeze;
+        try { freeze = FreezeRecord.load(freezeFile); }
+        catch (FreezeRecord.InvalidFreeze exception) {
+            throw new InvalidScopedExport("Scoped export freeze is invalid");
+        }
+        if (!FreezeRecord.sha256(manifestFile).equals(
+                freeze.manifests().get(manifestFile.toAbsolutePath().toString())))
+            throw new InvalidScopedExport("Scoped export manifest is not pinned by exact path");
+        List<String> raw = Files.readAllLines(manifestFile, StandardCharsets.UTF_8);
+        List<ClassACaseManifest.Case> all;
+        try { all = ClassACaseManifest.load(manifestFile); }
+        catch (RuntimeException exception) {
+            throw new InvalidScopedExport("Scoped export manifest is malformed");
+        }
+        if (raw.size() != all.size()) throw new InvalidScopedExport("Scoped export manifest rows differ");
+        if (all.stream().anyMatch(ClassACaseManifest.Case::reserve))
+            throw new InvalidScopedExport("Scoped export contains reserve fixture");
+        FreezeRecord.Arm paid = freeze.arms().get(PAID);
+        FreezeRecord.Arm mini = freeze.arms().get(MINI);
+        if (paid == null || mini == null || !freeze.arms().containsKey(firstArm)
+                || !freeze.arms().containsKey(secondArm)
+                || !((firstArm.equals(PAID) || firstArm.equals(MINI))
+                ^ (secondArm.equals(PAID) || secondArm.equals(MINI))))
+            throw new InvalidScopedExport("Scoped export requires one frozen baseline");
+        String baseline = firstArm.equals(PAID) || firstArm.equals(MINI) ? firstArm : secondArm;
+        Map<String, Stage1Receipt.CaseRow> firstRows = rowsById(first.receipt());
+        Map<String, Stage1Receipt.CaseRow> secondRows = rowsById(second.receipt());
+        List<ClassACaseManifest.Case> selected = new ArrayList<>();
+        Map<String, String> hashes = new HashMap<>();
+        for (int index = 0; index < all.size(); index++) {
+            ClassACaseManifest.Case fixture = all.get(index);
+            String hash = FreezeRecord.sha256(raw.get(index).getBytes(StandardCharsets.UTF_8));
+            String workflow = Stage1RunPlan.workflowName(fixture.workflow().name());
+            String mapped = paid.workflows().contains(workflow) ? PAID : MINI;
+            if (!mapped.equals(baseline)) continue;
+            requireRow(firstRows.get(fixture.caseId()), fixture.caseId(), workflow, hash, firstArm);
+            requireRow(secondRows.get(fixture.caseId()), fixture.caseId(), workflow, hash, secondArm);
+            selected.add(fixture);
+            hashes.put(fixture.caseId(), hash);
+        }
+        if (selected.isEmpty()) throw new InvalidScopedExport("Scoped export has no baseline cases");
+        List<Output> outputs = new ArrayList<>();
+        Map<String, Map<String, JsonNode>> byCase = new HashMap<>();
+        for (ClassACaseManifest.Case fixture : selected) {
+            String workflow = Stage1RunPlan.workflowName(fixture.workflow().name());
+            for (ArmSource source : List.of(first, second)) {
+                DeliveredOutputs.Line line = ScopedOutputSelector.select(source.receipt(),
+                        source.deliveredOutputs(), source.rechecksOrNull(), source.recheckDirectoryOrNull(),
+                        fixture.caseId(), workflow, hashes.get(fixture.caseId()), fixture.requestedQuestionCount());
+                if (line == null) continue;
+                if (line.content() == null || !line.content().isArray())
+                    throw new InvalidScopedExport("Scoped class-A output is not an array: " + fixture.caseId());
+                requireScopedQuestions(line.content());
+                outputs.add(new Output(fixture.caseId(), source.receipt().arm(), line.content()));
+                byCase.computeIfAbsent(fixture.caseId(), ignored -> new HashMap<>())
+                        .put(source.receipt().arm(), line.content());
+            }
+        }
+        Set<String> expectedStems = new HashSet<>();
+        Set<String> actualStems = new HashSet<>();
+        for (ClassACaseManifest.Case fixture : selected) {
+            String stem = stem(fixture);
+            expectedStems.add(stem);
+            if (exclusionReason(byCase.get(fixture.caseId()), firstArm, secondArm,
+                    fixture.requestedQuestionCount()) == null) actualStems.add(stem);
+        }
+        if (!expectedStems.equals(actualStems))
+            throw new InvalidScopedExport("Scoped export would omit a baseline stem");
+        return export(selected, outputs, firstArm, secondArm, packetDirectory, armKeyPath,
+                exportId, secret, placement.commitment(), placement.freezeSha256());
+    }
+
+    private static Map<String, Stage1Receipt.CaseRow> rowsById(Stage1Receipt receipt) {
+        Map<String, Stage1Receipt.CaseRow> rows = new HashMap<>();
+        for (Stage1Receipt.CaseRow row : receipt.cases())
+            if (rows.putIfAbsent(row.id(), row) != null)
+                throw new InvalidScopedExport("Scoped receipt has duplicate case: " + row.id());
+        return rows;
+    }
+
+    private static void requireRow(Stage1Receipt.CaseRow row, String id, String workflow,
+            String hash, String arm) {
+        if (row == null) throw new InvalidScopedExport("Scoped receipt lacks case " + id + " in " + arm);
+        if (!workflow.equals(row.workflow()) || !hash.equals(row.manifestRowSha256()))
+            throw new DeliveredOutputs.InvalidOutput("Receipt row differs from pinned manifest: " + id);
+    }
+
+    private static String stem(ClassACaseManifest.Case fixture) {
+        String group = Stage1RunPlan.workflowName(fixture.workflow().name());
+        return fixture.subgroup() == null ? group : group + "_" + fixture.subgroup().name();
+    }
+
+    private static void requireScopedQuestions(JsonNode questions) {
+        for (JsonNode question : questions) {
+            try { QualityBlindExport.answer(question); }
+            catch (IllegalArgumentException exception) {
+                throw new InvalidPacket("Scoped class-A question has no valid answer", exception);
+            }
+            if (!question.path(EXPLANATION_FIELD).isTextual())
+                throw new InvalidPacket(EXPLANATION_MISSING);
+        }
+    }
+
+    private static String exclusionReason(Map<String, JsonNode> arms, String firstArm,
+            String secondArm, int requested) {
+        if (arms == null || !arms.containsKey(firstArm) || !arms.containsKey(secondArm))
+            return MISSING_ARM_OUTPUT;
+        if (arms.get(firstArm).size() < requested || arms.get(secondArm).size() < requested)
+            return SHORT_DELIVERY;
+        return null;
+    }
+
     static Export export(List<ClassACaseManifest.Case> fixtures, List<Output> outputs,
                          String firstArm, String secondArm, Path packetDirectory,
                          Path armKeyPath, long seed) {
@@ -97,7 +251,7 @@ final class ClassABlindPacketExport {
         PlacementFreezeAnchor.Binding placement = PlacementFreezeAnchor.require(freezeFile, receipts, exportId);
         if (deliveredPaths == null || deliveredPaths.size() != receipts.size() || outputs == null
                 || secret == null || !secret.commitment().equals(placement.commitment())
-                || !exportId.equals("CLASS_A:" + firstArm + "-" + secondArm)
+                || !exportId.equals(CLASS_A_PREFIX + firstArm + "-" + secondArm)
                 || armKeyPath == null || packetDirectory == null
                 || Files.exists(PlacementSidecar.beside(armKeyPath), LinkOption.NOFOLLOW_LINKS))
             throw new InvalidPlacementSeal();
@@ -135,7 +289,7 @@ final class ClassABlindPacketExport {
                          String freezeSha256OrNull, PlacementSidecar.Writer writer) {
         if (secret == null || !IntegritySupport.digest(expectedCommitment)
                 || !secret.commitment().equals(expectedCommitment)
-                || exportId == null || !exportId.equals("CLASS_A:" + firstArm + "-" + secondArm)
+                || exportId == null || !exportId.equals(CLASS_A_PREFIX + firstArm + "-" + secondArm)
                 || fixtures == null || fixtures.isEmpty()
                 || fixtures.stream().anyMatch(fixture -> fixture == null || fixture.reserve())
                 || writer == null) throw new InvalidPlacementSeal();
@@ -176,23 +330,18 @@ final class ClassABlindPacketExport {
             for (ClassACaseManifest.Case fixture : fixtures) {
                 if (fixture == null || !fixtureIds.add(fixture.caseId()))
                     throw new InvalidPacket("Duplicate class-A fixture");
-                String group = Stage1RunPlan.workflowName(fixture.workflow().name());
-                if (fixture.subgroup() != null) group += "_" + fixture.subgroup().name();
+                String group = stem(fixture);
                 groups.computeIfAbsent(group, ignored -> new ArrayList<>()).add(fixture);
             }
             if (!fixtureIds.containsAll(byCase.keySet())) throw new InvalidPacket("Output for an unknown fixture");
             // A failed, missing or short arm cannot be scored blind; it must not abort the export of every other
-            // pair. Such a fixture is excluded and recorded (arm-side, private) so the pipeline marks it INCONCLUSIVE.
+            // pair. Such a fixture is excluded and recorded (arm-side, private) for the pipeline's verdict path.
             Map<String, String> excluded = new java.util.TreeMap<>();
             for (List<ClassACaseManifest.Case> group : groups.values())
                 group.removeIf(fixture -> {
                     Map<String, JsonNode> arms = byCase.get(fixture.caseId());
-                    String reason = null;
-                    if (arms == null || !arms.containsKey(firstArm) || !arms.containsKey(secondArm))
-                        reason = "MISSING_ARM_OUTPUT";
-                    else if (arms.get(firstArm).size() < fixture.requestedQuestionCount()
-                            || arms.get(secondArm).size() < fixture.requestedQuestionCount())
-                        reason = "SHORT_DELIVERY";
+                    String reason = exclusionReason(arms, firstArm, secondArm,
+                            fixture.requestedQuestionCount());
                     if (reason != null) excluded.put(fixture.caseId(), reason);
                     return reason != null;
                 });
@@ -236,11 +385,11 @@ final class ClassABlindPacketExport {
                             String id = "blind-%05d".formatted(++serial);
                             String format = QualityBlindExport.format(question);
                             Object answer = QualityBlindExport.answer(question);
-                            if (!question.path("explanation").isTextual())
-                                throw new InvalidPacket("Delivered explanation missing");
+                            if (!question.path(EXPLANATION_FIELD).isTextual())
+                                throw new InvalidPacket(EXPLANATION_MISSING);
                             ObjectNode full = question.deepCopy();
                             full.remove("sourceStudyPackId");
-                            full.put("questionFormat", format);
+                            full.put(QUESTION_FORMAT, format);
                             full.set("keyedAnswer", JSON.valueToTree(answer));
                             Map<String, Object> item = new LinkedHashMap<>();
                             item.put("itemId", id);
@@ -249,9 +398,9 @@ final class ClassABlindPacketExport {
                             Map<String, Object> key = new LinkedHashMap<>();
                             key.put("id", id);
                             key.put("arm", arm);
-                            key.put("caseId", fixture.caseId());
+                            key.put(CASE_ID_FIELD, fixture.caseId());
                             key.put("workflow", group.getKey());
-                            key.put("questionFormat", format);
+                            key.put(QUESTION_FORMAT, format);
                             keys.add(JSON.writeValueAsString(key));
                         }
                         Map<String, Object> placed = new LinkedHashMap<>();
@@ -278,7 +427,7 @@ final class ClassABlindPacketExport {
                 Files.createDirectories(packetDirectory);
                 Files.createDirectories(armKeyPath.getParent());
             }
-            Path exclusionsPath = armKeyPath.resolveSibling(armKeyPath.getFileName() + ".exclusions.jsonl");
+            Path exclusionsPath = armKeyPath.resolveSibling(armKeyPath.getFileName() + EXCLUSIONS_SUFFIX);
             if (sealed) {
                 List<Path> targets = new ArrayList<>(packets.keySet());
                 targets.add(armKeyPath);
@@ -301,7 +450,7 @@ final class ClassABlindPacketExport {
                     StandardOpenOption.WRITE, sealed ? StandardOpenOption.WRITE : StandardOpenOption.TRUNCATE_EXISTING);
             List<String> excludedLines = new ArrayList<>();
             for (var entry : excluded.entrySet())
-                excludedLines.add(JSON.writeValueAsString(Map.of("caseId", entry.getKey(), "reason", entry.getValue())));
+                excludedLines.add(JSON.writeValueAsString(Map.of(CASE_ID_FIELD, entry.getKey(), "reason", entry.getValue())));
             if (sealed) created.add(exclusionsPath);
             Files.writeString(exclusionsPath, excludedLines.isEmpty() ? "" : String.join(NEWLINE, excludedLines) + NEWLINE,
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
