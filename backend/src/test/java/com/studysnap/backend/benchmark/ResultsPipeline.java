@@ -102,6 +102,11 @@ final class ResultsPipeline {
     private static final String SHORT_DELIVERY_CLASS = "SHORT_DELIVERY";
     private static final String BASELINE_ROLE = "BASELINE";
     private static final String CANDIDATE_ROLE = "CANDIDATE";
+    private static final String ARM_ROLE_FIELD = "armRole";
+    private static final String TREATMENT_FIELD = "treatment";
+    private static final String SYSTEMATIC_ATTRIBUTION_FIELD = "systematicAttribution";
+    private static final String SHARED_OPERATIONAL = "SHARED_OPERATIONAL";
+    private static final String SHARED_SYSTEMATIC = "SHARED_SYSTEMATIC";
     private static final String BASELINE_MINI_ARM = "BASELINE_MINI";
     private static final String BASELINE_41_ARM = "BASELINE_41";
     private static final String WORKFLOW_FIELD = "workflow";
@@ -389,6 +394,7 @@ final class ResultsPipeline {
             Map<String, Object> costs = new LinkedHashMap<>();
             Map<String, String> excludedEvidence = new LinkedHashMap<>();
             List<ShortDeliveryFinding> shortDeliveries = new ArrayList<>();
+            List<Map<String, Object>> systematicAttributionReport = new ArrayList<>();
             for (var item : frozen.entrySet()) {
                 String id = item.getKey();
                 FrozenCase fixture = item.getValue();
@@ -409,6 +415,21 @@ final class ResultsPipeline {
                         CLASS_B_WORKFLOWS.contains(workflow), b.rechecks(), parameters.t1RecheckCount);
                 SystematicAttribution candidateAttribution = systematicAttribution(candidateRow,
                         CLASS_B_WORKFLOWS.contains(workflow), c.rechecks(), parameters.t1RecheckCount);
+                List<String> sharedFlags = baselineAttribution == SystematicAttribution.OPERATIONAL_SIGNAL
+                        && candidateAttribution == SystematicAttribution.OPERATIONAL_SIGNAL
+                        ? List.of(SHARED_OPERATIONAL)
+                        : baselineAttribution == SystematicAttribution.MODEL_FAILURE
+                            && candidateAttribution == SystematicAttribution.MODEL_FAILURE
+                            ? List.of(SHARED_SYSTEMATIC) : List.of();
+                if (baselineAttribution != SystematicAttribution.NOT_FAILED)
+                    systematicAttributionReport.add(attributionDetail(id, workflow, BASELINE_ROLE,
+                            baselineAttribution, "REPORTED_BASELINE", sharedFlags));
+                // The U5-c1 fail-closed guard (a COMPLETE row with no SUCCESS call) enters u, so it is reported too.
+                if (candidateAttribution != SystematicAttribution.NOT_FAILED
+                        || failClosedUnattributed(candidateAttribution, candidateRow))
+                    systematicAttributionReport.add(attributionDetail(id, workflow, CANDIDATE_ROLE,
+                            candidateAttribution, candidateAttribution == SystematicAttribution.MODEL_FAILURE
+                                    ? "COUNTED" : "UNATTRIBUTED", sharedFlags));
                 boolean baselineRechecked = hasEligibleFailureWithRechecks(id, baseline, freeze);
                 boolean candidateRechecked = hasEligibleFailureWithRechecks(id, target, freeze);
                 boolean recheckedFailure = baselineRechecked || candidateRechecked;
@@ -508,11 +529,11 @@ final class ResultsPipeline {
                 detail.put("caseId", finding.caseId());
                 detail.put("workflow", finding.workflow());
                 detail.put("failureClass", finding.row().failureClass());
-                detail.put("armRole", finding.role());
+                detail.put(ARM_ROLE_FIELD, finding.role());
                 detail.put("requestedQuestionCount", finding.requestedQuestions());
                 detail.put("deliveredQuestionCount", finding.row().deliveredQuestionCount() == null
                         ? "UNAVAILABLE" : finding.row().deliveredQuestionCount());
-                detail.put("treatment", finding.rechecked() ? "RECHECKED" : "UNRECHECKED");
+                detail.put(TREATMENT_FIELD, finding.rechecked() ? "RECHECKED" : "UNRECHECKED");
                 detail.put("productionOutcome", "ACCEPTED_PARTIAL_DELIVERY");
                 if (finding.rechecked()) {
                     RouteVerdictCalculator.CaseRecord record = recordsById.get(finding.caseId());
@@ -525,7 +546,7 @@ final class ResultsPipeline {
             }
             writeFrbReport(run, frb, provenance, freezeHash, parameters, mapping, mini, paid, target,
                     scores, suites, costs, costReview, dispositions, reserveByRoute, routeReports, deadline,
-                    classifications, excludedEvidence, shortDeliveryReport);
+                    classifications, excludedEvidence, shortDeliveryReport, systematicAttributionReport);
             Map<String, List<RouteVerdictCalculator.CaseRecord>> immutableRecords = new LinkedHashMap<>();
             records.forEach((route, cases) -> immutableRecords.put(route, List.copyOf(cases)));
             return new Result(Map.copyOf(routeReports), run.report(), null, Map.of(), Map.copyOf(immutableRecords));
@@ -533,6 +554,24 @@ final class ResultsPipeline {
             if (exception instanceof InvalidInput invalid) throw invalid;
             throw new InvalidInput("FRB results pipeline refused: " + exception.getMessage(), exception);
         }
+    }
+
+    /** U5-c1 fail-closed guard: a COMPLETE (NOT_FAILED) row with no SUCCESS call, counted today by `!successCall`. */
+    private static boolean failClosedUnattributed(SystematicAttribution attribution, Stage1Receipt.CaseRow row) {
+        return attribution == SystematicAttribution.NOT_FAILED && row != null
+                && row.llmCalls().stream().noneMatch(call -> SUCCESS_OUTCOME.equals(call.outcome()));
+    }
+
+    private static Map<String, Object> attributionDetail(String id, String workflow, String role,
+            SystematicAttribution attribution, String treatment, List<String> flags) {
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put(CASE_ID_FIELD, id);
+        detail.put(WORKFLOW_FIELD, workflow);
+        detail.put(ARM_ROLE_FIELD, role);
+        detail.put("attribution", attribution.name());
+        detail.put(TREATMENT_FIELD, treatment);
+        detail.put("flags", flags);
+        return detail;
     }
 
     private static void requireFrbInputs(FrbRunInput run) {
@@ -812,8 +851,7 @@ final class ResultsPipeline {
         boolean unusable = attribution == SystematicAttribution.MODEL_FAILURE;
         boolean unattributed = attribution == SystematicAttribution.OPERATIONAL_SIGNAL
                 || attribution == SystematicAttribution.UNKNOWN
-                || attribution == SystematicAttribution.NOT_FAILED && originalRow != null
-                    && originalRow.llmCalls().stream().noneMatch(call -> SUCCESS_OUTCOME.equals(call.outcome()));
+                || failClosedUnattributed(attribution, originalRow);
         return new RouteVerdictCalculator.ArmResult(arm.evidence(), arm.t3Components(), arm.critical(),
                 arm.finalFailureClass(), arm.rechecks(), arm.providerRejected(), unusable,
                 arm.criticalQuestions(), arm.unresolvedQuestions(), arm.unresolvedCause(),
@@ -1317,7 +1355,8 @@ final class ResultsPipeline {
             Map<String, Map<String, List<RouteVerdictCalculator.ReserveCase>>> reserves,
             Map<String, RouteVerdictCalculator.RouteReport> routes, Map<String, Object> deadline,
             Map<String, FrbClassification> classifications,
-            Map<String, String> excludedEvidence, List<Map<String, Object>> shortDeliveryReport) throws IOException {
+            Map<String, String> excludedEvidence, List<Map<String, Object>> shortDeliveryReport,
+            List<Map<String, Object>> systematicAttributionReport) throws IOException {
         Map<String, Object> report = new LinkedHashMap<>();
         report.put(FREEZE_SHA_FIELD, freezeHash);
         report.put(PARAMETER_SHA_FIELD, parameters.sha256);
@@ -1367,6 +1406,8 @@ final class ResultsPipeline {
                     + "exclusions remain unattributed. The harness has no production minimum; the owner "
                     + "judges the count against the requested width.");
         }
+        if (!systematicAttributionReport.isEmpty())
+            report.put(SYSTEMATIC_ATTRIBUTION_FIELD, systematicAttributionReport);
         report.put(ROUTES_FIELD, routes);
         report.put(RESERVE_RESULTS_FIELD, reserves);
         report.put("deadlineClassification", deadline);
