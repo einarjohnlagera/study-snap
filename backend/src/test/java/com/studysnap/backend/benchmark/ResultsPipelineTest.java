@@ -34,6 +34,7 @@ class ResultsPipelineTest {
     private static final String INTERACTIVE_ROUTE = "INTERACTIVE_QUIZ";
     private static final String PAID_ROUTE = "PAID_INTERACTIVE";
     private static final String PARSE_FAILURE = "SCHEMA_OR_PARSE";
+    private static final String SHORT_DELIVERY = "SHORT_DELIVERY";
     private static final String RESERVE_NOTE = "reserve-note";
     private static final String CONSERVATIVE_USD_FIELD = "conservativeUsd";
     private static final String DELIVERED_OUTPUTS_FILE = "delivered-outputs.jsonl";
@@ -320,6 +321,33 @@ class ResultsPipelineTest {
         write(files.delivered(), String.join("\n", lines) + "\n");
         receipt.put(DELIVERED_FILE_HASH_FIELD, FreezeRecord.sha256(files.delivered()));
         JSON.writeValue(files.receipt().toFile(), receipt);
+    }
+
+    @Test void legacyRunKeepsNoSuccessCallAsItsUnusableRule() throws Exception {
+        Fixture fixture = fixture(false, false, false);
+        failArmCase(fixture.input().candidate(), CASE_NOTE, 500);
+        ResultsPipeline.Result operational = ResultsPipeline.run(fixture.input());
+        RouteVerdictCalculator.CaseRecord first = operational.caseRecords().get(INTERACTIVE_ROUTE).getFirst();
+        assertThat(first.candidate().unusable()).isTrue();
+
+        ResultsPipeline.ArmFiles candidate = fixture.input().candidate();
+        ObjectNode receipt = (ObjectNode) JSON.readTree(candidate.receipt().toFile());
+        ObjectNode row = (ObjectNode) receipt.path("cases").get(0);
+        row.put("failureClass", SHORT_DELIVERY).put("deliveredQuestionCount", 0);
+        ObjectNode call = (ObjectNode) row.path("llmCalls").get(0);
+        call.put("outcome", "SUCCESS").put("httpStatus", 200);
+        List<String> outputs = Files.readAllLines(candidate.delivered());
+        String failed = JSON.writeValueAsString(new DeliveredOutputs.Line(CASE_NOTE, NOTE, LUNA,
+                row.path("manifestRowSha256").asText(), 0, CaseArmOutcome.State.FAILED,
+                SHORT_DELIVERY, null));
+        outputs.set(0, failed);
+        write(candidate.delivered(), String.join("\n", outputs) + "\n");
+        row.put("deliveredOutputSha256", FreezeRecord.sha256(failed.getBytes(StandardCharsets.UTF_8)));
+        receipt.put(DELIVERED_FILE_HASH_FIELD, FreezeRecord.sha256(candidate.delivered()));
+        JSON.writeValue(candidate.receipt().toFile(), receipt);
+        ResultsPipeline.Result model = ResultsPipeline.run(fixture.input());
+        RouteVerdictCalculator.CaseRecord second = model.caseRecords().get(INTERACTIVE_ROUTE).getFirst();
+        assertThat(second.candidate().unusable()).isFalse();
     }
 
     private void removeScoreItem(ResultsPipeline.Input input, String caseId, String arm) throws Exception {
