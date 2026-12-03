@@ -37,6 +37,7 @@ final class FrbBundleAssembler {
     private static final String CLASS_A_EXCLUSIONS_ROLE = "classA.exclusions";
     private static final String PRIMARY_PACKETS_ROLE = "primary.packets";
     private static final String PRIMARY_SCORES_ROLE = "primary.scores";
+    private static final String PRIMARY_EXCLUSIONS_ROLE = "primary.exclusions";
     private static final String PRIMARY_SEAL_ROLE = "primary.seal";
     private static final String PRIMARY_LOCK_ROLE = "primary.lock";
     private static final String RESERVE_RECORD_ROLE = "reserve.record";
@@ -62,7 +63,7 @@ final class FrbBundleAssembler {
             "classA.registry", CLASS_A_EXCLUSIONS_ROLE, "classA.expansionDecision");
     private static final Set<String> B_ONLY = Set.of("manifest.classB.primary", "manifest.classB.reserve",
             "candidate.receipt", PRIMARY_PACKETS_ROLE, PRIMARY_SCORES_ROLE, PRIMARY_SEAL_ROLE,
-            PRIMARY_LOCK_ROLE, RESERVE_RECORD_ROLE);
+            PRIMARY_LOCK_ROLE, PRIMARY_EXCLUSIONS_ROLE, RESERVE_RECORD_ROLE);
 
     private FrbBundleAssembler() {}
 
@@ -260,7 +261,7 @@ final class FrbBundleAssembler {
             boolean equalA = A_EQUAL.equals(base);
             boolean export = A_PLAN.equals(base) || A_EXPORT.contains(base) || base.matches("classA\\.lock\\.finding\\.[0-9]+");
             boolean onlyB = B_ONLY.contains(base) || base.matches("primary\\.finding\\.[0-9]+")
-                    || base.matches("reserve\\.[A-Z][A-Z0-9_]*\\.(packets|scores)");
+                    || base.matches("reserve\\.[A-Z][A-Z0-9_]*\\.(packets|scores|exclusions)");
             if (!(common || classA && (equalA || export) || !classA && onlyB))
                 throw new InvalidFrbBundle(UNCLASSIFIED_ROLE_MESSAGE + role);
             String merged = classA && export ? CLASS_A_NAMESPACE_PREFIX + exportId + NAMESPACE_SEPARATOR + role : role;

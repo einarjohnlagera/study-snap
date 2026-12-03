@@ -92,9 +92,12 @@ final class ClassBEvidenceAssembler {
                     candidate, workflow -> freeze.arms().get(PAID).workflows().contains(workflow) ? PAID : MINI);
             PairMap primaryPairs = digests.directory("primary.packets", primary.packetDirectory(),
                     () -> PairMap.fromPackets(primary.packetDirectory()));
+            if (primary.exclusionsFileOrNull() != null)
+                digests.file("primary.exclusions", primary.exclusionsFileOrNull(), () -> null);
             AdjudicatedLoaded primaryFacts = ClassBAdjudicatedConverter.classB(primary.key(),
                     ClassBAdjudicatedConverter.ExportKind.PRIMARY, validated, mapping, primaryPairs, workflows,
-                    union(primaryIds), labels);
+                    union(primaryIds), labels, new ClassBAdjudicatedConverter.Exclusions(
+                            primary.exclusionsFileOrNull(), primary.expectedExclusionsSha256OrNull()));
 
             Map<String, ClassBExport> supplied = sources.reservesByWorkflow();
             if (supplied == null) throw new InvalidClassBAssembly("Reserve source map required");
@@ -120,9 +123,13 @@ final class ClassBEvidenceAssembler {
                 ReserveLockReadiness.check(reserveScores, reserveItems);
                 PairMap pairs = digests.directory(prefix + ".packets", source.packetDirectory(),
                         () -> PairMap.fromPackets(source.packetDirectory()));
+                if (source.exclusionsFileOrNull() != null)
+                    digests.file(prefix + ".exclusions", source.exclusionsFileOrNull(), () -> null);
                 AdjudicatedLoaded facts = ClassBAdjudicatedConverter.classB(source.key(),
                         ClassBAdjudicatedConverter.ExportKind.RESERVE, reserveScores, mapping, pairs,
-                        Set.of(workflow), reserveIds.getOrDefault(workflow, Set.of()), labels);
+                        Set.of(workflow), reserveIds.getOrDefault(workflow, Set.of()), labels,
+                        new ClassBAdjudicatedConverter.Exclusions(source.exclusionsFileOrNull(),
+                                source.expectedExclusionsSha256OrNull()));
                 parts.add(new FrbEvidenceBundle.ReservePart(workflow, facts,
                         reserveIds.getOrDefault(workflow, Set.of())));
             }
@@ -136,8 +143,11 @@ final class ClassBEvidenceAssembler {
     private static ClassBExport requireExport(ClassBExport export) {
         if (export == null || export.packetDirectory() == null || export.scoresFile() == null
                 || export.scoresFile().getParent() == null
-                || export.scorers() == null || export.key() == null)
+                || export.scorers() == null || export.key() == null
+                || (export.exclusionsFileOrNull() == null) != (export.expectedExclusionsSha256OrNull() == null))
             throw new InvalidClassBAssembly("Complete class-B export required");
+        if (export.exclusionsFileOrNull() != null)
+            PlacementSidecar.requireOutsidePackets(export.exclusionsFileOrNull(), export.packetDirectory());
         return export;
     }
 
@@ -178,7 +188,13 @@ record ClassBSources(Path freezeFile, Path parametersFile, Path mappingFile, Pat
         Path reserveRecordFile, Path primarySealFile, Path primaryLockFile) {}
 
 record ClassBExport(Path packetDirectory, Path scoresFile,
-        Map<String, ClassBScoreFiles.ScorerKind> scorers, ArmKeyAccess.OpenedKey key) {}
+        Map<String, ClassBScoreFiles.ScorerKind> scorers, ArmKeyAccess.OpenedKey key,
+        Path exclusionsFileOrNull, String expectedExclusionsSha256OrNull) {
+    ClassBExport(Path packetDirectory, Path scoresFile,
+            Map<String, ClassBScoreFiles.ScorerKind> scorers, ArmKeyAccess.OpenedKey key) {
+        this(packetDirectory, scoresFile, scorers, key, null, null);
+    }
+}
 
 record ClassBAssembly(AdjudicatedLoaded primary, List<FrbEvidenceBundle.ReservePart> reserveParts,
         ReserveDecisionRecord decision, Set<String> classBWorkflowNames, SourceDigests digests) {}
