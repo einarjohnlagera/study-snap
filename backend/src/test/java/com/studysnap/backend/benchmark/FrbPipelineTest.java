@@ -81,6 +81,12 @@ class FrbPipelineTest {
 
     Fixture fixture(boolean drawn, int reserveCritical, int classAWidth, boolean criticalA,
                     boolean unresolvedReserve, boolean excludeA, int classBPrimaryCount) throws Exception {
+        return fixture(drawn, reserveCritical, classAWidth, criticalA, unresolvedReserve,
+                classBPrimaryCount, excludeA ? List.of(EXCLUDED_A) : List.of());
+    }
+
+    Fixture fixture(boolean drawn, int reserveCritical, int classAWidth, boolean criticalA,
+                    boolean unresolvedReserve, int classBPrimaryCount, List<String> excludedA) throws Exception {
         List<String> primaryBIds = new ArrayList<>();
         primaryBIds.add("tip");
         for (int index = 1; index < classBPrimaryCount; index++) primaryBIds.add("tip-" + index);
@@ -91,11 +97,11 @@ class FrbPipelineTest {
         List<String> all = new ArrayList<>();
         workflows.fieldNames().forEachRemaining(all::add);
         all.stream().filter(name -> !Set.of(NOTE, TIP).contains(name)).forEach(workflows::remove);
-        ((ObjectNode) workflows.get(NOTE)).put("primarySize", excludeA ? 3 : 2);
+        ((ObjectNode) workflows.get(NOTE)).put("primarySize", 2 + excludedA.size());
         ((ObjectNode) workflows.get(TIP)).put("primarySize", classBPrimaryCount);
         ObjectNode routes = (ObjectNode) gates.get("routes");
         routes.removeAll();
-        // This derived fixture has three primary cases, so its own consistent margin is zero.
+        // This derived fixture uses a zero margin for every supported primary size.
         routes.set(ROUTE, JSON.valueToTree(Map.of("margin", 0, "workflows", List.of(NOTE, TIP))));
         ((ObjectNode) gates.get("frb")).set("classBWorkflows", JSON.valueToTree(List.of(TIP)));
         Path parameters = write(temp.resolve("parameters.json"), JSON.writeValueAsBytes(gates));
@@ -110,7 +116,7 @@ class FrbPipelineTest {
 
         List<String> aRows = new ArrayList<>();
         for (String id : A_IDS) aRows.add(JSON.writeValueAsString(aCase(id, classAWidth)));
-        if (excludeA) aRows.add(JSON.writeValueAsString(aCase(EXCLUDED_A, classAWidth)));
+        for (String id : excludedA) aRows.add(JSON.writeValueAsString(aCase(id, classAWidth)));
         Path aPrimary = write(temp.resolve("a-primary.jsonl"), String.join("\n", aRows) + "\n");
         Path aReserve = write(temp.resolve("a-reserve.jsonl"), "");
         List<String> bRows = new ArrayList<>();
@@ -144,7 +150,7 @@ class FrbPipelineTest {
                 FreezeRecord.sha256(line.getBytes(StandardCharsets.UTF_8)));
         String caseSetHash = caseSetHash(aRows, bRows);
         List<String> aReceiptIds = new ArrayList<>(List.of(A_IDS));
-        if (excludeA) aReceiptIds.add(EXCLUDED_A);
+        aReceiptIds.addAll(excludedA);
         ResultsPipeline.ArmFiles mini = receipt(MINI, "gpt-4.1-mini", aReceiptIds,
                 hashes, freezeHash, caseSetHash, StageCapLedger.Stage.STAGE_1, "mini", classAWidth);
         ResultsPipeline.ArmFiles paid = receipt(PAID, "gpt-4.1", primaryBIds,
@@ -154,9 +160,8 @@ class FrbPipelineTest {
         ResultsPipeline.ArmFiles candidate = receipt(LUNA, "gpt-6-luna", candidateIds,
                 hashes, freezeHash, caseSetHash, StageCapLedger.Stage.STAGE_1, "candidate", classAWidth);
 
-        Export first = classA(temp.resolve("class-a-one"), A_IDS[0], classAWidth,
-                excludeA ? EXCLUDED_A : null);
-        Export second = classA(temp.resolve("class-a-two"), A_IDS[1], classAWidth, null);
+        Export first = classA(temp.resolve("class-a-one"), A_IDS[0], classAWidth, excludedA);
+        Export second = classA(temp.resolve("class-a-two"), A_IDS[1], classAWidth, List.of());
         BExport primaryB = classBPrimary(temp.resolve("class-b-primary"), primaryBIds, drawn);
         Map<String, ResultsPipeline.ReserveArms> reserveArms = new HashMap<>();
         Map<String, ResultsPipeline.ReserveExport> reserveProvenance = new HashMap<>();
@@ -197,13 +202,14 @@ class FrbPipelineTest {
         Path a2Root = second.provenance().sealFile().getParent();
         Path bRoot = primaryB.primary().sealFile().getParent();
         AdjudicatedLoaded a1 = convertA(a1Root, A_IDS[0], opened.get(a1Root), classAWidth, criticalA,
-                excludeA ? EXCLUDED_A : null);
-        AdjudicatedLoaded a2 = convertA(a2Root, A_IDS[1], opened.get(a2Root), classAWidth, criticalA, null);
+                excludedA);
+        AdjudicatedLoaded a2 = convertA(a2Root, A_IDS[1], opened.get(a2Root), classAWidth, criticalA,
+                List.of());
         AdjudicatedLoaded bFacts = convertB(bRoot, false, Set.copyOf(primaryBIds), opened.get(bRoot));
         List<FrbEvidenceBundle.ReservePart> parts = new ArrayList<>();
         if (drawn) parts.add(new FrbEvidenceBundle.ReservePart(TIP, reserveFacts, reserveIds()));
         Set<String> frozenA = new LinkedHashSet<>(List.of(A_IDS));
-        if (excludeA) frozenA.add(EXCLUDED_A);
+        frozenA.addAll(excludedA);
         FrbEvidenceBundle bundle = FrbEvidenceBundle.assemble(List.of(a1, a2), bFacts, parts,
                 frozenA, Set.copyOf(primaryBIds), primaryB.decision(), Set.of(TIP));
         Path suitesDir = temp.resolve("suites");
@@ -221,7 +227,7 @@ class FrbPipelineTest {
         return new Fixture(run, frb, primaryB.scores(), primaryB.scores().getParent());
     }
 
-    private Export classA(Path root, String id, int width, String excluded) throws Exception {
+    private Export classA(Path root, String id, int width, List<String> excluded) throws Exception {
         Files.createDirectories(root);
         var source = new ClassACaseManifest.Source("Cells", ClassAScoreSchemaV2Test.SOURCE, "Boundary",
                 List.of("membrane"), List.of("cells"), "Biology", "Biology", null, LearnerLevel.COLLEGE);
@@ -233,7 +239,7 @@ class FrbPipelineTest {
         for (int index = 0; index < width; index++) questions.add(question.deepCopy());
         List<ClassACaseManifest.Case> cases = new ArrayList<>();
         cases.add(item);
-        if (excluded != null) cases.add(aCase(excluded, width));
+        for (String excludedId : excluded) cases.add(aCase(excludedId, width));
         var exported = ClassABlindPacketExport.export(cases, List.of(
                 new ClassABlindPacketExport.Output(id, MINI, questions),
                 new ClassABlindPacketExport.Output(id, LUNA, questions)), MINI, LUNA,
@@ -250,7 +256,7 @@ class FrbPipelineTest {
     }
 
     private AdjudicatedLoaded convertA(Path root, String id, ArmKeyAccess.OpenedKey opened,
-                                       int width, boolean criticalA, String excluded) throws Exception {
+                                       int width, boolean criticalA, List<String> excluded) throws Exception {
         PairMap pairs = PairMap.fromPackets(root.resolve("packets"));
         Map<String, QuestionStatus> statuses = new HashMap<>();
         Map<String, Integer> indices = new HashMap<>();
@@ -263,7 +269,9 @@ class FrbPipelineTest {
                     verdict, verdict, 0, critical ? "K" : null), ClassAScoreSchemaV2Test.MAPPING, false));
         }
         Path exclusions = root.resolve("key.jsonl.exclusions.jsonl");
-        Set<String> frozen = excluded == null ? Set.of(id) : Set.of(id, excluded);
+        Set<String> frozen = new LinkedHashSet<>();
+        frozen.add(id);
+        frozen.addAll(excluded);
         Map<String, Integer> widths = new HashMap<>();
         for (String caseId : frozen) widths.put(caseId, width);
         return AdjudicatedConverter.classA(opened, statuses, pairs, Set.of(NOTE), frozen,
