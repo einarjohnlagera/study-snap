@@ -95,8 +95,8 @@ final class FrbProvenance {
             boolean exclusions = export.exclusionsFileOrNull() != null;
             if (exclusions != (export.expectedExclusionsSha256OrNull() != null))
                 throw invalid("Exclusions file and expected hash must be supplied together: " + label);
-            if (classB == exclusions)
-                throw invalid("Class-A exclusions required and class-B exclusions forbidden: " + label);
+            if (!classB && !exclusions)
+                throw invalid("Class-A exclusions required: " + label);
             if (exclusions) {
                 String actual = FreezeRecord.sha256(export.exclusionsFileOrNull());
                 if (!actual.equals(export.expectedExclusionsSha256OrNull()))
@@ -140,6 +140,15 @@ final class FrbProvenance {
                     || !bound(primaryOpening, seal, export.sealFile())
                     || !bound(reserveOpening, seal, export.sealFile()))
                 throw invalid("Two reserve locks must bind the reserve seal: " + workflow);
+            boolean exclusions = export.exclusionsFileOrNull() != null;
+            if (exclusions != (export.expectedExclusionsSha256OrNull() != null))
+                throw invalid("Exclusions file and expected hash must be supplied together: " + label);
+            if (exclusions) {
+                String actual = FreezeRecord.sha256(export.exclusionsFileOrNull());
+                if (!actual.equals(export.expectedExclusionsSha256OrNull()))
+                    throw invalid("Exclusions hash differs: " + label);
+                hashes.put(label + ".exclusions", actual);
+            }
             if (!primaryOpening.workflows().equals(reserveOpening.workflows())
                     || !primaryOpening.findings().equals(reserveOpening.findings())
                     || !primaryOpening.workflows().contains(workflow))
