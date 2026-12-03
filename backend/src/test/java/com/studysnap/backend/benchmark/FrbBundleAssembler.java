@@ -342,7 +342,10 @@ final class FrbBundleAssembler {
                     && matches(assembled, PRIMARY_LOCK_ROLE, export.lockFile())) role = PRIMARY_ROLE_PREFIX;
             if (role == null || !found.add(role)) throw new InvalidFrbBundle("Unassembled primary export");
             if (role.equals(PRIMARY_ROLE_PREFIX)) {
-                if (export.exclusionsFileOrNull() != null) throw new InvalidFrbBundle("Class-B exclusions differ");
+                if (!assembled.digests().containsKey(PRIMARY_EXCLUSIONS_ROLE)) {
+                    if (export.exclusionsFileOrNull() != null)
+                        throw new InvalidFrbBundle("Class-B exclusions differ");
+                } else hash(assembled, PRIMARY_EXCLUSIONS_ROLE, export.exclusionsFileOrNull());
             } else {
                 hash(assembled, role + CLASS_A_SEAL_ROLE, export.sealFile());
                 hash(assembled, role + CLASS_A_LOCK_ROLE, export.lockFile());
@@ -386,6 +389,11 @@ final class FrbBundleAssembler {
                 throw new InvalidFrbBundle("Drawn reserve lacks packets or scores: " + workflow);
             directory(assembled, RESERVE_ROLE_PREFIX + workflow + PACKETS_SUFFIX, export.reservePacketDirectory());
             hash(assembled, RESERVE_ROLE_PREFIX + workflow + ".scores", export.scoresFile());
+            String exclusionsRole = RESERVE_ROLE_PREFIX + workflow + ".exclusions";
+            if (!assembled.digests().containsKey(exclusionsRole)) {
+                if (export.exclusionsFileOrNull() != null)
+                    throw new InvalidFrbBundle("Class-B reserve exclusions differ: " + workflow);
+            } else hash(assembled, exclusionsRole, export.exclusionsFileOrNull());
         }
     }
 }

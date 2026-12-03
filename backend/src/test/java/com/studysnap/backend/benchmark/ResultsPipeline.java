@@ -57,11 +57,20 @@ final class ResultsPipeline {
     record ReserveExport(String workflow, Path reserveKeyAccessLog, Path sealFile,
                          Path lockForPrimaryOpening, Path lockForReserveOpening,
                          Path findingsDirectory, Path reservePacketDirectory, Path scoresFile,
-                         Map<String, ClassBScoreFiles.ScorerKind> scorers) {
+                         Map<String, ClassBScoreFiles.ScorerKind> scorers,
+                         Path exclusionsFileOrNull, String expectedExclusionsSha256OrNull) {
+        ReserveExport(String workflow, Path reserveKeyAccessLog, Path sealFile,
+                Path lockForPrimaryOpening, Path lockForReserveOpening, Path findingsDirectory,
+                Path reservePacketDirectory, Path scoresFile,
+                Map<String, ClassBScoreFiles.ScorerKind> scorers) {
+            this(workflow, reserveKeyAccessLog, sealFile, lockForPrimaryOpening,
+                    lockForReserveOpening, findingsDirectory, reservePacketDirectory, scoresFile,
+                    scorers, null, null);
+        }
         ReserveExport(String workflow, Path reserveKeyAccessLog, Path sealFile,
                 Path lockForPrimaryOpening, Path lockForReserveOpening, Path findingsDirectory) {
             this(workflow, reserveKeyAccessLog, sealFile, lockForPrimaryOpening,
-                    lockForReserveOpening, findingsDirectory, null, null, null);
+                    lockForReserveOpening, findingsDirectory, null, null, null, null, null);
         }
     }
     record ProvenanceLogs(List<PrimaryExport> primaries, Map<String, ReserveExport> reserves) {}
