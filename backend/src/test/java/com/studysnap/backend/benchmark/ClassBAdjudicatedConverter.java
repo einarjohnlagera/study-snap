@@ -1,5 +1,10 @@
 package com.studysnap.backend.benchmark;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -11,7 +16,11 @@ import java.util.function.Function;
 
 /** Attributes blind class-B human findings only through an opened, locked arm key. */
 final class ClassBAdjudicatedConverter {
+    private static final String MISSING_ARM_OUTPUT = PlacementSidecar.MISSING_ARM_OUTPUT;
+    private static final Set<String> EXCLUSION_FIELDS = Set.of("caseId", "reason", "arms");
     enum ExportKind { PRIMARY, RESERVE }
+    record Exclusions(Path fileOrNull, String expectedSha256OrNull) {}
+    private record LoadedExclusions(Map<String, String> reasons) {}
 
     record ArmLabels(String candidateArm, Function<String, String> baselineArmByWorkflow) {
         ArmLabels {
@@ -34,12 +43,51 @@ final class ClassBAdjudicatedConverter {
     static AdjudicatedLoaded classB(ArmKeyAccess.OpenedKey key, ExportKind kind,
             ClassBScoreFiles.Validated validated, EvidenceMapping mapping, PairMap classBPairs,
             Set<String> classBWorkflowNames, Set<String> expectedCaseIds, ArmLabels labels) {
+        return classB(key, kind, validated, mapping, classBPairs, classBWorkflowNames,
+                expectedCaseIds, labels, new LoadedExclusions(Map.of()));
+    }
+
+    static AdjudicatedLoaded classB(ArmKeyAccess.OpenedKey key, ExportKind kind,
+            ClassBScoreFiles.Validated validated, EvidenceMapping mapping, PairMap classBPairs,
+            Set<String> classBWorkflowNames, Set<String> expectedCaseIds, ArmLabels labels,
+            Exclusions source) {
+        if (source == null || (source.fileOrNull() == null) != (source.expectedSha256OrNull() == null))
+            throw new InvalidEvidence("Class-B exclusions file and SHA-256 must be supplied together");
+        PlacementSidecar.Reveal placement = key == null ? null : key.placement();
+        if (source.fileOrNull() == null) {
+            if (placement != null && !placement.excluded().isEmpty())
+                throw new InvalidEvidence("Class-B placement exclusions lack an artifact");
+            return classB(key, kind, validated, mapping, classBPairs, classBWorkflowNames,
+                    expectedCaseIds, labels, new LoadedExclusions(Map.of()));
+        }
+        if (placement == null || !PlacementSidecar.CLASS_B.equals(placement.kind())
+                || kind == null || classBWorkflowNames == null
+                || (kind == ExportKind.RESERVE && classBWorkflowNames.size() != 1)
+                || !((kind == ExportKind.PRIMARY ? "CLASS_B_PRIMARY" : "CLASS_B_RESERVE:" + classBWorkflowNames.iterator().next())
+                        .equals(placement.exportId())))
+            throw new InvalidEvidence("Class-B exclusions require the matching sealed placement");
+        Map<String, String> exclusions = exclusions(source).reasons();
+        Map<String, String> sealed = new LinkedHashMap<>();
+        for (PlacementSidecar.Excluded row : placement.excluded())
+            if (sealed.putIfAbsent(row.caseId(), row.reason()) != null)
+                throw new InvalidEvidence("Duplicate sealed class-B exclusion");
+        if (!exclusions.equals(sealed))
+            throw new InvalidEvidence("Class-B exclusions differ from sealed placement");
+        return classB(key, kind, validated, mapping, classBPairs, classBWorkflowNames,
+                expectedCaseIds, labels, new LoadedExclusions(exclusions));
+    }
+
+    private static AdjudicatedLoaded classB(ArmKeyAccess.OpenedKey key, ExportKind kind,
+            ClassBScoreFiles.Validated validated, EvidenceMapping mapping, PairMap classBPairs,
+            Set<String> classBWorkflowNames, Set<String> expectedCaseIds, ArmLabels labels,
+            LoadedExclusions loaded) {
         if (key == null || kind == null || validated == null || mapping == null || classBPairs == null
                 || classBWorkflowNames == null || expectedCaseIds == null || labels == null
                 || classBWorkflowNames.stream().anyMatch(name -> name == null || name.isBlank())
                 || expectedCaseIds.stream().anyMatch(id -> id == null || id.isBlank()))
             throw new InvalidEvidence("Complete class-B conversion inputs required");
         boolean reserve = kind == ExportKind.RESERVE;
+        Map<String, String> exclusions = loaded.reasons();
         Map<String, ArmKeyAccess.KeyRow> rows = new LinkedHashMap<>();
         Set<String> cases = new LinkedHashSet<>();
         for (ArmKeyAccess.KeyRow row : key.rows()) {
@@ -52,8 +100,12 @@ final class ClassBAdjudicatedConverter {
             labels.receiptArm(row.workflow(), row.arm());
             cases.add(row.caseId());
         }
-        if (!cases.equals(expectedCaseIds))
-            throw new InvalidEvidence("Class-B key cases differ from frozen export cases");
+        if (!java.util.Collections.disjoint(cases, exclusions.keySet()))
+            throw new InvalidEvidence("Class-B keyed and excluded cases overlap");
+        Set<String> accounted = new HashSet<>(cases);
+        accounted.addAll(exclusions.keySet());
+        if (!accounted.equals(expectedCaseIds))
+            throw new InvalidEvidence("Class-B keyed and excluded cases differ from frozen export cases");
 
         Map<String, ClassBScoreFiles.BlindItem> manifest = new HashMap<>();
         for (ClassBScoreFiles.BlindItem item : validated.manifest()) {
@@ -104,6 +156,35 @@ final class ClassBAdjudicatedConverter {
             if (facts.putIfAbsent(identity, value) != null)
                 throw new InvalidEvidence("Duplicate class-B receipt arm: " + identity);
         }
-        return new AdjudicatedLoaded(facts, Set.of(), widths);
+        return new AdjudicatedLoaded(facts, exclusions.keySet(), widths, exclusions);
+    }
+
+    /** Arms are audit-only; this reader validates their shape but has no case-to-workflow map. */
+    private static LoadedExclusions exclusions(Exclusions source) {
+        try {
+            if (!source.expectedSha256OrNull().equals(FreezeRecord.sha256(source.fileOrNull())))
+                throw new InvalidEvidence("Class-B exclusions SHA-256 differs");
+            Map<String, String> result = new LinkedHashMap<>();
+            for (String line : Files.readAllLines(source.fileOrNull(), StandardCharsets.UTF_8)) {
+                if (line.isBlank()) throw new InvalidEvidence("Blank class-B exclusion row");
+                JsonNode row = IntegritySupport.JSON.readTree(line);
+                if (row == null || !row.isObject()) throw new InvalidEvidence("Invalid class-B exclusion row");
+                Set<String> fields = new HashSet<>();
+                row.fieldNames().forEachRemaining(fields::add);
+                JsonNode id = row.get("caseId"), reason = row.get("reason"), arms = row.get("arms");
+                if (!fields.equals(EXCLUSION_FIELDS) || id == null || !id.isTextual() || id.asText().isBlank()
+                        || reason == null || !reason.isTextual() || !MISSING_ARM_OUTPUT.equals(reason.asText())
+                        || arms == null || !arms.isArray() || arms.isEmpty())
+                    throw new InvalidEvidence("Invalid class-B exclusion fields or reason");
+                for (JsonNode arm : arms)
+                    if (!arm.isTextual() || arm.asText().isBlank())
+                        throw new InvalidEvidence("Invalid class-B excluded arm");
+                if (result.putIfAbsent(id.asText(), reason.asText()) != null)
+                    throw new InvalidEvidence("Duplicate class-B excluded case: " + id.asText());
+            }
+            return new LoadedExclusions(Map.copyOf(result));
+        } catch (IOException exception) {
+            throw new InvalidEvidence("Cannot read class-B exclusions: " + exception.getMessage());
+        }
     }
 }

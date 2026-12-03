@@ -67,7 +67,10 @@ record FrbEvidenceBundle(AdjudicatedLoaded evidence,
     ScoreEvidence.Loaded toLoaded(Map<String, String> hashes) { return evidence.toLoaded(hashes); }
 
     private static void requireClassBPart(AdjudicatedLoaded part, Set<String> frozen) {
-        if (!part.excludedCaseIds().isEmpty() || !part.requestedQuestionsByCaseId().keySet().equals(frozen)
+        if (!part.excludedReasons().keySet().equals(part.excludedCaseIds())
+                || part.excludedReasons().values().stream()
+                        .anyMatch(reason -> !PlacementSidecar.MISSING_ARM_OUTPUT.equals(reason))
+                || !part.requestedQuestionsByCaseId().keySet().equals(frozen)
                 || part.requestedQuestionsByCaseId().values().stream().anyMatch(width -> width != 1))
             throw new InvalidEvidence("Class-B part differs from frozen cases or width one");
         Set<String> factCases = new HashSet<>();
@@ -77,6 +80,9 @@ record FrbEvidenceBundle(AdjudicatedLoaded evidence,
                 throw new InvalidEvidence("Invalid class-B fact identity: " + identity);
             factCases.add(identity.substring(0, separator));
         }
+        if (!Collections.disjoint(factCases, part.excludedCaseIds()))
+            throw new InvalidEvidence("Class-B fact and exclusion overlap");
+        factCases.addAll(part.excludedCaseIds());
         if (!factCases.equals(frozen))
             throw new InvalidEvidence("Class-B facts differ from frozen cases");
     }
@@ -89,5 +95,8 @@ record FrbEvidenceBundle(AdjudicatedLoaded evidence,
         for (var entry : part.byCaseArm().entrySet())
             if (facts.putIfAbsent(entry.getKey(), entry.getValue()) != null)
                 throw new InvalidEvidence("Duplicate FRB case arm: " + entry.getKey());
+        if (!Collections.disjoint(excluded, part.excludedCaseIds()))
+            throw new InvalidEvidence("Excluded case appears in two FRB parts");
+        excluded.addAll(part.excludedCaseIds());
     }
 }
