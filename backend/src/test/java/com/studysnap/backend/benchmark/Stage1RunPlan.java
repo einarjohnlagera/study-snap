@@ -40,6 +40,60 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                     explicitlySelected, baselineReceipts, receiptFile, dryRecord, null);
         }
     }
+    record ReserveTrigger(Path decisionRecord, Path classBPacketDirectory, Path classBSealFile,
+                          Path classBScoresFile, Map<String, ClassBScoreFiles.ScorerKind> scorers,
+                          Path primaryLockFile, Path mappingFile) {}
+    private static final String FRB_WORKFLOW_REFUSAL = "Workflow is not an FRB class-B workflow";
+    private static final String FRB_INPUT_REFUSAL = "Incomplete FRB reserve trigger inputs";
+    private static final String FRB_EVIDENCE_REFUSAL = "FRB reserve trigger evidence is invalid";
+    private static final String FRB_MAPPING_REFUSAL = "FRB reserve trigger mapping differs from freeze";
+    private static final String FRB_LOCK_REFUSAL = "FRB primary lock workflows differ from freeze parameters";
+    private static final String FRB_UNDRAWN_REFUSAL = "FRB reserve was not drawn for workflow";
+    private static final String FRB_PLACEMENT_REFUSAL = "FRB primary placement differs from freeze";
+
+    /** Verifies a blind primary chain against the decision and this freeze's anchored export.
+     * This rejects unanchored, wrong, and stale exports, but detached hashes are not signatures:
+     * a hand-edited seal with recomputed hashes cannot be detected here. The placement sidecar
+     * is outside this reader's boundary. The run plan checks the parameters hash before this seam.
+     */
+    static void verifyFrbReserveTrigger(ReserveTrigger trigger, FreezeRecord freeze,
+                                        FrozenGateParameters parameters, String workflow) {
+        if (trigger == null || freeze == null || parameters == null || workflow == null
+                || trigger.decisionRecord() == null || trigger.classBPacketDirectory() == null
+                || trigger.classBSealFile() == null || trigger.classBScoresFile() == null
+                || trigger.scorers() == null || trigger.scorers().isEmpty()
+                || trigger.primaryLockFile() == null || trigger.mappingFile() == null)
+            throw new InvalidRunPlan(FRB_INPUT_REFUSAL);
+        if (!parameters.frbEnabled || !parameters.frbClassBWorkflows.contains(workflow))
+            throw new Stage1Receipt.ProtocolDeviation(FRB_WORKFLOW_REFUSAL);
+        try {
+            ReserveDecisionRecord decision = ReserveDecisionRecord.load(trigger.decisionRecord());
+            LockRecord lock = LockRecord.load(trigger.primaryLockFile());
+            EvidenceMapping mapping = EvidenceMapping.load(trigger.mappingFile());
+            ClassBScoreFiles.Validated scores = ClassBScoreFiles.validate(trigger.classBScoresFile(),
+                    ReserveDecisionRecord.manifestFromPackets(trigger.classBPacketDirectory()), trigger.scorers());
+            if (!mapping.sha256.equals(freeze.evidenceMappingSha256()))
+                throw new Stage1Receipt.ProtocolDeviation(FRB_MAPPING_REFUSAL);
+            if (!Set.copyOf(lock.workflows()).equals(parameters.frbClassBWorkflows))
+                throw new Stage1Receipt.ProtocolDeviation(FRB_LOCK_REFUSAL);
+            ReserveDecisionRecord.verify(decision, trigger.classBPacketDirectory(), trigger.classBSealFile(),
+                    scores, mapping, Set.copyOf(parameters.frbClassBWorkflows), trigger.classBScoresFile(),
+                    lock, trigger.primaryLockFile());
+            if (!Boolean.TRUE.equals(decision.reserveDrawnByWorkflow().get(workflow)))
+                throw new Stage1Receipt.ProtocolDeviation(FRB_UNDRAWN_REFUSAL);
+            ArmKeySeal.Seal seal = ArmKeySeal.load(trigger.classBSealFile());
+            if (!"CLASS_B_PRIMARY".equals(seal.placementExportId())
+                    || seal.placementCommitmentSha256() == null
+                    || freeze.placementCommitments() == null
+                    || !seal.placementCommitmentSha256().equals(
+                            freeze.placementCommitments().get("CLASS_B_PRIMARY")))
+                throw new Stage1Receipt.ProtocolDeviation(FRB_PLACEMENT_REFUSAL);
+        } catch (InvalidReserveRecord | LockRecord.InvalidLock
+                | LockRecord.LockBroken | ArmKeySeal.InvalidSeal | ArmKeySeal.SealBroken
+                | ClassBScoreFiles.InvalidScore | EvidenceMapping.InvalidMapping exception) {
+            throw new Stage1Receipt.ProtocolDeviation(FRB_EVIDENCE_REFUSAL);
+        }
+    }
     private record RunFile(String arm, String model, StageCapLedger.Stage stage,
                            BigDecimal priceIn, BigDecimal priceOut,
                            Map<String, ForecastReservation> forecasts,
