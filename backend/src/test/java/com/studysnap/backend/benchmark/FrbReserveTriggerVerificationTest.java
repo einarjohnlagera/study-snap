@@ -29,6 +29,9 @@ class FrbReserveTriggerVerificationTest {
     private static final String ASK = "ASK_COMPANION";
     private static final String EXPORT = "CLASS_B_PRIMARY";
     private static final String HUMAN = "HUMAN_OWNER";
+    private static final String MINI_MODEL = "gpt-4.1-mini";
+    private static final String FOUR_ONE_MODEL = "gpt-4.1";
+    private static final String LUNA_MODEL = "gpt-6-luna";
     private static final String SEALED = "2026-11-16T00:00:00Z";
     private static final String LOCKED = "2026-11-16T00:01:00Z";
     private static final String DECIDED = "2026-11-16T00:02:00Z";
@@ -58,6 +61,10 @@ class FrbReserveTriggerVerificationTest {
     private Fixture fixture() throws Exception { return fixture(false); }
 
     private Fixture fixture(boolean extraWorkflow) throws Exception {
+        return fixture(extraWorkflow, false);
+    }
+
+    private Fixture fixture(boolean extraWorkflow, boolean extraTip) throws Exception {
         Path root = temp.resolve("fixture-" + ++sequence);
         Files.createDirectories(root);
         Path parametersFile = root.resolve("parameters.json");
@@ -90,6 +97,10 @@ class FrbReserveTriggerVerificationTest {
                         "synthetic", false, null, null, null, null, null, null, null, null,
                         new ClassBCaseManifest.Question("Question?",
                                 List.of("One", "Two", "Three", "Four"), 0, "Concept", "Explanation."), 1)));
+        if (extraTip) cases.add(new ClassBCaseManifest.Case("tip-2",
+                ClassBCaseManifest.Workflow.STUDY_TIP, "synthetic", false, LearnerLevel.COLLEGE,
+                List.of(new QuickReviewIncorrectQuestionRequest("Question?", "Answer", "Explanation.")),
+                null, null, null, null, null, null, null, null));
         if (extraWorkflow) cases.add(new ClassBCaseManifest.Case("ask-1",
                 ClassBCaseManifest.Workflow.ASK_COMPANION, "synthetic", false,
                 null, null, null, null,
@@ -385,5 +396,186 @@ class FrbReserveTriggerVerificationTest {
                 f.freeze(), f.parameters(), TIP))
                 .isExactlyInstanceOf(Stage1RunPlan.InvalidRunPlan.class)
                 .hasMessage("Incomplete FRB reserve trigger inputs");
+    }
+
+    private record Wiring(Fixture evidence, Path parameters, Map<String, Path> manifests,
+                          FreezeRecord armTable) {}
+
+    private Wiring wiring(Fixture evidence) throws Exception {
+        Path parameters = evidence.root().resolve("parameters.json");
+        Map<String, Path> manifests = new LinkedHashMap<>();
+        var source = new ClassACaseManifest.Source("Cells", "Cells have membranes.", "Membranes",
+                List.of("Membranes"), List.of("cells"), "Biology", "Biology", null,
+                LearnerLevel.COLLEGE);
+        for (String kind : List.of("classA.primary", "classA.reserve", "classB.primary", "classB.reserve")) {
+            boolean reserve = kind.endsWith("reserve");
+            Object row = kind.startsWith("classA")
+                    ? new ClassACaseManifest.Case("a-" + kind, ClassACaseManifest.Workflow.NOTE_ADAPTIVE,
+                            "synthetic", LearnerLevel.COLLEGE, null, "Biology", false,
+                            List.of(source), 3, null, reserve)
+                    : new ClassBCaseManifest.Case("b-" + kind, ClassBCaseManifest.Workflow.STUDY_TIP,
+                            "synthetic", reserve, LearnerLevel.COLLEGE,
+                            List.of(new QuickReviewIncorrectQuestionRequest("Question?", "Answer", "Explanation.")),
+                            null, null, null, null, null, null, null, null);
+            Path path = evidence.root().resolve(kind + ".jsonl");
+            Files.writeString(path, IntegritySupport.JSON.writeValueAsString(row) + "\n");
+            manifests.put(kind, path);
+        }
+        FrozenGateParameters gates = evidence.parameters();
+        List<String> mini = gates.workflows.entrySet().stream()
+                .filter(item -> !item.getValue().route().equals("PAID_INTERACTIVE"))
+                .map(Map.Entry::getKey).toList();
+        List<String> fourOne = gates.workflows.entrySet().stream()
+                .filter(item -> item.getValue().route().equals("PAID_INTERACTIVE"))
+                .map(Map.Entry::getKey).toList();
+        FreezeRecord old = evidence.freeze();
+        FreezeRecord armTable = new FreezeRecord(old.gitCommit(), old.preregistrationSha256(),
+                old.parametersSha256(), old.manifests(), old.prompts(),
+                Map.of("BASELINE_MINI", new FreezeRecord.Arm(MINI_MODEL, mini),
+                        "BASELINE_41", new FreezeRecord.Arm(FOUR_ONE_MODEL, fourOne),
+                        "LUNA", new FreezeRecord.Arm(LUNA_MODEL, List.copyOf(gates.workflows.keySet()))),
+                Map.of("INTERACTIVE_QUIZ", MINI_MODEL, "CRITIQUE", MINI_MODEL,
+                        "PAID_INTERACTIVE", FOUR_ONE_MODEL), old.ownerApprovalDate(),
+                old.recheckEligibleFailureClasses(), old.evidenceMappingSha256(),
+                old.compatibilitySuites(), old.costForecastUsdPerDeliveredCase(),
+                old.placementCommitments());
+        return new Wiring(evidence, parameters, manifests, armTable);
+    }
+
+    private Stage1RunPlan plan(Wiring wiring, String arm, String workflow,
+                               StageCapLedger.Stage stage, Path legacy,
+                               Stage1RunPlan.ReserveTrigger trigger) {
+        var input = new StageRunner.RunInput(arm.equals("BASELINE_41") ? FOUR_ONE_MODEL : LUNA_MODEL,
+                "fake-key", stage, Map.of(), Map.of(), BigDecimal.ONE, BigDecimal.ONE, null,
+                wiring.evidence().root().resolve("output"));
+        return new Stage1RunPlan(new Stage1RunPlan.Config(input, arm, null, wiring.parameters(),
+                wiring.manifests(), workflow, false, List.of(),
+                wiring.evidence().root().resolve("receipt.json"), wiring.armTable(), legacy, trigger));
+    }
+
+    private static void dryRefusal(Stage1RunPlan plan, Class<? extends Throwable> type, String message) {
+        assertThatThrownBy(() -> plan.dryRun(null, null)).isExactlyInstanceOf(type).hasMessage(message);
+    }
+
+    @Test void frbBranchRefusesClassAAndTriggerCombinationsInOrder() throws Exception {
+        Wiring wiring = wiring(fixture());
+        var valid = wiring.evidence().trigger();
+        dryRefusal(plan(wiring, "LUNA", "NOTE_ADAPTIVE", StageCapLedger.Stage.STAGE_2, null, valid),
+                Stage1Receipt.ProtocolDeviation.class, "FRB has no class-A reserve");
+        dryRefusal(plan(wiring, "LUNA", TIP, StageCapLedger.Stage.STAGE_2, null, null),
+                Stage1Receipt.ProtocolDeviation.class, "FRB class-B reserve requires a reserve decision trigger");
+        dryRefusal(plan(wiring, "LUNA", TIP, StageCapLedger.Stage.STAGE_2,
+                        wiring.evidence().root().resolve("legacy.json"), null),
+                Stage1Receipt.ProtocolDeviation.class, "FRB class-B reserve requires a reserve decision trigger");
+        dryRefusal(plan(wiring, "LUNA", TIP, StageCapLedger.Stage.STAGE_2,
+                        wiring.evidence().root().resolve("legacy.json"), valid),
+                Stage1Receipt.ProtocolDeviation.class,
+                "legacy T2 trigger not accepted for an FRB class-B reserve");
+    }
+
+    @Test void frbVerifierAndFrozenPairCountPrecedeDryRefusal() throws Exception {
+        Wiring wiring = wiring(fixture());
+        Path absent = wiring.evidence().root().resolve("absent-decision.json");
+        dryRefusal(plan(wiring, "LUNA", TIP, StageCapLedger.Stage.STAGE_2, null,
+                        wiring.evidence().withDecision(absent)), Stage1Receipt.ProtocolDeviation.class,
+                "FRB reserve trigger evidence is invalid");
+        dryRefusal(plan(wiring, "LUNA", TIP, StageCapLedger.Stage.STAGE_2, null,
+                        wiring.evidence().trigger()), Stage1Receipt.ProtocolDeviation.class,
+                "FRB reserve trigger requires a real freeze");
+        Wiring overCount = wiring(fixture(false, true));
+        ObjectNode parameters = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(overCount.parameters()));
+        ((ObjectNode) parameters.path("workflows").path(TIP)).put("primarySize", 1);
+        writeDetached(overCount.parameters(), IntegritySupport.JSON.writeValueAsBytes(parameters));
+        FrozenGateParameters smaller = FrozenGateParameters.load(overCount.parameters());
+        FreezeRecord old = overCount.armTable();
+        FreezeRecord matching = new FreezeRecord(old.gitCommit(), old.preregistrationSha256(),
+                smaller.sha256, old.manifests(), old.prompts(), old.arms(), old.baselineModelsByRoute(),
+                old.ownerApprovalDate(), old.recheckEligibleFailureClasses(), old.evidenceMappingSha256(),
+                old.compatibilitySuites(), old.costForecastUsdPerDeliveredCase(), old.placementCommitments());
+        dryRefusal(plan(new Wiring(overCount.evidence(), overCount.parameters(), overCount.manifests(), matching),
+                        "LUNA", TIP, StageCapLedger.Stage.STAGE_2, null, overCount.evidence().trigger()),
+                Stage1Receipt.ProtocolDeviation.class, "FRB primary pairs exceed frozen size");
+    }
+
+    /** Release-session audit addition: the count check is `<=` (U3: a drawn reserve is spent), so a primary whose
+     *  verified pair count EQUALS the frozen primary size — the normal, fully paired case — must pass the count check
+     *  and reach the dry refusal. A `>=` comparison would refuse every fully paired primary. */
+    @Test void verifiedPairCountEqualToFrozenSizePassesCountCheck() throws Exception {
+        Wiring equal = wiring(fixture());
+        ObjectNode parameters = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(equal.parameters()));
+        ((ObjectNode) parameters.path("workflows").path(TIP)).put("primarySize", 1);
+        writeDetached(equal.parameters(), IntegritySupport.JSON.writeValueAsBytes(parameters));
+        FrozenGateParameters sized = FrozenGateParameters.load(equal.parameters());
+        FreezeRecord old = equal.armTable();
+        FreezeRecord matching = new FreezeRecord(old.gitCommit(), old.preregistrationSha256(),
+                sized.sha256, old.manifests(), old.prompts(), old.arms(), old.baselineModelsByRoute(),
+                old.ownerApprovalDate(), old.recheckEligibleFailureClasses(), old.evidenceMappingSha256(),
+                old.compatibilitySuites(), old.costForecastUsdPerDeliveredCase(), old.placementCommitments());
+        dryRefusal(plan(new Wiring(equal.evidence(), equal.parameters(), equal.manifests(), matching),
+                        "LUNA", TIP, StageCapLedger.Stage.STAGE_2, null, equal.evidence().trigger()),
+                Stage1Receipt.ProtocolDeviation.class, "FRB reserve trigger requires a real freeze");
+    }
+
+    @Test void stageArmAndNonReserveChecksStillPrecedeTriggerVerification() throws Exception {
+        Wiring wiring = wiring(fixture());
+        var valid = wiring.evidence().trigger();
+        dryRefusal(plan(wiring, "LUNA", TIP, StageCapLedger.Stage.STAGE_1, null, valid),
+                Stage1RunPlan.InvalidRunPlan.class, "Reserve confirmation requires STAGE_2");
+        dryRefusal(plan(wiring, "BASELINE_41", TIP, StageCapLedger.Stage.STAGE_2, null, valid),
+                Stage1RunPlan.InvalidRunPlan.class, "Reserve workflow is not on selected arm");
+        dryRefusal(plan(wiring, "LUNA", null, StageCapLedger.Stage.STAGE_1, null, valid),
+                Stage1RunPlan.InvalidRunPlan.class, "Reserve trigger requires reserve workflow");
+    }
+
+    @Test void legacyParametersRefuseFrbTriggerWithoutEnteringT2Path() throws Exception {
+        Wiring wiring = wiring(fixture());
+        ObjectNode parameters = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(wiring.parameters()));
+        parameters.remove("frb");
+        Path legacyParameters = wiring.evidence().root().resolve("legacy-parameters.json");
+        writeDetached(legacyParameters, IntegritySupport.JSON.writeValueAsBytes(parameters));
+        Wiring legacy = new Wiring(wiring.evidence(), legacyParameters, wiring.manifests(), wiring.armTable());
+        dryRefusal(plan(legacy, "LUNA", TIP, StageCapLedger.Stage.STAGE_2, null,
+                        wiring.evidence().trigger()), Stage1Receipt.ProtocolDeviation.class,
+                "FRB reserve trigger requires FRB parameters");
+    }
+
+    @Test void strictRunFileRefusesMissingBothAndNonReserveTriggers() throws Exception {
+        Wiring wiring = wiring(fixture());
+        ObjectNode file = IntegritySupport.JSON.createObjectNode();
+        file.put("arm", "LUNA").put("model", LUNA_MODEL).put("stage", "STAGE_2")
+                .put("priceIn", 1).put("priceOut", 1)
+                .put("outputDir", wiring.evidence().root().resolve("output").toString())
+                .put("receiptFile", wiring.evidence().root().resolve("receipt.json").toString())
+                .put("freezeFile", wiring.evidence().root().resolve("freeze.json").toString())
+                .put("parametersFile", wiring.parameters().toString()).put("reserveWorkflow", TIP);
+        file.set("forecasts", IntegritySupport.JSON.valueToTree(Map.of()));
+        file.set("manifests", IntegritySupport.JSON.valueToTree(wiring.manifests()));
+        file.putArray("baselineReceipts");
+        Path path = wiring.evidence().root().resolve("run.json");
+        Files.writeString(path, file.toString());
+        assertThatThrownBy(() -> Stage1RunPlan.readConfig(path, "fake-key"))
+                .isExactlyInstanceOf(Stage1RunPlan.InvalidRunPlan.class)
+                .hasMessage("Incomplete real-run input");
+        file.set("reserveTrigger", IntegritySupport.JSON.valueToTree(wiring.evidence().trigger()));
+        file.put("t2TriggerRecord", wiring.evidence().root().resolve("legacy.json").toString());
+        Files.writeString(path, file.toString());
+        assertThatThrownBy(() -> Stage1RunPlan.readConfig(path, "fake-key"))
+                .isExactlyInstanceOf(Stage1RunPlan.InvalidRunPlan.class)
+                .hasMessage("Reserve run cannot include both trigger types");
+        file.remove("t2TriggerRecord");
+        Files.writeString(path, file.toString());
+        assertThat(Stage1RunPlan.readConfig(path, "fake-key").reserveTrigger())
+                .isEqualTo(wiring.evidence().trigger());
+        file.put("unexpected", true);
+        Files.writeString(path, file.toString());
+        assertThatThrownBy(() -> Stage1RunPlan.readConfig(path, "fake-key"))
+                .isExactlyInstanceOf(Stage1RunPlan.InvalidRunPlan.class)
+                .hasMessage("Cannot read real-run input");
+        file.remove("unexpected");
+        file.remove("reserveWorkflow");
+        Files.writeString(path, file.toString());
+        assertThatThrownBy(() -> Stage1RunPlan.readConfig(path, "fake-key"))
+                .isExactlyInstanceOf(Stage1RunPlan.InvalidRunPlan.class)
+                .hasMessage("Reserve trigger requires reserve workflow");
     }
 }

@@ -32,7 +32,14 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
     record Config(StageRunner.RunInput input, String arm, Path freezeFile, Path parametersFile,
                   Map<String, Path> manifests, String reserveWorkflow, boolean explicitlySelected,
                   List<Path> baselineReceipts, Path receiptFile, FreezeRecord dryRecord,
-                  Path t2TriggerRecord) {
+                  Path t2TriggerRecord, ReserveTrigger reserveTrigger) {
+        Config(StageRunner.RunInput input, String arm, Path freezeFile, Path parametersFile,
+               Map<String, Path> manifests, String reserveWorkflow, boolean explicitlySelected,
+               List<Path> baselineReceipts, Path receiptFile, FreezeRecord dryRecord,
+               Path t2TriggerRecord) {
+            this(input, arm, freezeFile, parametersFile, manifests, reserveWorkflow,
+                    explicitlySelected, baselineReceipts, receiptFile, dryRecord, t2TriggerRecord, null);
+        }
         Config(StageRunner.RunInput input, String arm, Path freezeFile, Path parametersFile,
                Map<String, Path> manifests, String reserveWorkflow, boolean explicitlySelected,
                List<Path> baselineReceipts, Path receiptFile, FreezeRecord dryRecord) {
@@ -56,7 +63,7 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
      * a hand-edited seal with recomputed hashes cannot be detected here. The placement sidecar
      * is outside this reader's boundary. The run plan checks the parameters hash before this seam.
      */
-    static void verifyFrbReserveTrigger(ReserveTrigger trigger, FreezeRecord freeze,
+    static ReserveDecisionRecord verifyFrbReserveTrigger(ReserveTrigger trigger, FreezeRecord freeze,
                                         FrozenGateParameters parameters, String workflow) {
         if (trigger == null || freeze == null || parameters == null || workflow == null
                 || trigger.decisionRecord() == null || trigger.classBPacketDirectory() == null
@@ -88,6 +95,7 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                     || !seal.placementCommitmentSha256().equals(
                             freeze.placementCommitments().get("CLASS_B_PRIMARY")))
                 throw new Stage1Receipt.ProtocolDeviation(FRB_PLACEMENT_REFUSAL);
+            return decision;
         } catch (InvalidReserveRecord | LockRecord.InvalidLock
                 | LockRecord.LockBroken | ArmKeySeal.InvalidSeal | ArmKeySeal.SealBroken
                 | ClassBScoreFiles.InvalidScore | EvidenceMapping.InvalidMapping exception) {
@@ -100,7 +108,8 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                            ProviderBoundReservation providerBounds, Path outputDir,
                            Path receiptFile, Path freezeFile, Path parametersFile,
                            Map<String, Path> manifests, String reserveWorkflow,
-                           boolean explicitlySelected, List<Path> baselineReceipts, Path t2TriggerRecord) {}
+                           boolean explicitlySelected, List<Path> baselineReceipts, Path t2TriggerRecord,
+                           ReserveTrigger reserveTrigger) {}
     private record Row(String id, String workflow, boolean reserve, boolean classA, String hash, String raw) {}
     private static final String CLASS_A_PRIMARY = "classA.primary";
     private static final String CLASS_B_PRIMARY = "classB.primary";
@@ -151,6 +160,8 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
 
     private FreezeGuard.Verified prepare(boolean dry) {
         if (planned != null) return verified;
+        if (config.reserveWorkflow() == null && config.reserveTrigger() != null)
+            throw new InvalidRunPlan("Reserve trigger requires reserve workflow");
         try {
             var input = config.input();
             Path repo = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize());
@@ -221,6 +232,27 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
 
     private void requireTrigger(String workflow, FreezeRecord record, boolean dry,
                                 List<Row> allPrimary) throws IOException {
+        if (parameters.frbEnabled) {
+            if (!parameters.frbClassBWorkflows.contains(workflow))
+                throw new Stage1Receipt.ProtocolDeviation("FRB has no class-A reserve");
+            if (config.reserveTrigger() == null)
+                throw new Stage1Receipt.ProtocolDeviation("FRB class-B reserve requires a reserve decision trigger");
+            if (config.t2TriggerRecord() != null)
+                throw new Stage1Receipt.ProtocolDeviation("legacy T2 trigger not accepted for an FRB class-B reserve");
+            ReserveDecisionRecord decision = verifyFrbReserveTrigger(config.reserveTrigger(), record,
+                    parameters, workflow);
+            int primaryPairs = decision.decisions().stream()
+                    .filter(item -> workflow.equals(item.workflow()))
+                    .findFirst().orElseThrow(() -> new Stage1Receipt.ProtocolDeviation(
+                            FRB_EVIDENCE_REFUSAL)).primaryPairs();
+            if (primaryPairs > parameters.workflows.get(workflow).primarySize())
+                throw new Stage1Receipt.ProtocolDeviation("FRB primary pairs exceed frozen size");
+            if (dry) throw new Stage1Receipt.ProtocolDeviation("FRB reserve trigger requires a real freeze");
+            requireFrbReceipts(workflow, record, allPrimary);
+            return;
+        }
+        if (config.reserveTrigger() != null)
+            throw new Stage1Receipt.ProtocolDeviation("FRB reserve trigger requires FRB parameters");
         if (config.baselineReceipts() == null || config.baselineReceipts().size() != 3)
             throw new Stage1Receipt.ProtocolDeviation("Reserve requires baseline-versus-candidate receipts");
         if (config.t2TriggerRecord() == null)
@@ -254,6 +286,40 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                 || candidate.cases().size() != hashes.size()
                 || !candidate.cases().stream().map(Stage1Receipt.CaseRow::id).collect(java.util.stream.Collectors.toSet())
                     .equals(hashes.keySet())
+                || candidate.cases().stream().anyMatch(row -> !row.manifestRowSha256().equals(hashes.get(row.id()))))
+            throw new Stage1Receipt.ProtocolDeviation("Reserve lacks recorded T2 trigger for " + workflow);
+        Stage1Receipt baseline = receipts.subList(0, 2).stream()
+                .filter(receipt -> receipt.cases().stream().anyMatch(row -> workflow.equals(row.workflow())))
+                .findFirst().orElseThrow(() -> new Stage1Receipt.ProtocolDeviation(
+                        "No baseline for reserve workflow " + workflow));
+        Set<String> paired = new HashSet<>();
+        for (Stage1Receipt.CaseRow row : candidate.cases())
+            if (workflow.equals(row.workflow())) paired.add(row.id());
+        if (paired.isEmpty() || baseline.cases().stream().noneMatch(row -> paired.contains(row.id()))
+                || Stage1Receipt.compare(baseline, candidate).stream()
+                    .anyMatch(result -> paired.contains(result.caseId())
+                            && result.result() != Stage1Receipt.Comparison.MATCH))
+            throw new Stage1Receipt.ProtocolDeviation("Reserve trigger lacks comparable paired inputs for " + workflow);
+    }
+
+    private void requireFrbReceipts(String workflow, FreezeRecord record,
+                                    List<Row> allPrimary) throws IOException {
+        if (config.baselineReceipts() == null || config.baselineReceipts().size() != 3)
+            throw new Stage1Receipt.ProtocolDeviation("Reserve requires baseline-versus-candidate receipts");
+        List<Stage1Receipt> receipts = config.baselineReceipts().stream().map(Stage1Receipt::read).toList();
+        Map<String, String> hashes = new HashMap<>();
+        allPrimary.forEach(row -> hashes.put(row.id(), row.hash()));
+        String freezeHash = FreezeRecord.sha256(config.freezeFile());
+        String head = record.gitCommit();
+        Stage1Receipt.requireCompleteBaselines(receipts.subList(0, 2), caseSetHash,
+                hashes, record, freezeHash, head);
+        Stage1Receipt candidate = receipts.get(2);
+        if (!candidate.arm().equals(LUNA) || candidate.unreconciled()
+                || !caseSetHash.equals(candidate.caseSetSha256())
+                || !freezeHash.equals(candidate.freezeSha256()) || !head.equals(candidate.head())
+                || candidate.cases().size() != hashes.size()
+                || !candidate.cases().stream().map(Stage1Receipt.CaseRow::id)
+                    .collect(java.util.stream.Collectors.toSet()).equals(hashes.keySet())
                 || candidate.cases().stream().anyMatch(row -> !row.manifestRowSha256().equals(hashes.get(row.id()))))
             throw new Stage1Receipt.ProtocolDeviation("Reserve lacks recorded T2 trigger for " + workflow);
         Stage1Receipt baseline = receipts.subList(0, 2).stream()
@@ -442,15 +508,22 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                     || file.forecasts() == null && file.providerBounds() == null
                     || file.outputDir() == null || file.receiptFile() == null || file.freezeFile() == null
                     || file.parametersFile() == null || file.manifests() == null
-                    || file.baselineReceipts() == null || file.reserveWorkflow() != null && file.t2TriggerRecord() == null)
+                    || file.baselineReceipts() == null
+                    || file.reserveWorkflow() != null && file.t2TriggerRecord() == null
+                        && file.reserveTrigger() == null)
                 throw new InvalidRunPlan("Incomplete real-run input");
+            if (file.reserveWorkflow() != null && file.t2TriggerRecord() != null
+                    && file.reserveTrigger() != null)
+                throw new InvalidRunPlan("Reserve run cannot include both trigger types");
+            if (file.reserveWorkflow() == null && file.reserveTrigger() != null)
+                throw new InvalidRunPlan("Reserve trigger requires reserve workflow");
             var input = new StageRunner.RunInput(file.model(), key, file.stage(),
                     null, file.forecasts() == null ? Map.of() : file.forecasts(),
                     file.priceIn(), file.priceOut(), path, file.outputDir(),
                     file.providerBounds());
             return new Config(input, file.arm(), file.freezeFile(), file.parametersFile(), file.manifests(),
                     file.reserveWorkflow(), file.explicitlySelected(), file.baselineReceipts(),
-                    file.receiptFile(), null, file.t2TriggerRecord());
+                    file.receiptFile(), null, file.t2TriggerRecord(), file.reserveTrigger());
         } catch (IOException exception) {
             throw new InvalidRunPlan("Cannot read real-run input", exception);
         }
