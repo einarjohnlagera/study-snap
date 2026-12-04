@@ -376,12 +376,18 @@ class ExcludedClassBFrbPipelineTest {
         assertThat(report.path("excludedFixtureEvidence").has(CASE)).isFalse();
     }
 
-    @Test void reproducedCandidateFailureIsCurrentClassBMirror() throws Exception {
+    @Test void reproducedCandidateFailureWithStructuralBaselineFailsT1() throws Exception {
         Fixture fixture = fixture(2, false, false, false, false);
         ResultsPipeline.Result result = ResultsPipeline.runFrb(rechecked(fixture.run(), false, SCHEMA), fixture.frb());
-        // Revision 2.3 Part B expects FAIL; U2-A (#1659) changed class A only. U2-B will change this pin.
-        assertThat(result.routes().get(ROUTE).verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
-        assertThat(result.routes().get(ROUTE).workflows().get(TIP).candidateOnlyT1()).isZero();
+        var record = row(result, CASE);
+        var route = result.routes().get(ROUTE);
+        assertThat(route.verdict()).isEqualTo(RouteVerdictCalculator.Verdict.FAIL);
+        assertThat(route.failedTiers()).containsExactly(RouteVerdictCalculator.Tier.T1);
+        assertThat(route.inconclusiveTiers()).containsExactlyInAnyOrder(
+                RouteVerdictCalculator.Tier.T1, RouteVerdictCalculator.Tier.T2);
+        assertThat(route.workflows().get(TIP).candidateOnlyT1()).isEqualTo(1);
+        assertThat(record.baseline().structuralSuccess()).isTrue();
+        assertThat(record.baseline().evidence()).isEqualTo(RouteVerdictCalculator.Evidence.UNSCORABLE);
         assertThat(RouteVerdictCalculator.recheckTreatment(row(result, CASE).candidate(), RECHECKS, true, true))
                 .isEqualTo("REPRODUCED");
     }

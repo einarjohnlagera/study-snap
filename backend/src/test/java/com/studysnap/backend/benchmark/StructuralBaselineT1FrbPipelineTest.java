@@ -524,12 +524,12 @@ class StructuralBaselineT1FrbPipelineTest {
         return FrozenGateParameters.load(copy);
     }
 
-    @Test void classBFlagCannotConfirmCandidateOnlyT1() throws Exception {
+    @Test void classBFlagConfirmsCandidateOnlyT1UnderFrb() throws Exception {
         FrbPipelineTest.Fixture fixture = fixture(2);
         FrozenGateParameters p = FrozenGateParameters.load(fixture.run().parameters());
         var workflow = calculateFlagged(p, TIP_WORKFLOW).workflows().get(TIP_WORKFLOW);
-        assertThat(workflow.verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
-        assertThat(workflow.candidateOnlyT1()).isZero();
+        assertThat(workflow.verdict()).isEqualTo(RouteVerdictCalculator.Verdict.FAIL);
+        assertThat(workflow.candidateOnlyT1()).isEqualTo(1);
     }
 
     @Test void legacyParametersIgnoreStructuralFlag() throws Exception {
