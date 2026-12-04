@@ -4,10 +4,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studysnap.backend.entity.LearnerLevel;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -91,9 +96,97 @@ class ClassABlindPacketExportTest {
         String packet = Files.readString(exported.packets().getFirst());
         assertThat(packet).doesNotContain("failed-2", "short-3");
         String exclusions = Files.readString(exported.exclusions());
-        assertThat(exclusions).contains("failed-2", "short-3", "MISSING_ARM_OUTPUT", "SHORT_DELIVERY");
+        assertThat(exclusions).isEqualTo("{\"caseId\":\"failed-2\",\"reason\":\"MISSING_ARM_OUTPUT\"}\n"
+                + "{\"caseId\":\"short-3\",\"reason\":\"SHORT_DELIVERY\"}\n");
         assertThat(exported.exclusions().getParent()).isEqualTo(exported.armKey().getParent());
         assertThat(exported.exclusions().startsWith(temp.resolve("excl"))).isFalse();
+    }
+
+    @Test void scopedExportWritesOrderedExclusionsBytes() throws Exception {
+        Path root = Files.createDirectories(temp.resolve("scoped"));
+        Path manifest = root.resolve("class-a.jsonl");
+        List<ClassACaseManifest.Case> cases = List.of(
+                scopedFixture("ok-1"), scopedFixture("failed-2"), scopedFixture("short-3"));
+        Map<String, String> hashes = new LinkedHashMap<>();
+        List<String> raw = new ArrayList<>();
+        for (ClassACaseManifest.Case item : cases) {
+            String line = IntegritySupport.JSON.writeValueAsString(item);
+            raw.add(line);
+            hashes.put(item.caseId(), FreezeRecord.sha256(line.getBytes(StandardCharsets.UTF_8)));
+        }
+        Files.writeString(manifest, String.join("\n", raw) + "\n");
+        String exportId = "CLASS_A:BASELINE_MINI-LUNA";
+        PlacementSecret secret = PlacementSecretTest.fixed();
+        FreezeRecord base = PlacementFreezeRecordTest.record(Map.of(exportId, secret.commitment()));
+        Map<String, String> suites = new LinkedHashMap<>();
+        for (int index = 0; index < 10; index++) suites.put("suite" + index,
+                index % 2 == 0 ? "NOTE_ADAPTIVE" : "TEACHER_QUIZ");
+        FreezeRecord freezeRecord = new FreezeRecord(base.gitCommit(), base.preregistrationSha256(),
+                base.parametersSha256(), Map.of(manifest.toAbsolutePath().toString(), FreezeRecord.sha256(manifest)),
+                base.prompts(), Map.of(BASELINE, new FreezeRecord.Arm("synthetic", List.of("NOTE_ADAPTIVE")),
+                        "BASELINE_41", new FreezeRecord.Arm("synthetic", List.of("TEACHER_QUIZ")),
+                        CANDIDATE, new FreezeRecord.Arm("synthetic", List.of("NOTE_ADAPTIVE"))),
+                Map.of("interactive", "synthetic"), base.ownerApprovalDate(), base.recheckEligibleFailureClasses(),
+                base.evidenceMappingSha256(), suites, Map.of("NOTE_ADAPTIVE", BigDecimal.ONE,
+                        "TEACHER_QUIZ", BigDecimal.ONE),
+                base.placementCommitments());
+        Path freeze = PlacementFreezeRecordTest.write(root.resolve("freeze"), freezeRecord);
+        String freezeHash = FreezeRecord.sha256(freeze);
+        ClassABlindPacketExport.ArmSource baseline = scopedSource(root, BASELINE, freezeHash, hashes);
+        ClassABlindPacketExport.ArmSource candidate = scopedSource(root, CANDIDATE, freezeHash, hashes);
+        var exported = ClassABlindPacketExport.exportScoped(baseline, candidate, BASELINE, CANDIDATE,
+                root.resolve("packets"), root.resolve("arm.jsonl"), freeze, manifest, exportId, secret);
+        assertThat(exported.excluded()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "failed-2", "MISSING_ARM_OUTPUT", "short-3", "MISSING_ARM_OUTPUT"));
+        assertThat(Files.readString(exported.exclusions())).isEqualTo(
+                "{\"caseId\":\"failed-2\",\"reason\":\"MISSING_ARM_OUTPUT\"}\n"
+                + "{\"caseId\":\"short-3\",\"reason\":\"MISSING_ARM_OUTPUT\"}\n");
+    }
+
+    private ClassACaseManifest.Case scopedFixture(String id) {
+        var source = new ClassACaseManifest.Source("Cells", NOTE, "Boundary", List.of("membrane"),
+                List.of("cells"), "Biology", "Biology", null, LearnerLevel.COLLEGE);
+        return new ClassACaseManifest.Case(id, ClassACaseManifest.Workflow.NOTE_ADAPTIVE,
+                "synthetic", LearnerLevel.COLLEGE, null, "Biology", false,
+                List.of(source), 2, null, false, null);
+    }
+
+    private ClassABlindPacketExport.ArmSource scopedSource(Path root, String arm, String freezeHash,
+            Map<String, String> hashes) throws Exception {
+        Path delivered = root.resolve(arm + "-delivered.jsonl");
+        List<String> lines = new ArrayList<>();
+        List<Stage1Receipt.CaseRow> rows = new ArrayList<>();
+        for (String id : List.of("ok-1", "failed-2", "short-3")) {
+            String failure = CANDIDATE.equals(arm) && !"ok-1".equals(id)
+                    ? ("short-3".equals(id) ? "SHORT_DELIVERY" : "SCHEMA_OR_PARSE") : null;
+            CaseArmOutcome.State state = failure == null
+                    ? CaseArmOutcome.State.COMPLETE : CaseArmOutcome.State.FAILED;
+            JsonNode content = failure == null
+                    ? json.createArrayNode().add(question(MCQ)).add(question(MCQ)) : null;
+            String line = IntegritySupport.JSON.writeValueAsString(new DeliveredOutputs.Line(id,
+                    "NOTE_ADAPTIVE", arm, hashes.get(id), 0, state, failure, content));
+            lines.add(line);
+            rows.add(new Stage1Receipt.CaseRow(id, "NOTE_ADAPTIVE", hashes.get(id), state,
+                    failure == null, failure == null, failure, BigDecimal.ONE, BigDecimal.ONE,
+                    List.of(new Stage1Receipt.Signal(failure == null ? "SUCCESS" : failure, 1, 1, 200)),
+                    List.of("e".repeat(64)), FreezeRecord.sha256(line.getBytes(StandardCharsets.UTF_8)),
+                    "SHORT_DELIVERY".equals(failure) ? 1 : null, null));
+        }
+        Files.writeString(delivered, String.join("\n", lines) + "\n");
+        Stage1Receipt receipt = new Stage1Receipt("a".repeat(40), freezeHash, arm, "synthetic",
+                StageCapLedger.Stage.STAGE_1, Instant.EPOCH, Instant.EPOCH, 1, false, "c".repeat(64),
+                List.copyOf(rows), Map.of(), FreezeRecord.sha256(delivered));
+        return new ClassABlindPacketExport.ArmSource(receipt, delivered, null, null);
+    }
+
+    @Test void exclusionsRowBuilderCannotUseUnorderedMapOf() throws Exception {
+        Path sourcePath = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize())
+                .resolve("backend/src/test/java/com/studysnap/backend/benchmark/ClassABlindPacketExport.java");
+        String source = Files.readString(sourcePath);
+        assertThat(source).doesNotContain("Map.of(CASE_ID_FIELD");
+        String rowBuilder = source.substring(source.indexOf("List<String> excludedLines = new ArrayList<>()"),
+                source.indexOf("if (sealed) created.add(exclusionsPath)"));
+        assertThat(rowBuilder).doesNotContain("Map.of(");
     }
 
     @Test void sameSeedIsByteIdenticalAndLongExamSubgroupsStaySeparate() throws Exception {

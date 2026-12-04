@@ -450,7 +450,7 @@ final class ClassABlindPacketExport {
                     StandardOpenOption.WRITE, sealed ? StandardOpenOption.WRITE : StandardOpenOption.TRUNCATE_EXISTING);
             List<String> excludedLines = new ArrayList<>();
             for (var entry : excluded.entrySet())
-                excludedLines.add(JSON.writeValueAsString(Map.of(CASE_ID_FIELD, entry.getKey(), "reason", entry.getValue())));
+                excludedLines.add(JSON.writeValueAsString(JSON.createObjectNode().put(CASE_ID_FIELD, entry.getKey()).put("reason", entry.getValue())));
             if (sealed) created.add(exclusionsPath);
             Files.writeString(exclusionsPath, excludedLines.isEmpty() ? "" : String.join(NEWLINE, excludedLines) + NEWLINE,
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
