@@ -413,8 +413,10 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
         Set<String> ids = new HashSet<>();
         boolean isA = key.startsWith("classA");
         boolean reserve = key.endsWith(RESERVE);
-        if (isA) ClassACaseManifest.load(file);
-        else ClassBCaseManifest.loadRows(file);
+        if (isA) {
+            if (!(CLASS_A_RESERVE.equals(key)
+                    && Files.readAllLines(file, StandardCharsets.UTF_8).isEmpty())) ClassACaseManifest.load(file);
+        } else ClassBCaseManifest.loadRows(file);
         for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
             JsonNode json = JSON.readTree(line);
             String id = json.path(isA ? "caseId" : "fixtureId").asText();
@@ -448,13 +450,16 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                     + byFile.get(CLASS_B_PRIMARY).stream().filter(row -> workflow.equals(row.workflow())).toList().size();
             int reserve = byFile.get(CLASS_A_RESERVE).stream().filter(row -> workflow.equals(row.workflow())).toList().size()
                     + byFile.get(CLASS_B_RESERVE).stream().filter(row -> workflow.equals(row.workflow())).toList().size();
-            if (primary != entry.getValue().primarySize() || reserve != parameters.reserveSize)
+            boolean classAUnderFrb = parameters.frbEnabled && !parameters.frbClassBWorkflows.contains(workflow);
+            int expectedReserve = classAUnderFrb ? 0 : parameters.reserveSize;
+            if (primary != entry.getValue().primarySize() || reserve != expectedReserve)
                 throw new InvalidRunPlan("Manifest counts differ from frozen parameters: " + workflow);
             if (!entry.getValue().subgroups().isEmpty()) {
                 for (var subgroup : entry.getValue().subgroups().entrySet()) {
                     int primarySubgroup = subgroupCount(byFile.get(CLASS_A_PRIMARY), workflow, subgroup.getKey());
                     int reserveSubgroup = subgroupCount(byFile.get(CLASS_A_RESERVE), workflow, subgroup.getKey());
-                    if (primarySubgroup != subgroup.getValue() || reserveSubgroup != subgroup.getValue())
+                    if (primarySubgroup != subgroup.getValue()
+                            || reserveSubgroup != (classAUnderFrb ? 0 : subgroup.getValue()))
                         throw new InvalidRunPlan("Subgroup allocation differs from freeze: "
                                 + workflow + "/" + subgroup.getKey());
                 }
