@@ -631,8 +631,7 @@ final class RouteVerdictCalculator {
             }
             boolean baselineT1Succeeded = record.baseline().finalFailureClass() == null
                     && (record.baseline().evidence() == Evidence.SCORED
-                        || p.frbEnabled && !p.frbClassBWorkflows.contains(name)
-                            && record.baseline().structuralSuccess());
+                        || p.frbEnabled && record.baseline().structuralSuccess());
             MutableGroup group = record.subgroup() == null ? null : groups.get(record.subgroup());
             if (candidate.confirmedT1 && baseline.confirmedT1) {
                 sharedT1++;

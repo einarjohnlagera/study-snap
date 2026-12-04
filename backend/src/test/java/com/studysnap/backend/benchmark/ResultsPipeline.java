@@ -974,11 +974,14 @@ final class ResultsPipeline {
                     facts != null && facts.critical(), row.failureClass(), rechecks, rejected, !successCall);
         int critical = counts == null ? 0 : counts.criticalQuestions();
         int unresolved = counts == null ? fixture.requiredQuestions() : counts.unresolvedQuestions();
-        boolean structuralSuccess = facts == null && !CLASS_B_WORKFLOWS.contains(fixture.workflow())
-                && !unmetered && successCall && row.state() == CaseArmOutcome.State.COMPLETE
+        boolean structuralSuccess = facts == null && !unmetered && successCall
+                && row.state() == CaseArmOutcome.State.COMPLETE
                 && row.finalSuccess() && row.failureClass() == null
-                && structurallyComplete(output, fixture) && output.content().isArray()
-                && output.content().size() == fixture.requiredQuestions();
+                && structurallyComplete(output, fixture)
+                && (CLASS_B_WORKFLOWS.contains(fixture.workflow())
+                    ? output.content().isTextual() && !output.content().textValue().isBlank()
+                    : output.content().isArray()
+                        && output.content().size() == fixture.requiredQuestions());
         return new RouteVerdictCalculator.ArmResult(evidence, components, critical > 0,
                 row.failureClass(), rechecks, rejected, false, critical, unresolved,
                 null, structuralSuccess, false);
