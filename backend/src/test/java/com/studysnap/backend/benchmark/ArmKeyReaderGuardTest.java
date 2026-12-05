@@ -74,13 +74,14 @@ class ArmKeyReaderGuardTest {
             "AdjudicatedConverter", "ClassBAdjudicatedConverter", "AdjudicatedLoaded", "AdjudicatedFacts",
             "ReserveDecisionRecord", "RouteVerdictCalculator", "RouteT2", "FrbGates", "ClassBReserve",
             "ExactPairedTest", "SolRule", "SolT2Improvement", "SolDecisionInputs", "DeadlineRule",
-            "LockReadiness", "PairEvidence", "QuestionStatus", "ReviewSets", "Expansion");
+            "LockReadiness", "PairEvidence", "QuestionStatus", "ReviewSets", "Expansion",
+            "ArmSealOperator", "LockOperator", "PrimaryLockReadiness");
     private static final Set<String> LEGACY_READERS = Set.of("ScoreEvidence.java", "ResultsPipeline.java",
             "T2TriggerRecord.java");
     private static final Map<String, String> OPERATOR_TEST_EXCLUSIONS = Map.of(
             "ArmKeyReaderGuardTest.java", "The scanner's synthetic pattern strings are not an operator entry point");
     private static final Set<String> KNOWN_OPERATOR_TESTS = Set.of("QualityEvaluationTest.java",
-            "QualityGateG5Test.java", "StageRunnerFreezeEntryTest.java");
+            "QualityGateG5Test.java", "StageRunnerFreezeEntryTest.java", "ArmSealOperatorTest.java");
     private static final Map<String, Entry> ALLOWLIST = allowlist();
 
     private record Count(int value, String meaning) {}
@@ -99,6 +100,8 @@ class ArmKeyReaderGuardTest {
                 Map.of("SEAL_KEY", key(1), "PARSE_KEY_HELPER", key(2))));
         rows.put("ArmKeySeal.java", entry("WRITER_OR_SEAL", "Hashes the key bytes for the seal", WRITER_RETIRE,
                 Map.of("RAW_KEY_READ", key(1))));
+        rows.put("ArmSealOperatorTest.java", entry("KEYED_OPERATOR", "Opt-in owner seal hashes named key bytes once",
+                WRITER_RETIRE, Map.of("SEAL_KEY", key(1))));
         rows.put("ArmKeyGateFixtures.java", entry("TEST_FIXTURE", "Builds locked test openings and id-only scoring", FIXTURE_RETIRE,
                 Map.of("CLASS_A_LOAD", key(1), "SEAL_KEY", key(1))));
         rows.put("BlindExport.java", entry("V0176_EVALUATION_TOOLING", "Names the earlier blind-key output", TOOL_RETIRE,
@@ -257,6 +260,7 @@ class ArmKeyReaderGuardTest {
     }
 
     @Test void frbCalculationClassesHaveNoKeyReaderCalls() throws IOException {
+        assertThat(KEY_FREE).contains("ArmSealOperator", "LockOperator", "PrimaryLockReadiness");
         Path dir = directory();
         for (String name : KEY_FREE) {
             Path file = dir.resolve(name + ".java");
