@@ -30,6 +30,7 @@ class ScopedAnchoredExportCoreTest {
     private static final String LUNA = "LUNA";
     private static final String PAID = "BASELINE_41";
     private static final String NOTE = "NOTE_ADAPTIVE";
+    private static final String PLAN = "PLAN_ADAPTIVE";
     private static final String TEACHER = "TEACHER_QUIZ";
     private static final String CLASS_B = "STUDY_TIP";
     private static final String A = "a-one";
@@ -143,11 +144,17 @@ class ScopedAnchoredExportCoreTest {
 
     private Fixture fixture(Map<String, CaseSpec> miniChanges, Map<String, CaseSpec> lunaChanges,
             boolean reserve, int width) throws Exception {
+        return fixture(miniChanges, lunaChanges, reserve, width, false);
+    }
+
+    private Fixture fixture(Map<String, CaseSpec> miniChanges, Map<String, CaseSpec> lunaChanges,
+            boolean reserve, int width, boolean separateStem) throws Exception {
         Path root = Files.createDirectories(temp.resolve("scenario-" + System.nanoTime()));
         Path manifest = root.resolve("class-a.jsonl");
         List<ClassACaseManifest.Case> cases = List.of(
                 fixture(A, ClassACaseManifest.Workflow.NOTE_ADAPTIVE, reserve, width),
-                fixture(B, ClassACaseManifest.Workflow.NOTE_ADAPTIVE, false, width),
+                fixture(B, separateStem ? ClassACaseManifest.Workflow.PLAN_ADAPTIVE
+                        : ClassACaseManifest.Workflow.NOTE_ADAPTIVE, false, width),
                 fixture(OTHER, ClassACaseManifest.Workflow.TEACHER_QUIZ, false, width));
         Map<String, String> hashes = new LinkedHashMap<>();
         List<String> raw = new ArrayList<>();
@@ -160,27 +167,32 @@ class ScopedAnchoredExportCoreTest {
         Files.writeString(manifest, String.join(NEWLINE, raw) + NEWLINE);
         FreezeRecord base = PlacementFreezeRecordTest.record(Map.of(ID,
                 PlacementSecretTest.fixed().commitment()));
-        List<String> workflows = List.of(NOTE, TEACHER, CLASS_B);
+        List<String> workflows = separateStem ? List.of(NOTE, PLAN, TEACHER, CLASS_B)
+                : List.of(NOTE, TEACHER, CLASS_B);
         Map<String, String> suites = new LinkedHashMap<>();
-        for (int index = 0; index < 10; index++) suites.put("suite" + index, workflows.get(index % 3));
-        Map<String, BigDecimal> costs = Map.of(NOTE, BigDecimal.ONE, TEACHER, BigDecimal.ONE,
-                CLASS_B, BigDecimal.ONE);
+        for (int index = 0; index < 10; index++) suites.put("suite" + index,
+                workflows.get(index % workflows.size()));
+        Map<String, BigDecimal> costs = separateStem
+                ? Map.of(NOTE, BigDecimal.ONE, PLAN, BigDecimal.ONE, TEACHER, BigDecimal.ONE,
+                    CLASS_B, BigDecimal.ONE)
+                : Map.of(NOTE, BigDecimal.ONE, TEACHER, BigDecimal.ONE, CLASS_B, BigDecimal.ONE);
         FreezeRecord freezeRecord = new FreezeRecord(base.gitCommit(), base.preregistrationSha256(),
                 base.parametersSha256(), Map.of(manifest.toAbsolutePath().toString(), FreezeRecord.sha256(manifest)),
-                base.prompts(), Map.of(MINI, new FreezeRecord.Arm(SYNTHETIC, List.of(NOTE, CLASS_B)),
+                base.prompts(), Map.of(MINI, new FreezeRecord.Arm(SYNTHETIC,
+                            separateStem ? List.of(NOTE, PLAN, CLASS_B) : List.of(NOTE, CLASS_B)),
                         PAID, new FreezeRecord.Arm(SYNTHETIC, List.of(TEACHER)),
                         LUNA, new FreezeRecord.Arm(SYNTHETIC, workflows)),
                 Map.of("interactive", SYNTHETIC), base.ownerApprovalDate(), RECHECKABLE,
                 base.evidenceMappingSha256(), suites, costs, base.placementCommitments());
         Path freeze = PlacementFreezeRecordTest.write(root.resolve("freeze"), freezeRecord);
         String freezeHash = FreezeRecord.sha256(freeze);
-        Source mini = source(root, MINI, freezeHash, hashes, miniChanges);
-        Source luna = source(root, LUNA, freezeHash, hashes, lunaChanges);
+        Source mini = source(root, MINI, freezeHash, hashes, miniChanges, separateStem);
+        Source luna = source(root, LUNA, freezeHash, hashes, lunaChanges, separateStem);
         return new Fixture(manifest, freeze, PlacementSecretTest.fixed(), mini, luna, Map.copyOf(hashes));
     }
 
     private Source source(Path root, String arm, String freezeHash, Map<String, String> hashes,
-            Map<String, CaseSpec> changes) throws Exception {
+            Map<String, CaseSpec> changes, boolean separateStem) throws Exception {
         Path armRoot = Files.createDirectories(root.resolve(arm));
         Path delivered = armRoot.resolve("delivered.jsonl");
         Path recheckDirectory = Files.createDirectories(armRoot.resolve("rechecks"));
@@ -188,7 +200,8 @@ class ScopedAnchoredExportCoreTest {
         List<Stage1Receipt.CaseRow> rows = new ArrayList<>();
         List<RecheckReceipt.Case> recheckCases = new ArrayList<>();
         for (String id : List.of(A, B, OTHER, TEXT)) {
-            String workflow = OTHER.equals(id) ? TEACHER : TEXT.equals(id) ? CLASS_B : NOTE;
+            String workflow = OTHER.equals(id) ? TEACHER : TEXT.equals(id) ? CLASS_B
+                    : separateStem && B.equals(id) ? PLAN : NOTE;
             CaseSpec spec = changes.getOrDefault(id, CaseSpec.good(TEXT.equals(id)
                     ? IntegritySupport.JSON.getNodeFactory().textNode(CLASS_B_ANSWER)
                     : questions((MINI.equals(arm) ? "left-" : "right-") + id, 2)));
@@ -341,7 +354,7 @@ class ScopedAnchoredExportCoreTest {
         assertThat(Files.exists(output)).isFalse();
     }
 
-    @Test void emptyStemRefusesBeforeWriting() throws Exception {
+    @Test void allExcludedRefusesBeforeWriting() throws Exception {
         CaseSpec failed = CaseSpec.failed(SCHEMA_OR_PARSE,
                 new RepeatSpec(null, SCHEMA_OR_PARSE, null, false),
                 new RepeatSpec(null, SCHEMA_OR_PARSE, null, false));
@@ -351,8 +364,23 @@ class ScopedAnchoredExportCoreTest {
         Path output = temp.resolve("empty-stem");
         assertThatThrownBy(() -> fixture.export(output))
                 .isInstanceOf(ClassABlindPacketExport.InvalidScopedExport.class)
-                .hasMessageContaining("stem");
+                .hasMessageContaining("no paired cases");
         assertThat(Files.exists(output)).isFalse();
+    }
+
+    @Test void whollyExcludedScopedStemKeepsTheOtherPacket() throws Exception {
+        CaseSpec failed = CaseSpec.failed(SCHEMA_OR_PARSE,
+                new RepeatSpec(null, SCHEMA_OR_PARSE, null, false),
+                new RepeatSpec(null, SCHEMA_OR_PARSE, null, false));
+        Fixture fixture = fixture(Map.of(B, failed), Map.of(B, failed), false, 2, true);
+        Path output = temp.resolve("whole-stem");
+        ClassABlindPacketExport.Export exported = fixture.export(output);
+        assertThat(Files.exists(output.resolve(PACKETS).resolve(NOTE + ".jsonl"))).isTrue();
+        assertThat(Files.exists(output.resolve(PACKETS).resolve(PLAN + ".jsonl"))).isFalse();
+        assertThat(exported.excluded()).containsEntry(B, MISSING_ARM_OUTPUT);
+        PlacementSidecar.Reveal placement = PlacementSidecar.load(PlacementSidecar.beside(exported.armKey()));
+        assertThat(placement.groups()).extracting(PlacementSidecar.Group::groupKey).containsExactly(NOTE);
+        assertThat(placement.excluded()).extracting(PlacementSidecar.Excluded::caseId).containsExactly(B);
     }
 
     @Test void existingSidecarArmFileAndBothExclusionTargetsRefuseBeforeWriting() throws Exception {

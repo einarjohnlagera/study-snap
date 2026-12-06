@@ -128,18 +128,34 @@ final class LockReadiness {
                         context.pScores(), context.sScores(), context.hScores(), context.mapping());
                 ReviewSets sets = ReviewSets.compute(pairs, scores, context.mapping());
                 var plan = ClassAEvidenceAssembler.spotPlan(context.planFile());
+                if (!ClassAEvidenceAssembler.workflowStems(context.manifestFile(), plan.stems().keySet())
+                        .values().stream().flatMap(Set::stream)
+                        .collect(java.util.stream.Collectors.toSet()).equals(plan.stems().keySet()))
+                    throw new InvalidClassAAssembly("Spot-check plan includes a stem outside frozen manifest");
                 var registry = SeedStreamRegistry.load(context.registryFile());
                 var entries = new DrawLog(context.drawLogFile()).entries();
-                ClassAEvidenceAssembler.verifyDraws(entries, plan.stems(), sets, pairs, registry, context.stems());
+                if (context.stems().isEmpty() || !plan.stems().keySet().containsAll(context.stems())
+                        || !sets.frameByStem().keySet().equals(context.stems()))
+                    throw new InvalidClassAAssembly("Spot-check plan or packet stems differ from sealed export");
+                Set<String> absentStems = new HashSet<>(plan.stems().keySet());
+                absentStems.removeAll(context.stems());
+                Map<String, Integer> presentPlan = new HashMap<>();
+                plan.stems().forEach((stem, count) -> {
+                    if (context.stems().contains(stem)) presentPlan.put(stem, count);
+                });
+                ClassAEvidenceAssembler.verifyDraws(entries, presentPlan, sets, pairs, registry, context.stems());
                 Set<String> selected = new HashSet<>();
                 entries.forEach(entry -> selected.addAll(entry.selectedPairIds()));
                 Set<String> required = ReviewSets.reviewRequiredPairs(sets, selected);
                 Map<String, QuestionStatus> actual = new HashMap<>();
                 for (var item : scores.values()) actual.put(item.id(), FinalStatus.of(item, context.mapping(),
                         required.contains(pairs.pairOf(item.id()))));
-                Map<String, Set<String>> workflowStems = ClassAEvidenceAssembler.workflowStems(
+                Map<String, Set<String>> frozenWorkflowStems = ClassAEvidenceAssembler.workflowStems(
+                        context.manifestFile(), plan.stems().keySet());
+                Map<String, Set<String>> presentWorkflowStems = ClassAEvidenceAssembler.workflowStems(
                         context.manifestFile(), context.stems());
-                ExpansionObligation.verify(plan, workflowStems, pairs, sets, actual, entries, registry);
+                ExpansionObligation.verify(plan, frozenWorkflowStems, pairs, sets, actual, entries,
+                        registry, absentStems);
                 Map<String, QuestionStatus> supplied = statuses.get();
                 if (supplied != null && !supplied.isEmpty() && !supplied.equals(actual))
                     throw new InvalidClassAAssembly("Caller statuses differ from file-derived statuses");
@@ -149,7 +165,7 @@ final class LockReadiness {
                     throw new InvalidExpansionDecision(UNLISTED_DECISION);
                 if (listed)
                     declared = ExpansionDecision.verify(decisionContext, actual, pairs, sets, entries,
-                            workflowStems, present);
+                            presentWorkflowStems, present);
                 check(actual, required, declared);
             } catch (IOException exception) {
                 throw new InvalidClassAAssembly("Cannot validate expansion before lock", exception);

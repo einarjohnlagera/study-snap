@@ -183,16 +183,14 @@ final class ClassABlindPacketExport {
                         .put(source.receipt().arm(), line.content());
             }
         }
-        Set<String> expectedStems = new HashSet<>();
         Set<String> actualStems = new HashSet<>();
         for (ClassACaseManifest.Case fixture : selected) {
             String stem = stem(fixture);
-            expectedStems.add(stem);
             if (exclusionReason(byCase.get(fixture.caseId()), firstArm, secondArm,
                     fixture.requestedQuestionCount()) == null) actualStems.add(stem);
         }
-        if (!expectedStems.equals(actualStems))
-            throw new InvalidScopedExport("Scoped export would omit a baseline stem");
+        if (actualStems.isEmpty())
+            throw new InvalidScopedExport("Scoped export has no paired cases");
         return export(selected, outputs, firstArm, secondArm, packetDirectory, armKeyPath,
                 exportId, secret, placement.commitment(), placement.freezeSha256());
     }

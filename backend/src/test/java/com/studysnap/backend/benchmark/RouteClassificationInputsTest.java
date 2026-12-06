@@ -34,6 +34,17 @@ class RouteClassificationInputsTest {
     private static final String ROUTE = "INTERACTIVE_QUIZ";
     private static final String OTHER_ROUTE = "CRITIQUE";
     private static final String STEM = "NOTE_ADAPTIVE";
+    private static final String LONG = "LONG_EXAM";
+    private static final String LONG_DIRECT = "LONG_EXAM_DIRECT";
+    private static final String LONG_POOL = "LONG_EXAM_LONG_EXAM_POOL";
+    private static final String EXCLUDED_PREFIX = "a-extra-";
+    private static final String CLASS_A_PRIMARY = "classA.primary";
+    private static final String DIRECT = "DIRECT";
+    private static final String PARSE_FAILURE = "SCHEMA_OR_PARSE";
+    private static final String UNKNOWN_FAILURE = "INPUT_COUNT_MISMATCH";
+    private static final String MISSING = "MISSING";
+    private static final String SUBGROUP_SHORTFALL = "SUBGROUP_SHORTFALL";
+    private static final String SUBGROUP_LEVEL = "SUBGROUP";
     private static final String TIP = "STUDY_TIP";
     private static final String MINI = "BASELINE_MINI";
     private static final String PAID = "BASELINE_41";
@@ -54,7 +65,6 @@ class RouteClassificationInputsTest {
     private static final String ACCESS_LOG_NAME = "access.jsonl";
     private static final String ASSEMBLER_ACCESS_LOG = "bundle-assembler-access.jsonl";
     private static final String SPOT_PLAN = "classA.spotCheckPlan";
-    private static final String MANIFESTS_FIELD = "manifests";
     private static final String BIOLOGY_LABEL = "Biology";
     private static final String CLEAN_GRADE = "C";
     private static final String SHA_SUFFIX = ".sha256";
@@ -90,6 +100,104 @@ class RouteClassificationInputsTest {
     private record Setup(FrbBundleAssembler.Assembled assembled, ResultsPipeline.FrbRunInput run,
             ResultsPipeline.FrbInput frb, ClassASources aSources, ClassBSources b, PairMap pairs, String selected) {}
 
+    @Test void whollyExcludedExamStemReturnsToOwnerThroughRouteInputs() throws Exception {
+        Setup setup = setup(false, false, 1, false, true);
+        ResultsPipeline.Result result = ResultsPipeline.runFrb(setup.run(), setup.frb());
+        var route = result.routes().get(ROUTE);
+        var workflow = route.workflows().get(LONG);
+        assertThat(route.verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
+        assertThat(route.inconclusiveTiers()).contains(RouteVerdictCalculator.Tier.T1);
+        assertThat(workflow.unresolvedCaseIdsByCause()).containsEntry(SUBGROUP_SHORTFALL,
+                new TreeSet<>(Set.of(EXCLUDED_PREFIX + 0)));
+        assertThat(workflow.unresolvedCaseIdsByCause()).containsEntry(MISSING,
+                new TreeSet<>(Set.of(EXCLUDED_PREFIX + 0)));
+        assertThat(workflow.causes()).doesNotContain("UNATTRIBUTED_INCONCLUSIVE");
+        JsonNode groups = IntegritySupport.JSON.readTree(result.report().toFile()).path("whollyExcludedGroups");
+        assertThat(groups).hasSize(1);
+        assertThat(groups.get(0).path("level").asText()).isEqualTo(SUBGROUP_LEVEL);
+        assertThat(groups.get(0).path("frozenCaseIds").get(0).asText()).isEqualTo(EXCLUDED_PREFIX + 0);
+        assertThat(groups.get(0).path("spotCheckShortfall").asInt()).isEqualTo(1);
+        ResultsPipeline.runFrb(setup.run(), withEstablishedCase(setup));
+        JsonNode routeDecision = IntegritySupport.JSON.readTree(result.report().toFile())
+                .path("classification").path(ROUTE);
+        assertThat(routeDecision.path("classification").asText())
+                .isEqualTo(DeadlineRule.Classification.RETURN_TO_OWNER.name());
+        assertThat(routeDecision.path("classification").asText())
+                .isNotEqualTo(DeadlineRule.Classification.LUNA_FALLBACK_ELIGIBLE.name());
+        Harness harness = harness(setup, true, true);
+        harness.classA().complete("no_veto_long",
+                new FindingsLedger.ReviewSubject(ReviewRecord.Kind.NO_VETO, LONG, ROUTE));
+        RouteClassificationInputs.Built built = harness.build();
+        assertThat(built.notes().get(ROUTE).composed()).as(built.notes().get(ROUTE).toString()).isTrue();
+        assertThat(built.reports().get(ROUTE).verdict())
+                .isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
+        assertThat(RouteClassificationInputs.classify(built).get(ROUTE).classification())
+                .isEqualTo(DeadlineRule.Classification.RETURN_TO_OWNER);
+    }
+
+    @Test void whollyExcludedExamWorkflowReturnsToOwner() throws Exception {
+        Setup setup = setup(false, false, 1, false);
+        var disclosure = ClassAEvidenceAssembler.assemble(setup.aSources())
+                .expansionObligations().get(LONG);
+        assertThat(disclosure.triggerPairs()).isEmpty();
+        assertThat(disclosure.allocationByStem()).containsEntry(LONG_DIRECT, 0);
+        assertThat(disclosure.requiredPairs()).isZero();
+        ResultsPipeline.Result result = ResultsPipeline.runFrb(setup.run(), setup.frb());
+        var route = result.routes().get(ROUTE);
+        var workflow = route.workflows().get(LONG);
+        assertThat(route.verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
+        assertThat(route.inconclusiveTiers()).contains(RouteVerdictCalculator.Tier.T1);
+        assertThat(workflow.unresolvedCaseIdsByCause()).containsEntry(SUBGROUP_SHORTFALL,
+                new TreeSet<>(Set.of(EXCLUDED_PREFIX + 0)));
+        assertThat(workflow.unresolvedCaseIdsByCause()).containsEntry(MISSING,
+                new TreeSet<>(Set.of(EXCLUDED_PREFIX + 0)));
+        assertThat(workflow.causes()).doesNotContain("UNATTRIBUTED_INCONCLUSIVE");
+        JsonNode groups = IntegritySupport.JSON.readTree(result.report().toFile()).path("whollyExcludedGroups");
+        assertThat(groups).hasSize(2);
+        assertThat(groups.get(0).path("level").asText()).isEqualTo("WORKFLOW");
+        assertThat(groups.get(0).path("frozenCaseIds").get(0).asText()).isEqualTo(EXCLUDED_PREFIX + 0);
+        assertThat(groups.get(1).path("level").asText()).isEqualTo(SUBGROUP_LEVEL);
+        assertThat(groups.get(1).path("spotCheckShortfall").asInt()).isEqualTo(1);
+        ResultsPipeline.runFrb(setup.run(), withEstablishedCase(setup));
+        JsonNode routeDecision = IntegritySupport.JSON.readTree(result.report().toFile())
+                .path("classification").path(ROUTE);
+        assertThat(routeDecision.path("classification").asText())
+                .isEqualTo(DeadlineRule.Classification.RETURN_TO_OWNER.name());
+        Harness harness = harness(setup, true, true);
+        harness.classA().complete("no_veto_long",
+                new FindingsLedger.ReviewSubject(ReviewRecord.Kind.NO_VETO, LONG, ROUTE));
+        RouteClassificationInputs.Built built = harness.build();
+        assertThat(built.notes().get(ROUTE).composed()).as(built.notes().get(ROUTE).toString()).isTrue();
+        assertThat(RouteClassificationInputs.classify(built)
+                .get(ROUTE).classification()).isEqualTo(DeadlineRule.Classification.RETURN_TO_OWNER);
+    }
+
+    @Test void excludedExamCasesAtMinimumFailFirstTierOnVerifiedFailures() throws Exception {
+        Setup setup = setup(false, false, 10, false);
+        ResultsPipeline.Result result = ResultsPipeline.runFrb(setup.run(), setup.frb());
+        assertThat(result.routes().get(ROUTE).failedTiers()).contains(RouteVerdictCalculator.Tier.T1);
+        assertThat(result.routes().get(ROUTE).verdict()).isEqualTo(RouteVerdictCalculator.Verdict.FAIL);
+    }
+
+    private static ResultsPipeline.FrbInput withEstablishedCase(Setup setup) {
+        FrbClassificationInput input = new FrbClassificationInput(Set.of(), Set.of(), Set.of(), Set.of(),
+                Set.of(EXCLUDED_PREFIX + 0), false, false, Set.of(),
+                Map.of(STEM, NOT_TRIGGERED, LONG, NOT_TRIGGERED), Map.of());
+        return new ResultsPipeline.FrbInput(setup.frb().bundle(), setup.frb().reserveRecordFile(),
+                setup.frb().verification(), setup.frb().provenance(), Map.of(ROUTE, input));
+    }
+
+    @Test void excludedExamCasesAtMinimumKeepUnknownCauseWithOwner() throws Exception {
+        Setup setup = setup(false, false, 10, true);
+        ResultsPipeline.Result result = ResultsPipeline.runFrb(setup.run(), setup.frb());
+        assertThat(result.routes().get(ROUTE).workflows().get(LONG).causes())
+                .contains("SYSTEMATIC_FAILURE_UNATTRIBUTED");
+        assertThat(result.routes().get(ROUTE).verdict())
+                .isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
+        assertThat(RouteClassificationInputs.classify(harness(setup, false, true).build())
+                .get(ROUTE).classification()).isEqualTo(DeadlineRule.Classification.RETURN_TO_OWNER);
+    }
+
     // ---- Copied from FrbBundleAssemblerTest.fixture(true, false) and setupFrom(a, withReserve) ----
 
     private Setup setup(boolean withReserve) throws Exception {
@@ -97,19 +205,91 @@ class RouteClassificationInputsTest {
     }
 
     private Setup setup(boolean withReserve, boolean expensiveCandidate) throws Exception {
+        return setup(withReserve, expensiveCandidate, 0, false);
+    }
+
+    private Setup setup(boolean withReserve, boolean expensiveCandidate,
+            int excludedCount, boolean unknownFailure) throws Exception {
+        return setup(withReserve, expensiveCandidate, excludedCount, unknownFailure, false);
+    }
+
+    private Setup setup(boolean withReserve, boolean expensiveCandidate,
+            int excludedCount, boolean unknownFailure, boolean presentSibling) throws Exception {
         Path base = Files.createTempDirectory(temp, "fixture-");
         FrbPipelineTest pipeline = new FrbPipelineTest();
         pipeline.temp = base;
-        FrbPipelineTest.Fixture pipelineFixture = pipeline.fixture(withReserve, 0, 2, false);
+        List<String> excludedIds = new ArrayList<>();
+        for (int index = 0; index < excludedCount; index++) excludedIds.add(EXCLUDED_PREFIX + index);
+        FrbPipelineTest.Fixture pipelineFixture = pipeline.fixture(withReserve, 0, 2, false,
+                false, 1, excludedIds);
         ResultsPipeline.FrbRunInput run = pipelineFixture.run();
+        FreezeRecord pinned = FreezeRecord.load(run.freeze());
+        if (excludedCount > 0) {
+            ObjectNode gates = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(run.parameters()));
+            ObjectNode full = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(Path.of(
+                    "src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json")));
+            ObjectNode longGate = ((ObjectNode) full.path("workflows").path(LONG)).deepCopy();
+            longGate.put("primarySize", excludedCount + (presentSibling ? 1 : 0));
+            longGate.set("subgroups", IntegritySupport.JSON.valueToTree(presentSibling
+                    ? Map.of(DIRECT, excludedCount, "LONG_EXAM_POOL", 1) : Map.of(DIRECT, excludedCount)));
+            ((ObjectNode) gates.path("workflows")).set(LONG, longGate);
+            ((ObjectNode) gates.path("workflows").path(STEM)).put("primarySize", presentSibling ? 1 : 2);
+            ((ArrayNode) gates.path("routes").path(ROUTE).path("workflows")).add(LONG);
+            Files.writeString(run.parameters(), gates.toString());
+            detached(run.parameters());
+            Files.write(run.repoRoot().resolve(
+                    "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json"),
+                    Files.readAllBytes(run.parameters()));
+            Path manifest = run.manifests().get(CLASS_A_PRIMARY);
+            List<String> lines = new ArrayList<>();
+            for (String line : Files.readAllLines(manifest)) {
+                ObjectNode row = (ObjectNode) IntegritySupport.JSON.readTree(line);
+                if (excludedIds.contains(row.path("caseId").asText()))
+                    row.put("workflow", LONG).put("subgroup", DIRECT);
+                if (presentSibling && CASE_ONE.equals(row.path("caseId").asText()))
+                    row.put("workflow", LONG).put("subgroup", "LONG_EXAM_POOL");
+                lines.add(row.toString());
+            }
+            Files.writeString(manifest, String.join(NEWLINE, lines) + NEWLINE);
+        }
         Path plan = base.resolve("spot-plan.json");
-        Files.writeString(plan, "{\"stems\":[{\"stem\":\"" + STEM + "\",\"count\":1}],\"expansion\":[{\"workflow\":\""
-                + STEM + "\",\"stemPriority\":[\"" + STEM + "\"],\"initialAllocation\":{\"" + STEM + "\":3}}]}");
-        ObjectNode freeze = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(run.freeze()));
-        ((ObjectNode) freeze.get(MANIFESTS_FIELD)).put(plan.toAbsolutePath().toString(), FreezeRecord.sha256(plan));
-        Files.writeString(run.freeze(), freeze.toString());
+        Files.writeString(plan, "{\"stems\":[{\"stem\":\"" + STEM + "\",\"count\":1}"
+                + (excludedCount > 0 ? ",{\"stem\":\"" + LONG_DIRECT + "\",\"count\":1}" : "")
+                + (presentSibling ? ",{\"stem\":\"" + LONG_POOL + "\",\"count\":1}" : "")
+                + "],\"expansion\":[{\"workflow\":\"" + STEM + "\",\"stemPriority\":[\"" + STEM
+                + "\"],\"initialAllocation\":{\"" + STEM + "\":3}}"
+                + (excludedCount > 0 ? ",{\"workflow\":\"" + LONG + "\",\"stemPriority\":[\""
+                    + LONG_DIRECT + "\"" + (presentSibling ? ",\"" + LONG_POOL + "\"" : "")
+                    + "],\"initialAllocation\":{\"" + LONG_DIRECT + "\":3"
+                    + (presentSibling ? ",\"" + LONG_POOL + "\":0" : "") + "}}" : "") + "]}");
+        Map<String, String> pinnedManifests = new HashMap<>(pinned.manifests());
+        pinnedManifests.put(plan.toAbsolutePath().toString(), FreezeRecord.sha256(plan));
+        Map<String, FreezeRecord.Arm> pinnedArms = new HashMap<>(pinned.arms());
+        Map<String, BigDecimal> pinnedCosts = new HashMap<>(pinned.costForecastUsdPerDeliveredCase());
+        Map<String, String> pinnedSuites = new LinkedHashMap<>(pinned.compatibilitySuites());
+        if (excludedCount > 0) {
+            Path manifest = run.manifests().get(CLASS_A_PRIMARY);
+            pinnedManifests.put(manifest.toAbsolutePath().toString(),
+                    FreezeRecord.sha256(manifest));
+            for (String armName : List.of(MINI, LUNA)) {
+                FreezeRecord.Arm arm = pinnedArms.get(armName);
+                List<String> names = new ArrayList<>(arm.workflows());
+                names.add(LONG);
+                pinnedArms.put(armName, new FreezeRecord.Arm(arm.model(), names));
+            }
+            pinnedCosts.put(LONG, BigDecimal.ONE);
+            pinnedSuites.put(pinnedSuites.keySet().iterator().next(), LONG);
+        }
+        FreezeRecord updated = new FreezeRecord(pinned.gitCommit(), pinned.preregistrationSha256(),
+                excludedCount > 0 ? FreezeRecord.sha256(run.parameters()) : pinned.parametersSha256(),
+                pinnedManifests, pinned.prompts(), pinnedArms, pinned.baselineModelsByRoute(),
+                pinned.ownerApprovalDate(), RecheckPlan.RECHECK_ALLOWLIST, pinned.evidenceMappingSha256(),
+                pinnedSuites, pinnedCosts, pinned.placementCommitments());
+        Files.write(run.freeze(), new com.fasterxml.jackson.databind.ObjectMapper()
+                .findAndRegisterModules().writeValueAsBytes(updated));
         detached(run.freeze());
         restampReceipts(run, expensiveCandidate);
+        if (excludedCount > 0) restampExcludedReceipts(run, excludedIds, unknownFailure, presentSibling);
         Map<String, Path> manifests = new HashMap<>(run.manifests());
         manifests.put(SPOT_PLAN, plan);
         Path root = base.resolve("assembled-a");
@@ -121,12 +301,18 @@ class RouteClassificationInputsTest {
         ArrayNode questions = ClassAScoreSchemaV2Test.JSON.createArrayNode();
         for (int i = 0; i < 2; i++) questions.add(ClassAScoreSchemaV2Test.packet("MCQ").question().deepCopy());
         for (String id : List.of(CASE_ONE, CASE_TWO)) {
-            cases.add(new ClassACaseManifest.Case(id, ClassACaseManifest.Workflow.NOTE_ADAPTIVE,
+            cases.add(new ClassACaseManifest.Case(id, presentSibling && CASE_ONE.equals(id)
+                    ? ClassACaseManifest.Workflow.LONG_EXAM : ClassACaseManifest.Workflow.NOTE_ADAPTIVE,
                     "synthetic", LearnerLevel.COLLEGE, null, BIOLOGY_LABEL, false,
-                    List.of(source), 2, null, false, null));
+                    List.of(source), 2, null, false, presentSibling && CASE_ONE.equals(id)
+                            ? ClassACaseManifest.Subgroup.LONG_EXAM_POOL : null));
             outputs.add(new ClassABlindPacketExport.Output(id, MINI, questions));
             outputs.add(new ClassABlindPacketExport.Output(id, LUNA, questions));
         }
+        for (String id : excludedIds)
+            cases.add(new ClassACaseManifest.Case(id, ClassACaseManifest.Workflow.LONG_EXAM,
+                    "synthetic", LearnerLevel.COLLEGE, null, BIOLOGY_LABEL, false,
+                    List.of(source), 2, null, false, ClassACaseManifest.Subgroup.DIRECT));
         var exported = ClassABlindPacketExport.export(cases, outputs, MINI, LUNA,
                 root.resolve(PACKETS_NAME), root.resolve(CLASS_A_KEY_FILE), 17L);
         PairMap pairs = PairMap.fromPackets(root.resolve(PACKETS_NAME));
@@ -135,14 +321,23 @@ class RouteClassificationInputsTest {
         Path registry = directory.resolve("seeds.json");
         Files.writeString(registry, "{\"seed\":\"synthetic-seed-123456789\",\"streams\":["
                 + "{\"workflow\":\"" + STEM + "\",\"purpose\":\"SPOT_CHECK\",\"rounds\":1},"
-                + "{\"workflow\":\"" + STEM + "\",\"purpose\":\"EXPANSION\",\"rounds\":3}]}");
+                + "{\"workflow\":\"" + STEM + "\",\"purpose\":\"EXPANSION\",\"rounds\":3}"
+                + (presentSibling ? ", {\"workflow\":\"" + LONG_POOL
+                    + "\",\"purpose\":\"SPOT_CHECK\",\"rounds\":1}" : "") + "]}");
         detached(registry);
         Path log = directory.resolve("draws.jsonl");
         DrawLog.Entry draw = PairSampler.draw(SeedStreamRegistry.load(registry), new DrawLog(log), pairs,
                 STEM, SeedStreamRegistry.SPOT_CHECK, 1,
                 pairs.pairs().stream().map(PairMap.Pair::id)
                         .filter(id -> STEM.equals(pairs.workflowOf(id))).toList(), 1, CLOCK);
-        Set<String> selections = Set.copyOf(draw.selectedPairIds());
+        Set<String> selections = new HashSet<>(draw.selectedPairIds());
+        if (presentSibling) {
+            DrawLog.Entry siblingDraw = PairSampler.draw(SeedStreamRegistry.load(registry), new DrawLog(log), pairs,
+                    LONG_POOL, SeedStreamRegistry.SPOT_CHECK, 1,
+                    pairs.pairs().stream().map(PairMap.Pair::id)
+                            .filter(id -> LONG_POOL.equals(pairs.workflowOf(id))).toList(), 1, CLOCK);
+            selections.addAll(siblingDraw.selectedPairIds());
+        }
         List<String> pRows = new ArrayList<>(), sRows = new ArrayList<>(), hRows = new ArrayList<>();
         for (String id : pairs.blindItemIds().stream().sorted().toList()) {
             pRows.add(ClassAAdjudicationFixture.scorer(id, "P", CLEAN_GRADE, false).toString());
@@ -208,7 +403,12 @@ class RouteClassificationInputsTest {
         ResultsPipeline.PrimaryExport bPrimary = original.provenance().primaries().getLast();
         ResultsPipeline.FrbInput frb = new ResultsPipeline.FrbInput(assembled.bundle(), original.reserveRecordFile(),
                 verification, new ResultsPipeline.ProvenanceLogs(List.of(aPrimary, bPrimary), reserveLogs));
-        return new Setup(assembled, run, frb, aSources, b, pairs, draw.selectedPairIds().getFirst());
+        ResultsPipeline.FrbRunInput effectiveRun = excludedCount == 0 ? run
+                : new ResultsPipeline.FrbRunInput(run.repoRoot(), run.freeze(), run.parameters(), run.mapping(),
+                    Map.copyOf(manifests), run.baselineMini(), run.baseline41(), run.candidate(),
+                    run.reserves(), run.compatibilityReports(), run.headCommitTime(),
+                    run.ownerDispositions(), run.report(), run.synthetic());
+        return new Setup(assembled, effectiveRun, frb, aSources, b, pairs, draw.selectedPairIds().getFirst());
     }
 
     private static void detached(Path file) throws Exception {
@@ -234,6 +434,64 @@ class RouteClassificationInputsTest {
                 for (JsonNode row : receipt.get("cases"))
                     ((ObjectNode) row).put("conservativeUsd", new BigDecimal("1.00")).put("billedUsd", new BigDecimal("1.00"));
             IntegritySupport.JSON.writeValue(arm.receipt().toFile(), receipt);
+        }
+    }
+
+    private static void restampExcludedReceipts(ResultsPipeline.FrbRunInput run,
+            List<String> excludedIds, boolean unknownFailure, boolean presentSibling) throws Exception {
+        Map<String, String> hashes = new HashMap<>();
+        for (String line : Files.readAllLines(run.manifests().get(CLASS_A_PRIMARY))) {
+            JsonNode row = IntegritySupport.JSON.readTree(line);
+            if (excludedIds.contains(row.path("caseId").asText())
+                    || presentSibling && CASE_ONE.equals(row.path("caseId").asText()))
+                hashes.put(row.path("caseId").asText(),
+                        FreezeRecord.sha256(line.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        String caseSetHash = ResultsPipeline.caseSetHash(ResultsPipeline.loadCases(run.manifests(),
+                FreezeRecord.load(run.freeze())));
+        String freezeHash = FreezeRecord.sha256(run.freeze());
+        for (ResultsPipeline.ArmFiles arm : List.of(run.baselineMini(), run.baseline41(), run.candidate())) {
+            boolean newArm = arm == run.candidate();
+            List<String> outputs = new ArrayList<>();
+            Map<String, String> lineHashes = new HashMap<>();
+            for (String line : Files.readAllLines(arm.delivered())) {
+                ObjectNode output = (ObjectNode) IntegritySupport.JSON.readTree(line);
+                String id = output.path("caseId").asText();
+                if (excludedIds.contains(id) || presentSibling && CASE_ONE.equals(id)) {
+                    output.put("workflow", LONG).put("manifestRowSha256", hashes.get(id));
+                    if (newArm && excludedIds.contains(id)) {
+                        output.put("state", "FAILED").put("failureClass",
+                                unknownFailure ? UNKNOWN_FAILURE : PARSE_FAILURE);
+                        output.putNull("content");
+                    }
+                }
+                String changed = output.toString();
+                outputs.add(changed);
+                lineHashes.put(id, FreezeRecord.sha256(changed.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            }
+            Files.writeString(arm.delivered(), String.join(NEWLINE, outputs) + NEWLINE);
+            Stage1Receipt original = Stage1Receipt.read(arm.receipt());
+            List<Stage1Receipt.CaseRow> rows = new ArrayList<>();
+            for (Stage1Receipt.CaseRow row : original.cases()) {
+                if (!excludedIds.contains(row.id()) && !(presentSibling && CASE_ONE.equals(row.id()))) {
+                    rows.add(row);
+                    continue;
+                }
+                boolean failed = newArm && excludedIds.contains(row.id());
+                String failure = unknownFailure ? UNKNOWN_FAILURE : PARSE_FAILURE;
+                rows.add(new Stage1Receipt.CaseRow(row.id(), LONG, hashes.get(row.id()),
+                        failed ? CaseArmOutcome.State.FAILED : CaseArmOutcome.State.COMPLETE,
+                        !failed, !failed, failed ? failure : null,
+                        failed ? BigDecimal.ZERO : row.conservativeUsd(),
+                        failed ? BigDecimal.ZERO : row.billedUsd(),
+                        failed ? unknownFailure ? List.of() : List.of(new Stage1Receipt.Signal(
+                                PARSE_FAILURE, 1, 1, 200)) : row.llmCalls(),
+                        row.attempt1BodyHashes(), lineHashes.get(row.id()), null, null));
+            }
+            new Stage1Receipt(original.head(), freezeHash, original.arm(), original.model(), original.stage(),
+                    original.startedAt(), original.endedAt(), original.ledgerRecordCount(),
+                    original.unreconciled(), caseSetHash, rows, original.triggers(),
+                    FreezeRecord.sha256(arm.delivered())).write(arm.receipt());
         }
     }
 

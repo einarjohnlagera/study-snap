@@ -103,18 +103,33 @@ final class ClassAEvidenceAssembler {
             List<DrawLog.Entry> entries = digests.file(ROLE_DRAW, sources.drawLogFile(),
                     () -> new DrawLog(sources.drawLogFile()).entries());
             Set<String> stems = seal.workflowStems();
-            if (!plan.stems().keySet().equals(stems) || !sets.frameByStem().keySet().equals(stems))
+            if (!workflowStems(all, plan.stems().keySet()).values().stream()
+                    .flatMap(Set::stream).collect(java.util.stream.Collectors.toSet())
+                    .equals(plan.stems().keySet()))
+                throw new InvalidClassAAssembly("Spot-check plan includes a stem outside frozen manifest");
+            if (stems.isEmpty() || !plan.stems().keySet().containsAll(stems)
+                    || !sets.frameByStem().keySet().equals(stems))
                 throw new InvalidClassAAssembly("Spot-check plan or packet stems differ from sealed export");
-            verifyDraws(entries, plan.stems(), sets, pairs, registry, stems);
+            for (ArmKeyAccess.KeyRow row : export.key().rows())
+                if (!stems.contains(row.workflow()))
+                    throw new InvalidClassAAssembly("Key row outside sealed export: " + row.caseId());
+            Map<String, Integer> presentPlan = new LinkedHashMap<>();
+            plan.stems().forEach((stem, count) -> {
+                if (stems.contains(stem)) presentPlan.put(stem, count);
+            });
+            verifyDraws(entries, presentPlan, sets, pairs, registry, stems);
             Set<String> selected = new LinkedHashSet<>();
             entries.forEach(entry -> selected.addAll(entry.selectedPairIds()));
             Set<String> required = ReviewSets.reviewRequiredPairs(sets, selected);
             Map<String, QuestionStatus> statuses = new LinkedHashMap<>();
             for (var item : scores.values())
                 statuses.put(item.id(), FinalStatus.of(item, mapping, required.contains(pairs.pairOf(item.id()))));
-            Map<String, Set<String>> workflowStems = workflowStems(all, stems);
+            Set<String> absentStems = new HashSet<>(plan.stems().keySet());
+            absentStems.removeAll(stems);
+            Map<String, Set<String>> frozenWorkflowStems = workflowStems(all, plan.stems().keySet());
+            Map<String, Set<String>> presentWorkflowStems = workflowStems(all, stems);
             Map<String, ExpansionObligation.Disclosure> obligations = ExpansionObligation.verify(plan,
-                    workflowStems, pairs, sets, statuses, entries, registry);
+                    frozenWorkflowStems, pairs, sets, statuses, entries, registry, absentStems);
             Path decisionFile = export.pScores().getParent().resolve(ExpansionDecision.FILE_NAME);
             ExpansionDecision.Declared declared = ExpansionDecision.Declared.NONE;
             if (Files.exists(decisionFile)) {
@@ -128,15 +143,25 @@ final class ClassAEvidenceAssembler {
                         sources.freezeFile(), sources.parametersFile(), export.sealFile(),
                         sources.drawLogFile(), sources.seedRegistryFile());
                 declared = ExpansionDecision.verify(decisionContext, statuses, pairs, sets, entries,
-                        workflowStems, Set.of(decisionFile));
+                        presentWorkflowStems, Set.of(decisionFile));
                 digests.file(ROLE_EXPANSION_DECISION, decisionFile, () -> null);
             }
-            Scope scope = scope(all, freeze, export.key(), stems);
+            Scope scope = scope(all, freeze, export.key(), plan.stems().keySet());
             if (export.exclusionsFileOrNull() != null)
                 digests.file(ROLE_EXCLUSIONS, export.exclusionsFileOrNull(), () -> null);
             AdjudicatedLoaded facts = AdjudicatedConverter.classAWithDeclaredPending(export.key(), Map.copyOf(statuses), pairs,
                     stems, scope.ids(), new AdjudicatedConverter.Exclusions(export.exclusionsFileOrNull(),
                             export.expectedExclusionsSha256OrNull()), scope.widths(), declared);
+            PlacementSidecar.Reveal placement = export.key().placement();
+            if (placement != null) {
+                Map<String, String> sealedExclusions = new LinkedHashMap<>();
+                for (PlacementSidecar.Excluded row : placement.excluded())
+                    sealedExclusions.put(row.caseId(), row.reason());
+                Set<String> sealedGroups = new HashSet<>();
+                for (PlacementSidecar.Group group : placement.groups()) sealedGroups.add(group.groupKey());
+                if (!facts.excludedReasons().equals(sealedExclusions) || !sealedGroups.equals(stems))
+                    throw new InvalidClassAAssembly("Exclusions or groups differ from sealed placement");
+            }
             digests.file(ROLE_FREEZE, sources.freezeFile(), () -> null);
             digests.file(ROLE_PARAMETERS, sources.parametersFile(), () -> null);
             digests.file(ROLE_MAPPING, sources.mappingFile(), () -> null);
