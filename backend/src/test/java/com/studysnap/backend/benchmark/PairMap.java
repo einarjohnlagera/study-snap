@@ -60,7 +60,7 @@ final class PairMap {
                 if (lines.isEmpty()) continue;
                 for (int lineNumber = 0; lineNumber < lines.size(); lineNumber++) {
                     String line = lines.get(lineNumber);
-                    if (line.isBlank() || ClassBBlindPacketExport.LEAK.matcher(line).find())
+                    if (line.isBlank() || !BlindLeakRules.scanPacketLine(line).isEmpty())
                         throw new InvalidPairMap("Blank or leaking packet line in " + file);
                     JsonNode packet = JSON.readTree(line);
                     JsonNode outputs = packet == null ? null : packet.path(OUTPUTS);

@@ -24,9 +24,20 @@ import java.util.regex.Pattern;
 
 /** Arm-blind class-B human packet for preregistration section 7, Revision 2.2. */
 final class ClassBBlindPacketExport {
-    static final class InvalidPacket extends RuntimeException {
+    static class InvalidPacket extends RuntimeException {
         InvalidPacket(String message) { super(message); }
         InvalidPacket(String message, Throwable cause) { super(message, cause); }
+    }
+    static final class LeakAbort extends InvalidPacket {
+        private final List<BlindLeakRules.ReportHit> hits;
+        private final Path reportPathOrNull;
+        LeakAbort(String message, List<BlindLeakRules.ReportHit> hits, Path reportPathOrNull) {
+            super(message);
+            this.hits = List.copyOf(hits);
+            this.reportPathOrNull = reportPathOrNull;
+        }
+        List<BlindLeakRules.ReportHit> hits() { return hits; }
+        Path reportPathOrNull() { return reportPathOrNull; }
     }
     record Output(String caseId, ClassBScoreAggregator.Arm arm, String text) {}
     record Export(List<ClassBScoreFiles.BlindItem> manifest, List<ClassBScoreAggregator.Key> armKey) {}
@@ -262,6 +273,7 @@ final class ClassBBlindPacketExport {
             return export(fixtures, verified, packetDirectory, armKeyPath, exportId, secret,
                     placement.commitment(), placement.freezeSha256());
         } catch (RuntimeException exception) {
+            if (exception instanceof LeakAbort leak) throw leak;
             throw new InvalidPlacementSeal();
         }
     }
@@ -346,6 +358,8 @@ final class ClassBBlindPacketExport {
                                      boolean writeExclusionsArtifact,
                                      SortedMap<String, SortedSet<String>> excludedArmsOrNull) {
         boolean sealed = secret != null;
+        if (sealed && Files.exists(BlindLeakRules.reportPath(armKeyPath), LinkOption.NOFOLLOW_LINKS))
+            throw new InvalidPlacementSeal();
         if (!sealed && writeExclusionsArtifact) throw new InvalidPlacementSeal();
         List<Path> created = new ArrayList<>();
         try {
@@ -373,6 +387,7 @@ final class ClassBBlindPacketExport {
             List<ClassBScoreFiles.BlindItem> manifest = new ArrayList<>();
             List<ClassBScoreAggregator.Key> key = new ArrayList<>();
             Map<Path, String> packetBytes = new LinkedHashMap<>();
+            List<BlindLeakRules.Line> checkedLines = new ArrayList<>();
             List<PlacementSidecar.Group> sealedGroups = new ArrayList<>();
             int serial = 0;
             for (Map.Entry<ClassBCaseManifest.Workflow, List<ClassBCaseManifest.Case>> group : grouped.entrySet()) {
@@ -413,16 +428,20 @@ final class ClassBBlindPacketExport {
                         blindedOutputs.add(shown);
                     }
                     Map<String, Object> packet = new LinkedHashMap<>();
-                    ObjectNode blindedFixture = JSON.valueToTree(fixture);
-                    blindedFixture.remove("fixtureId");
-                    packet.put("fixture", blindedFixture);
+                    packet.put("fixture", blindedFixture(fixture));
                     packet.put("outputs", blindedOutputs);
-                    lines.add(JSON.writeValueAsString(packet));
+                    String packetLine = JSON.writeValueAsString(packet);
+                    lines.add(packetLine);
+                    checkedLines.add(new BlindLeakRules.Line(group.getKey().name() + ".jsonl", lines.size(),
+                            fixture.fixtureId(), first.name(), second.name(), packetLine));
                 }
                 String body = String.join(NEWLINE, lines) + (lines.isEmpty() ? "" : NEWLINE);
-                if (LEAK.matcher(body).find()) throw new InvalidPacket("Packet would reveal an arm, model or token count");
                 packetBytes.put(packetDirectory.resolve(group.getKey().name() + ".jsonl"), body);
             }
+            List<BlindLeakRules.ReportHit> preHits = BlindLeakRules.scanLines(checkedLines);
+            if (!preHits.isEmpty()) throw new LeakAbort("Packet would reveal an arm, model or token count",
+                    preHits, BlindLeakRules.writeReport(armKeyPath, packetDirectory,
+                            PlacementSidecar.CLASS_B, exportId, preHits));
             List<String> keyLines = new ArrayList<>();
             for (ClassBScoreAggregator.Key item : key) keyLines.add(JSON.writeValueAsString(item));
             if (sealed) {
@@ -443,14 +462,28 @@ final class ClassBBlindPacketExport {
                 for (Path target : targets)
                     if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw new InvalidPlacementSeal();
             }
+            List<BlindLeakRules.ReportHit> postHits = new ArrayList<>();
             for (Map.Entry<Path, String> packet : packetBytes.entrySet()) {
                 if (sealed) {
                     created.add(packet.getKey());
                     Files.writeString(packet.getKey(), packet.getValue(), StandardOpenOption.CREATE_NEW);
                 } else Files.writeString(packet.getKey(), packet.getValue());
-                if (LEAK.matcher(Files.readString(packet.getKey())).find())
-                    throw new InvalidPacket("Written packet contains private arm metadata");
+                String written = Files.readString(packet.getKey());
+                List<String> writtenLines = written.isEmpty() ? List.of() : written.lines().toList();
+                List<BlindLeakRules.Line> rescanned = new ArrayList<>();
+                List<BlindLeakRules.Line> original = checkedLines.stream()
+                        .filter(line -> line.packetFile().equals(packet.getKey().getFileName().toString())).toList();
+                for (int i = 0; i < writtenLines.size(); i++) {
+                    BlindLeakRules.Line source = i < original.size() ? original.get(i) : null;
+                    rescanned.add(new BlindLeakRules.Line(packet.getKey().getFileName().toString(), i + 1,
+                            source == null ? null : source.caseId(), source == null ? null : source.firstArm(),
+                            source == null ? null : source.secondArm(), writtenLines.get(i)));
+                }
+                postHits.addAll(BlindLeakRules.scanLines(rescanned));
             }
+            if (!postHits.isEmpty()) throw new LeakAbort("Written packet contains private arm metadata",
+                    postHits, BlindLeakRules.writeReport(armKeyPath, packetDirectory,
+                            PlacementSidecar.CLASS_B, exportId, postHits));
             if (sealed) created.add(armKeyPath);
             Files.writeString(armKeyPath, String.join(NEWLINE, keyLines) + (keyLines.isEmpty() ? "" : NEWLINE),
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
@@ -499,6 +532,12 @@ final class ClassBBlindPacketExport {
             if (sealed) { rollback(created); throw new InvalidPlacementSeal(); }
             throw exception;
         }
+    }
+
+    static ObjectNode blindedFixture(ClassBCaseManifest.Case fixture) {
+        ObjectNode node = JSON.valueToTree(fixture);
+        node.remove("fixtureId");
+        return node;
     }
 
     private static void rollback(List<Path> created) {

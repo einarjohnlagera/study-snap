@@ -36,9 +36,20 @@ final class ClassABlindPacketExport {
             this(packets, armKey, itemCount, exclusions, excluded, null);
         }
     }
-    static final class InvalidPacket extends RuntimeException {
+    static class InvalidPacket extends RuntimeException {
         InvalidPacket(String message) { super(message); }
         InvalidPacket(String message, Throwable cause) { super(message, cause); }
+    }
+    static final class LeakAbort extends InvalidPacket {
+        private final List<BlindLeakRules.ReportHit> hits;
+        private final Path reportPathOrNull;
+        LeakAbort(String message, List<BlindLeakRules.ReportHit> hits, Path reportPathOrNull) {
+            super(message);
+            this.hits = List.copyOf(hits);
+            this.reportPathOrNull = reportPathOrNull;
+        }
+        List<BlindLeakRules.ReportHit> hits() { return hits; }
+        Path reportPathOrNull() { return reportPathOrNull; }
     }
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
     private static final String NEWLINE = "\n";
@@ -262,6 +273,7 @@ final class ClassABlindPacketExport {
             return export(fixtures, verified, firstArm, secondArm, packetDirectory, armKeyPath,
                     exportId, secret, placement.commitment(), placement.freezeSha256());
         } catch (RuntimeException exception) {
+            if (exception instanceof LeakAbort leak) throw leak;
             throw new InvalidPlacementSeal();
         }
     }
@@ -307,6 +319,8 @@ final class ClassABlindPacketExport {
                                      PlacementChoice placement) {
         List<Path> created = new ArrayList<>();
         boolean sealed = secret != null;
+        if (sealed && Files.exists(BlindLeakRules.reportPath(armKeyPath), LinkOption.NOFOLLOW_LINKS))
+            throw new InvalidPlacementSeal();
         try {
             Path repo = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize());
             ClassBBlindPacketExport.guarded(packetDirectory, repo);
@@ -350,6 +364,7 @@ final class ClassABlindPacketExport {
                         .map(ClassACaseManifest.Case::caseId).sorted().toList()));
             List<String> keys = new ArrayList<>();
             Map<Path, String> packets = new LinkedHashMap<>();
+            List<BlindLeakRules.Line> checkedLines = new ArrayList<>();
             int serial = 0;
             for (var group : groups.entrySet()) {
                 List<ClassACaseManifest.Case> cases = group.getValue();
@@ -411,13 +426,18 @@ final class ClassABlindPacketExport {
                     packet.put("sourceNoteTexts", fixture.sources().stream()
                             .map(ClassACaseManifest.Source::noteText).toList());
                     packet.put("outputs", shown);
-                    packetLines.add(JSON.writeValueAsString(packet));
+                    String packetLine = JSON.writeValueAsString(packet);
+                    packetLines.add(packetLine);
+                    checkedLines.add(new BlindLeakRules.Line(group.getKey() + ".jsonl", packetLines.size(),
+                            fixture.caseId(), first, second, packetLine));
                 }
                 String body = String.join(NEWLINE, packetLines) + NEWLINE;
-                if (ClassBBlindPacketExport.LEAK.matcher(body).find())
-                    throw new InvalidPacket("Packet would reveal arm, model or token metadata");
                 packets.put(packetDirectory.resolve(group.getKey() + ".jsonl"), body);
             }
+            List<BlindLeakRules.ReportHit> preHits = BlindLeakRules.scanLines(checkedLines);
+            if (!preHits.isEmpty()) throw new LeakAbort("Packet would reveal arm, model or token metadata",
+                    preHits, BlindLeakRules.writeReport(armKeyPath, packetDirectory,
+                            PlacementSidecar.CLASS_A, exportId, preHits));
             if (sealed) {
                 createTrackedDirectories(packetDirectory, created);
                 createTrackedDirectories(armKeyPath.getParent(), created);
@@ -434,14 +454,28 @@ final class ClassABlindPacketExport {
                 for (Path target : targets)
                     if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw new InvalidPlacementSeal();
             }
+            List<BlindLeakRules.ReportHit> postHits = new ArrayList<>();
             for (var packet : packets.entrySet()) {
                 if (sealed) {
                     created.add(packet.getKey());
                     Files.writeString(packet.getKey(), packet.getValue(), StandardOpenOption.CREATE_NEW);
                 } else Files.writeString(packet.getKey(), packet.getValue());
-                if (ClassBBlindPacketExport.LEAK.matcher(Files.readString(packet.getKey())).find())
-                    throw new InvalidPacket("Written packet leaks arm, model or token metadata");
+                String written = Files.readString(packet.getKey());
+                List<String> writtenLines = written.isEmpty() ? List.of() : written.lines().toList();
+                List<BlindLeakRules.Line> rescanned = new ArrayList<>();
+                List<BlindLeakRules.Line> original = checkedLines.stream()
+                        .filter(line -> line.packetFile().equals(packet.getKey().getFileName().toString())).toList();
+                for (int i = 0; i < writtenLines.size(); i++) {
+                    BlindLeakRules.Line source = i < original.size() ? original.get(i) : null;
+                    rescanned.add(new BlindLeakRules.Line(packet.getKey().getFileName().toString(), i + 1,
+                            source == null ? null : source.caseId(), source == null ? null : source.firstArm(),
+                            source == null ? null : source.secondArm(), writtenLines.get(i)));
+                }
+                postHits.addAll(BlindLeakRules.scanLines(rescanned));
             }
+            if (!postHits.isEmpty()) throw new LeakAbort("Written packet leaks arm, model or token metadata",
+                    postHits, BlindLeakRules.writeReport(armKeyPath, packetDirectory,
+                            PlacementSidecar.CLASS_A, exportId, postHits));
             if (sealed) created.add(armKeyPath);
             Files.writeString(armKeyPath, String.join(NEWLINE, keys) + NEWLINE,
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
@@ -475,7 +509,8 @@ final class ClassABlindPacketExport {
             if (exception instanceof InvalidPacket invalid) throw invalid;
             throw new InvalidPacket("Cannot export class-A packet", exception);
         } catch (RuntimeException exception) {
-            if (sealed) { rollback(created); throw new InvalidPlacementSeal(); }
+            if (sealed) { rollback(created); if (exception instanceof LeakAbort leak) throw leak;
+                throw new InvalidPlacementSeal(); }
             throw exception;
         }
     }

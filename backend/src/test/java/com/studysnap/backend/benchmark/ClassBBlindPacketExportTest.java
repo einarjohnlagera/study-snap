@@ -64,7 +64,12 @@ class ClassBBlindPacketExportTest {
         assertThat(firstPlacement(first)).isNotEqualTo(firstPlacement(changed));
     }
     @Test void packetRefusesArmModelAndTokenLeaks() {
-        for (String leaked : List.of("baseline", "gpt-4.1-mini", "Claude", TOKEN_COUNT,
+        for (String safe : List.of("baseline", "Claude")) {
+            List<ClassBBlindPacketExport.Output> rows = outputs();
+            rows.set(0, new ClassBBlindPacketExport.Output(rows.get(0).caseId(), rows.get(0).arm(), safe));
+            export("safe-" + safe, 182L, rows);
+        }
+        for (String leaked : List.of("gpt-4.1-mini", TOKEN_COUNT,
                 "input_tokens: 123")) {
             List<ClassBBlindPacketExport.Output> bad = outputs();
             bad.set(0, new ClassBBlindPacketExport.Output(bad.get(0).caseId(), bad.get(0).arm(), leaked));

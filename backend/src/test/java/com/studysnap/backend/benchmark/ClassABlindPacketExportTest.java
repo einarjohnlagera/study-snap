@@ -275,8 +275,16 @@ class ClassABlindPacketExportTest {
         Files.write(scoreFile, scores);
         assertThatThrownBy(() -> ClassABlindPacketExport.loadAndValidateScores(output.armKey(), scoreFile))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Score fields differ");
-        for (String leak : List.of("The model chose this answer", "baseline arm selected",
-                "tokenCount was 50")) {
+        for (String leak : List.of("The model chose this answer", "baseline arm selected")) {
+            JsonNode normal = json.createArrayNode().add(question(MCQ).deepCopy());
+            ((ObjectNode) normal.get(0)).put("question", leak);
+            List<ClassABlindPacketExport.Output> safe = List.of(
+                    new ClassABlindPacketExport.Output(CASE, BASELINE, normal),
+                    new ClassABlindPacketExport.Output(CASE, CANDIDATE, normal));
+            ClassABlindPacketExport.export(List.of(fixture), safe, BASELINE, CANDIDATE,
+                    temp.resolve("safe-" + safe.hashCode()), temp.resolve("safe-" + safe.hashCode() + "-key.jsonl"), 1L);
+        }
+        for (String leak : List.of("tokenCount was 50", "gpt-4.1 chose this")) {
             JsonNode leaking = json.createArrayNode().add(question(MCQ).deepCopy());
             ((ObjectNode) leaking.get(0)).put("question", leak);
             List<ClassABlindPacketExport.Output> leaky = List.of(

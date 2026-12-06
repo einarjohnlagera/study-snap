@@ -160,7 +160,7 @@ class ClassBExportSealedEntryTest {
         Input normal = input();
         List<ClassBBlindPacketExport.Output> leaking = new ArrayList<>(normal.outputs());
         ClassBBlindPacketExport.Output first = leaking.getFirst();
-        leaking.set(0, new ClassBBlindPacketExport.Output(first.caseId(), first.arm(), "model"));
+        leaking.set(0, new ClassBBlindPacketExport.Output(first.caseId(), first.arm(), "gpt-4.1-mini"));
         Input input = new Input(normal.fixtures(), leaking);
         SortedMap<String, SortedSet<String>> wrongKeys = new TreeMap<>();
         SortedMap<String, SortedSet<String>> emptyArmSet = arms();
