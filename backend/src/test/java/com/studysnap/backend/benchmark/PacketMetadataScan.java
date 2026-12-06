@@ -11,8 +11,8 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /** Fail-closed scan of packet metadata and nested generation-order artifacts. */
@@ -78,6 +78,7 @@ final class PacketMetadataScan {
         String stem = name.substring(0, name.length() - JSONL_SUFFIX.length());
         if (!stem.matches("[A-Za-z0-9_-]+")) problems.add(name + " non-neutral file name");
         checkWords(stem, name, tokens, problems);
+        if (ClassBBlindPacketExport.LEAK.matcher(stem).find()) problems.add(name + " LEAK term");
         try {
             List<String> lines = Files.readAllLines(file);
             // Class-B export writes zero-byte files for workflows absent from a fixture set.
@@ -115,9 +116,9 @@ final class PacketMetadataScan {
                         structural(fixture, B_FIXTURE, location + ".fixture", tokens, problems);
                         nested(fixture, location + ".fixture", B_NESTED_METADATA_NAMES, tokens, problems, false);
                     }
-                    // The complete packet must carry neither known arm fields nor exporter LEAK terms.
-                    NoArmFields.check(lines.get(number));
-                } catch (NoArmFields.ArmFieldDetected exception) { problems.add(location + " " + exception.getMessage()); }
+                    for (BlindLeakRules.Hit hit : BlindLeakRules.scanPacketLine(lines.get(number)))
+                        problems.add(location + " " + hit.jsonPath() + " " + hit.rule());
+                }
                 catch (Exception exception) { problems.add(location + " invalid JSON: " + exception.getMessage()); }
             }
         } catch (Exception exception) { problems.add(name + " unreadable: " + exception.getMessage()); }
@@ -177,9 +178,8 @@ final class PacketMetadataScan {
         });
     }
     private static void checkWords(String value, String path, Set<String> tokens, List<String> problems) {
-        String lower = value.toLowerCase(Locale.ROOT);
-        for (String token : tokens) if (lower.contains(token.toLowerCase(Locale.ROOT)))
+        for (String token : tokens) if (Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(token)
+                + "(?![A-Za-z0-9_])").matcher(value).find())
             problems.add(path + " forbidden token " + token);
-        if (ClassBBlindPacketExport.LEAK.matcher(value).find()) problems.add(path + " LEAK term");
     }
 }

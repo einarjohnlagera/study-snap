@@ -47,13 +47,16 @@ final class NoArmFields {
         } catch (ArmFieldDetected exception) { throw exception; }
         catch (Exception exception) { throw new ArmFieldDetected(List.of("$ unreadable file: " + file)); }
     }
+    static boolean keyHit(String key) {
+        String lower = key.toLowerCase(Locale.ROOT);
+        return DENIED.contains(lower) || lower.matches(".*(?:token|cost|usage).*")
+                || ClassBBlindPacketExport.LEAK.matcher(key).find();
+    }
     private static void walk(JsonNode node, String path, List<String> hits) {
         if (node.isObject()) node.fields().forEachRemaining(entry -> {
             String key = entry.getKey();
             String child = path + "." + key;
-            String lower = key.toLowerCase(Locale.ROOT);
-            if (DENIED.contains(lower) || lower.matches(".*(?:token|cost|usage).*")
-                    || ClassBBlindPacketExport.LEAK.matcher(key).find()) hits.add(child);
+            if (keyHit(key)) hits.add(child);
             walk(entry.getValue(), child, hits);
         });
         else if (node.isArray()) for (int i = 0; i < node.size(); i++) walk(node.get(i), path + "[" + i + "]", hits);

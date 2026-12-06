@@ -79,7 +79,7 @@ class PairMapTest {
         assertThatThrownBy(() -> PairMap.fromPackets(directory))
                 .isInstanceOf(PairMap.InvalidPairMap.class);
         ObjectNode row = first(file);
-        ((ObjectNode) row.path("outputs").get(0)).put("output", "baseline");
+        ((ObjectNode) row.path("outputs").get(0)).put("output", "gpt-4.1-mini");
         replaceFirst(file, row);
         assertThatThrownBy(() -> PairMap.fromPackets(directory))
                 .isInstanceOf(PairMap.InvalidPairMap.class);

@@ -434,6 +434,14 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
             workflow = workflowName(workflow);
             if (json.path(RESERVE).asBoolean(!reserve) != reserve || !ids.add(id))
                 throw new InvalidRunPlan("Invalid reserve flag or duplicate case in " + file);
+            List<BlindLeakRules.Hit> hits = isA
+                    ? BlindLeakRules.screenClassAFrozenInput(JSON.readValue(line, ClassACaseManifest.Case.class))
+                    : BlindLeakRules.screenClassBFrozenInput(JSON.readValue(line, ClassBCaseManifest.Case.class));
+            if (!hits.isEmpty()) {
+                BlindLeakRules.Hit hit = hits.getFirst();
+                throw new InvalidRunPlan("Frozen input fails the leak screen: " + key + " " + id + " "
+                        + hit.jsonPath() + " " + hit.rule());
+            }
             rows.add(new Row(id, workflow, reserve, isA,
                     FreezeRecord.sha256(line.getBytes(StandardCharsets.UTF_8)), line));
         }
