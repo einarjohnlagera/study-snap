@@ -544,6 +544,25 @@ class ExpansionOutcomesTest {
         assertThat(result.findings().get(STEM).censusClaimed()).isFalse();
     }
 
+    @Test void absentStemWithZeroCapacityPreservesExcludedCensusFinding() throws Exception {
+        Fixture fixture = fixture(1);
+        ClassAAssembly verified = ClassAEvidenceAssembler.assemble(fixture.sources());
+        AdjudicatedLoaded excluded = new AdjudicatedLoaded(verified.facts().byCaseArm(),
+                Set.of(EXCLUDED_CASE), verified.facts().requestedQuestionsByCaseId());
+        ExpansionObligation.Disclosure original = verified.expansionObligations().get(STEM);
+        Map<String, Integer> allocations = new java.util.LinkedHashMap<>(original.allocationByStem());
+        allocations.put("ABSENT_STEM", 0);
+        ExpansionObligation.Disclosure expanded = new ExpansionObligation.Disclosure(STEM,
+                original.triggerPairs(), allocations, original.drawnPairs(), true, 0);
+        ClassAAssembly seam = new ClassAAssembly(excluded, verified.statuses(), verified.pairs(),
+                verified.sets(), verified.reviewRequiredPairs(), verified.drawEntries(), verified.digests(),
+                Map.of(STEM, expanded), verified.declared());
+        ExpansionOutcomes.Result result = ExpansionOutcomes.derive(seam);
+        assertThat(result.findings().get(STEM).reason())
+                .contains("Excluded frozen cases prevent workflow census");
+        assertThat(result.outcomeByWorkflow()).doesNotContainKey(STEM);
+    }
+
     @Test void censusRechecksRequiredAndSpotCoverageInTheSeam() throws Exception {
         Fixture fixture = fixture(1);
         ClassAAssembly verified = ClassAEvidenceAssembler.assemble(fixture.sources());

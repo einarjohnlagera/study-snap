@@ -40,6 +40,87 @@ class ClassAEvidenceAssemblerTest {
     private record Fixture(ClassASources sources, PairMap pairs, String selected, Set<String> selections,
             Path log, Path registry, Path lock, Path seal, Path root, Path[] findings) {}
 
+    @Test void whollyExcludedStemAssemblesAndLockChecksItsDrawBoundary() throws Exception {
+        Fixture fixture = fixture(true, false, false, true, 0, true, false);
+        var export = fixture.sources().export();
+        assertThat(Files.exists(export.packetDirectory().resolve(PLAN_STEM + ".jsonl"))).isFalse();
+        assertThat(PlacementSidecar.load(PlacementSidecar.beside(fixture.root().resolve("key.jsonl")))
+                .excluded()).extracting(PlacementSidecar.Excluded::caseId).containsExactly(CASE_TWO);
+        ClassAAssembly assembled = ClassAEvidenceAssembler.assemble(fixture.sources());
+        assertThat(assembled.facts().excludedCaseIds()).containsExactly(CASE_TWO);
+        assertThat(assembled.expansionObligations().get(PLAN_STEM).requiredPairs()).isZero();
+        LockReadiness.asValidator(Map::of, Set::of, lockContext(fixture))
+                .validate(List.of(fixture.findings()));
+        List<String> rows = Files.readAllLines(fixture.log());
+        ObjectNode extra = (ObjectNode) IntegritySupport.JSON.readTree(rows.getFirst());
+        extra.put("workflow", PLAN_STEM);
+        extra.remove(DrawLog.F_SEQ);
+        extra.remove(DrawLog.F_PREVSHA256);
+        new DrawLog(fixture.log()).append(extra);
+        relock(fixture.lock(), fixture.seal(), fixture.findings());
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(fixture.sources()))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("Extra draw entry");
+        var validator = LockReadiness.asValidator(Map::of, Set::of, lockContext(fixture));
+        assertThatThrownBy(() -> validator.validate(List.of(fixture.findings())))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("Extra draw entry");
+    }
+
+    @Test void deletedPacketWithRegeneratedExclusionIsRefused() throws Exception {
+        Fixture fixture = fixture(true, false, false, true, 0, false, true);
+        assertThat(fixture.sources().export().key().placement()).isNotNull();
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(fixture.sources()))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("Key row outside sealed export");
+    }
+
+    @Test void exclusionReasonMustMatchSealedPlacement() throws Exception {
+        Fixture fixture = fixture(true, false, false, true, 0, true, false);
+        ClassAExport original = fixture.sources().export();
+        Files.writeString(original.exclusionsFileOrNull(),
+                "{\"caseId\":\"" + CASE_TWO + "\",\"reason\":\"SHORT_DELIVERY\"}\n");
+        ClassAExport changed = new ClassAExport(original.packetDirectory(), original.pScores(),
+                original.sScores(), original.hScores(), original.key(), original.sealFile(),
+                original.lockFile(), original.exclusionsFileOrNull(),
+                FreezeRecord.sha256(original.exclusionsFileOrNull()));
+        ClassASources sources = new ClassASources(fixture.sources().freezeFile(),
+                fixture.sources().parametersFile(), fixture.sources().mappingFile(),
+                fixture.sources().manifests(), changed, fixture.log(), fixture.registry());
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(sources))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("sealed placement");
+    }
+
+    @Test void sealedGroupKeysMustMatchPresentPacketStems() throws Exception {
+        Fixture fixture = fixture(true, false, false, true, 0, true, false, true);
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(fixture.sources()))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("sealed placement");
+    }
+
+    @Test void omittedFrozenCaseWithoutExclusionIsRefused() throws Exception {
+        Fixture fixture = fixture(true, false, false, true, 0, true, false);
+        ClassAExport original = fixture.sources().export();
+        Files.writeString(original.exclusionsFileOrNull(), "");
+        ClassAExport changed = new ClassAExport(original.packetDirectory(), original.pScores(),
+                original.sScores(), original.hScores(), original.key(), original.sealFile(),
+                original.lockFile(), original.exclusionsFileOrNull(),
+                FreezeRecord.sha256(original.exclusionsFileOrNull()));
+        ClassASources sources = new ClassASources(fixture.sources().freezeFile(),
+                fixture.sources().parametersFile(), fixture.sources().mappingFile(),
+                fixture.sources().manifests(), changed, fixture.log(), fixture.registry());
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(sources))
+                .isInstanceOf(InvalidEvidence.class).hasMessageContaining("frozen class-A scope");
+    }
+
+    @Test void sealedStemOutsideSpotPlanIsRefused() throws Exception {
+        Fixture fixture = fixture(true, false, false, true, 0);
+        Path plan = fixture.sources().manifests().get(SPOT_PLAN);
+        ObjectNode body = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(plan));
+        ((ArrayNode) body.get("stems")).remove(1);
+        ((ArrayNode) body.get("expansion")).remove(1);
+        Files.writeString(plan, body.toString());
+        repin(fixture.sources(), plan);
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(fixture.sources()))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("Spot-check plan");
+    }
+
     private Fixture fixture(boolean humanOnSelected, boolean mandatory) throws Exception {
         return fixture(humanOnSelected, mandatory, false, false);
     }
@@ -55,6 +136,18 @@ class ClassAEvidenceAssemblerTest {
 
     private Fixture fixture(boolean humanOnSelected, boolean mandatory, boolean excluded,
             boolean secondStem, int extraCases) throws Exception {
+        return fixture(humanOnSelected, mandatory, excluded, secondStem, extraCases, false, false);
+    }
+
+    private Fixture fixture(boolean humanOnSelected, boolean mandatory, boolean excluded,
+            boolean secondStem, int extraCases, boolean absentSecond, boolean deletedPacket) throws Exception {
+        return fixture(humanOnSelected, mandatory, excluded, secondStem, extraCases,
+                absentSecond, deletedPacket, false);
+    }
+
+    private Fixture fixture(boolean humanOnSelected, boolean mandatory, boolean excluded,
+            boolean secondStem, int extraCases, boolean absentSecond, boolean deletedPacket,
+            boolean wrongGroups) throws Exception {
         Path base = Files.createTempDirectory(temp, "fixture-");
         FrbPipelineTest pipeline = new FrbPipelineTest();
         pipeline.temp = base;
@@ -121,13 +214,43 @@ class ClassAEvidenceAssemblerTest {
                     ? ClassACaseManifest.Workflow.PLAN_ADAPTIVE : ClassACaseManifest.Workflow.NOTE_ADAPTIVE,
                     "synthetic", LearnerLevel.COLLEGE, null, "Biology", false,
                     List.of(source), 2, null, false, null));
-            if (!excluded || !id.equals(CASE_THREE)) {
+            if ((!excluded || !id.equals(CASE_THREE)) && (!absentSecond || !id.equals(CASE_TWO))) {
                 outputs.add(new ClassABlindPacketExport.Output(id, MINI, questions));
                 outputs.add(new ClassABlindPacketExport.Output(id, LUNA, questions));
             }
         }
-        var exported = ClassABlindPacketExport.export(cases, outputs, MINI, LUNA,
-                root.resolve("packets"), root.resolve("key.jsonl"), 17L);
+        var exported = absentSecond || deletedPacket
+                ? ClassABlindPacketExport.export(cases, outputs, MINI, LUNA,
+                    root.resolve("packets"), root.resolve("key.jsonl"), "CLASS_A:" + MINI + "-" + LUNA,
+                    PlacementSecretTest.fixed(), PlacementSecretTest.fixed().commitment())
+                : ClassABlindPacketExport.export(cases, outputs, MINI, LUNA,
+                    root.resolve("packets"), root.resolve("key.jsonl"), 17L);
+        if (deletedPacket) {
+            Files.delete(root.resolve("packets").resolve(PLAN_STEM + ".jsonl"));
+            Files.writeString(exported.exclusions(),
+                    "{\"caseId\":\"" + CASE_TWO + "\",\"reason\":\""
+                            + PlacementSidecar.MISSING_ARM_OUTPUT + "\"}\n");
+            Path sidecar = PlacementSidecar.beside(exported.armKey());
+            PlacementSidecar.Reveal original = PlacementSidecar.load(sidecar);
+            Files.delete(sidecar);
+            PlacementSidecar.write(sidecar, new PlacementSidecar.Reveal(original.schemaVersion(),
+                    original.kind(), original.exportId(), original.commitment(), original.secret(),
+                    original.javaVersion(), original.firstArm(), original.secondArm(),
+                    original.groups().stream().filter(group -> !group.groupKey().equals(PLAN_STEM)).toList(),
+                    List.of(new PlacementSidecar.Excluded(CASE_TWO, PlacementSidecar.MISSING_ARM_OUTPUT)),
+                    original.freezeSha256()), PlacementSidecar.FILE_WRITER);
+        }
+        if (wrongGroups) {
+            Path sidecar = PlacementSidecar.beside(exported.armKey());
+            PlacementSidecar.Reveal original = PlacementSidecar.load(sidecar);
+            Files.delete(sidecar);
+            List<PlacementSidecar.Group> changed = original.groups().stream()
+                    .map(group -> new PlacementSidecar.Group(PLAN_STEM, group.caseIds())).toList();
+            PlacementSidecar.write(sidecar, new PlacementSidecar.Reveal(original.schemaVersion(),
+                    original.kind(), original.exportId(), original.commitment(), original.secret(),
+                    original.javaVersion(), original.firstArm(), original.secondArm(), changed,
+                    original.excluded(), original.freezeSha256()), PlacementSidecar.FILE_WRITER);
+        }
         PairMap pairs = PairMap.fromPackets(root.resolve("packets"));
         String mandatoryPair = mandatory ? pairs.pairs().getLast().id() : null;
         Path directory = root.resolve("findings");
@@ -147,7 +270,7 @@ class ClassAEvidenceAssemblerTest {
                 1, CLOCK);
         String selected = draw.selectedPairIds().getFirst();
         Set<String> selections = new java.util.HashSet<>(draw.selectedPairIds());
-        if (secondStem) {
+        if (secondStem && !absentSecond && !deletedPacket) {
             DrawLog.Entry other = PairSampler.draw(SeedStreamRegistry.load(registry), new DrawLog(log), pairs,
                     PLAN_STEM, SeedStreamRegistry.SPOT_CHECK, 1,
                     pairs.pairs().stream().map(PairMap.Pair::id)
@@ -164,7 +287,12 @@ class ClassAEvidenceAssemblerTest {
         }
         Path p = directory.resolve("p.jsonl"), s = directory.resolve("s.jsonl"), h = directory.resolve("human.jsonl");
         Files.write(p, pRows); Files.write(s, sRows); Files.write(h, hRows);
-        Path seal = ArmKeyGateFixtures.seal(root, exported.armKey());
+        Path seal;
+        if (absentSecond || deletedPacket) {
+            seal = root.resolve("seal.json");
+            ArmKeySeal.seal(exported.armKey(), root.resolve("packets"), seal,
+                    ArmKeyGateFixtures.SEALED, PlacementSidecar.beside(exported.armKey()));
+        } else seal = ArmKeyGateFixtures.seal(root, exported.armKey());
         Path lock = root.resolve("lock.json");
         Path[] findings = {p, s, h, log, registry};
         relock(lock, seal, findings);
@@ -181,6 +309,10 @@ class ClassAEvidenceAssemblerTest {
 
     /** Copies the ordinary fixture's freeze, packet export, score, seal, lock and key-opening helpers. */
     private Fixture longFixture() throws Exception {
+        return longFixture(false);
+    }
+
+    private Fixture longFixture(boolean absentBoard) throws Exception {
         Path base = Files.createTempDirectory(temp, "long-assembly-");
         FrbPipelineTest pipeline = new FrbPipelineTest();
         pipeline.temp = base;
@@ -204,8 +336,10 @@ class ClassAEvidenceAssemblerTest {
                 cases.add(new ClassACaseManifest.Case(id, ClassACaseManifest.Workflow.LONG_EXAM,
                         "synthetic", LearnerLevel.COLLEGE, null, "Biology", false,
                         List.of(source), 2, null, false, subgroup));
-                outputs.add(new ClassABlindPacketExport.Output(id, MINI, questions));
-                outputs.add(new ClassABlindPacketExport.Output(id, LUNA, questions));
+                if (!absentBoard || subgroup != ClassACaseManifest.Subgroup.BOARD_EXAM_POOL) {
+                    outputs.add(new ClassABlindPacketExport.Output(id, MINI, questions));
+                    outputs.add(new ClassABlindPacketExport.Output(id, LUNA, questions));
+                }
             }
         Files.writeString(manifest, manifestRows.toString());
         Path plan = base.resolve("spot-plan.json");
@@ -245,6 +379,7 @@ class ClassAEvidenceAssemblerTest {
         Set<String> selections = new java.util.LinkedHashSet<>();
         String selected = null;
         for (String stem : priority) {
+            if (absentBoard && stem.equals(BOARD_POOL)) continue;
             DrawLog.Entry receipt = PairSampler.draw(SeedStreamRegistry.load(registry), new DrawLog(log), pairs,
                     stem, SeedStreamRegistry.SPOT_CHECK, 1,
                     pairs.pairs().stream().map(PairMap.Pair::id)
@@ -599,6 +734,32 @@ class ClassAEvidenceAssemblerTest {
         relock(fixture.lock(), fixture.seal(), fixture.findings());
         assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(fixture.sources()))
                 .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("priority allocation");
+    }
+
+    @Test void absentSubgroupRedistributesItsExpansionCapacity() throws Exception {
+        Fixture fixture = longFixture(true);
+        ClassAAssembly assembled = ClassAEvidenceAssembler.assemble(fixture.sources());
+        assertThat(assembled.facts().excludedCaseIds()).containsExactlyInAnyOrder(
+                "long-BOARD_EXAM_POOL-0", "long-BOARD_EXAM_POOL-1", "long-BOARD_EXAM_POOL-2");
+        assertThat(assembled.expansionObligations().get(LONG_WORKFLOW).allocationByStem())
+                .containsEntry(LONG_DIRECT, 2).containsEntry(LONG_POOL, 1).containsEntry(BOARD_POOL, 0);
+        ReviewSets frames = assembled.sets();
+        ReviewSets missing = new ReviewSets(frames.mandatory(), frames.criticalCleanFrame(),
+                Map.of(LONG_POOL, frames.frameByStem().get(LONG_POOL)), frames.mandatoryByStem());
+        var plan = ClassAEvidenceAssembler.spotPlan(fixture.sources().manifests().get(SPOT_PLAN));
+        SeedStreamRegistry registry = SeedStreamRegistry.load(fixture.registry());
+        assertThatThrownBy(() -> ExpansionObligation.verify(plan,
+                Map.of(LONG_WORKFLOW, Set.of(LONG_DIRECT, LONG_POOL, BOARD_POOL)), fixture.pairs(),
+                missing, assembled.statuses(), assembled.drawEntries(), registry, Set.of(BOARD_POOL)))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("Missing expansion frame");
+        Map<String, Set<String>> supplied = new HashMap<>(frames.frameByStem());
+        supplied.put(BOARD_POOL, Set.of());
+        ReviewSets contradictory = new ReviewSets(frames.mandatory(), frames.criticalCleanFrame(),
+                supplied, frames.mandatoryByStem());
+        assertThatThrownBy(() -> ExpansionObligation.verify(plan,
+                Map.of(LONG_WORKFLOW, Set.of(LONG_DIRECT, LONG_POOL, BOARD_POOL)), fixture.pairs(),
+                contradictory, assembled.statuses(), assembled.drawEntries(), registry, Set.of(BOARD_POOL)))
+                .isInstanceOf(InvalidClassAAssembly.class).hasMessageContaining("Absent stem has expansion frame");
     }
 
     @Test void triggerRequiresTheCompleteExpansionAndDisclosesInsufficientFrame() throws Exception {

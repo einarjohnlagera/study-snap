@@ -1409,6 +1409,12 @@ final class ResultsPipeline {
         report.put("ownerDispositionCount", dispositions.size());
         report.put("excludedFixtureIdsInconclusive", scores.excluded());
         report.put("excludedFixtureEvidence", excludedEvidence);
+        Path spotPlanFile = run.manifests().get("classA.spotCheckPlan");
+        if (spotPlanFile != null && !FreezeRecord.sha256(spotPlanFile).equals(
+                FreezeRecord.load(run.freeze()).manifests().get(spotPlanFile.toAbsolutePath().toString())))
+            throw new InvalidInput("Unpinned spot-check plan in FRB report");
+        Map<String, Integer> plannedSpotChecks = spotPlanFile == null ? Map.of()
+                : ClassAEvidenceAssembler.spotPlan(spotPlanFile).stems();
         List<Map<String, Object>> whollyExcludedGroups = new ArrayList<>();
         for (String workflow : parameters.workflows.keySet().stream().sorted().toList()) {
             List<String> workflowIds = frozen.entrySet().stream()
@@ -1422,9 +1428,19 @@ final class ResultsPipeline {
                         .filter(entry -> workflow.equals(entry.getValue().workflow())
                                 && subgroup.equals(entry.getValue().subgroup()))
                         .map(Map.Entry::getKey).sorted().toList();
-                if (!subgroupIds.isEmpty() && scores.excluded().containsAll(subgroupIds))
-                    whollyExcludedGroups.add(Map.of("level", "SUBGROUP", "workflow", workflow,
-                            "subgroup", subgroup, "frozenCaseIds", subgroupIds));
+                if (!subgroupIds.isEmpty() && scores.excluded().containsAll(subgroupIds)) {
+                    Map<String, Object> group = new LinkedHashMap<>();
+                    group.put("level", "SUBGROUP");
+                    group.put("workflow", workflow);
+                    group.put("subgroup", subgroup);
+                    group.put("frozenCaseIds", subgroupIds);
+                    Integer shortfall = plannedSpotChecks.get(workflow + "_" + subgroup);
+                    if (shortfall == null)
+                        throw new InvalidInput("Missing frozen spot-check count for excluded subgroup: "
+                                + workflow + "_" + subgroup);
+                    group.put("spotCheckShortfall", shortfall);
+                    whollyExcludedGroups.add(group);
+                }
             }
         }
         report.put("whollyExcludedGroups", whollyExcludedGroups);

@@ -31,8 +31,15 @@ final class ExpansionObligation {
     static Map<String, Disclosure> verify(ClassAEvidenceAssembler.SpotPlan plan,
             Map<String, Set<String>> workflowStems, PairMap pairs, ReviewSets sets,
             Map<String, QuestionStatus> statuses, List<DrawLog.Entry> entries, SeedStreamRegistry registry) {
+        return verify(plan, workflowStems, pairs, sets, statuses, entries, registry, Set.of());
+    }
+
+    static Map<String, Disclosure> verify(ClassAEvidenceAssembler.SpotPlan plan,
+            Map<String, Set<String>> workflowStems, PairMap pairs, ReviewSets sets,
+            Map<String, QuestionStatus> statuses, List<DrawLog.Entry> entries, SeedStreamRegistry registry,
+            Set<String> absentStems) {
         if (plan == null || workflowStems == null || pairs == null || sets == null
-                || statuses == null || entries == null || registry == null)
+                || statuses == null || entries == null || registry == null || absentStems == null)
             throw new InvalidClassAAssembly("Expansion obligation inputs required");
         if (!plan.expansion().keySet().equals(workflowStems.keySet()))
             throw new InvalidClassAAssembly("Expansion plan workflows differ from export");
@@ -51,7 +58,11 @@ final class ExpansionObligation {
             Map<String, Integer> capacity = new LinkedHashMap<>();
             for (String stem : frozen.stemPriority()) {
                 Set<String> frame = sets.frameByStem().get(stem);
-                if (frame == null) throw new InvalidClassAAssembly("Missing expansion frame: " + stem);
+                if (absentStems.contains(stem)) {
+                    if (frame != null) throw new InvalidClassAAssembly("Absent stem has expansion frame: " + stem);
+                    // R5 zero-capacity redistribution, approved in the r6-r5b ruling record.
+                    frame = Set.of();
+                } else if (frame == null) throw new InvalidClassAAssembly("Missing expansion frame: " + stem);
                 capacity.put(stem, (int) frame.stream().filter(id -> !spotSelections.contains(id)).count());
             }
             Map<String, Integer> allocation;

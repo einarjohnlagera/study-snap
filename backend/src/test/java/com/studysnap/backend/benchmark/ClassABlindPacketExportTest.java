@@ -69,6 +69,44 @@ class ClassABlindPacketExportTest {
                 new ClassABlindPacketExport.Output(id, CANDIDATE, questions));
     }
 
+    @Test void whollyExcludedSubgroupHasNoPacketAndIsSealedInPlacement() throws Exception {
+        verifyOmittedGroup(List.of(fixture("gone-1", ClassACaseManifest.Subgroup.DIRECT),
+                fixture("gone-2", ClassACaseManifest.Subgroup.DIRECT),
+                fixture("kept", ClassACaseManifest.Subgroup.LONG_EXAM_POOL)),
+                "LONG_EXAM_DIRECT", "LONG_EXAM_LONG_EXAM_POOL", List.of("gone-1", "gone-2"));
+    }
+
+    @Test void whollyExcludedWorkflowHasNoPacketAndIsSealedInPlacement() throws Exception {
+        verifyOmittedGroup(List.of(fixture("gone-1", null),
+                fixture("kept", ClassACaseManifest.Subgroup.LONG_EXAM_POOL)),
+                "NOTE_ADAPTIVE", "LONG_EXAM_LONG_EXAM_POOL", List.of("gone-1"));
+    }
+
+    private void verifyOmittedGroup(List<ClassACaseManifest.Case> cases, String absent,
+            String present, List<String> excludedIds) throws Exception {
+        PlacementSecret secret = PlacementSecretTest.fixed();
+        var exported = ClassABlindPacketExport.export(cases, outputs("kept", MCQ), BASELINE, CANDIDATE,
+                temp.resolve("whole-packets"), temp.resolve("whole-key.jsonl"),
+                "CLASS_A:" + BASELINE + "-" + CANDIDATE, secret, secret.commitment());
+        assertThat(Files.exists(temp.resolve("whole-packets").resolve(absent + ".jsonl"))).isFalse();
+        assertThat(Files.exists(temp.resolve("whole-packets").resolve(present + ".jsonl"))).isTrue();
+        assertThat(exported.excluded()).containsOnlyKeys(excludedIds.toArray(String[]::new));
+        assertThat(exported.excluded().values()).containsOnly("MISSING_ARM_OUTPUT");
+        PlacementSidecar.Reveal placement = PlacementSidecar.load(PlacementSidecar.beside(exported.armKey()));
+        assertThat(placement.groups()).extracting(PlacementSidecar.Group::groupKey).containsExactly(present);
+        assertThat(placement.excluded()).extracting(PlacementSidecar.Excluded::caseId)
+                .containsExactlyElementsOf(excludedIds);
+        assertThat(placement.excluded()).extracting(PlacementSidecar.Excluded::reason)
+                .containsOnly(PlacementSidecar.MISSING_ARM_OUTPUT);
+        List<String> exclusionLines = Files.readAllLines(exported.exclusions());
+        assertThat(exclusionLines).hasSize(excludedIds.size());
+        for (int index = 0; index < excludedIds.size(); index++) {
+            JsonNode row = json.readTree(exclusionLines.get(index));
+            assertThat(row.path("caseId").asText()).isEqualTo(excludedIds.get(index));
+            assertThat(row.path("reason").asText()).isEqualTo(PlacementSidecar.MISSING_ARM_OUTPUT);
+        }
+    }
+
     @ParameterizedTest @ValueSource(strings = {MCQ, "MULTI_SELECT", "MATCHING", "ASSERTION_REASON",
             "TRUE_FALSE", "IDENTIFICATION", "ENUMERATION", "SHORT_ANSWER", "FILL_IN_THE_BLANK", "FREE_TEXT"})
     void everyDeliveredQuestionFormatKeepsItsKeyAndExplanationVisible(String format) throws Exception {

@@ -197,6 +197,7 @@ final class ExpansionOutcomes {
             throw new InvalidExpansionOutcome("Census has a draw or decision: " + workflow);
         for (String stem : stems) {
             Set<String> frame = assembly.sets().frameByStem().get(stem);
+            if (frame == null && obligation.allocationByStem().get(stem) == 0) continue;
             if (frame == null || !spots.containsAll(frame))
                 throw new InvalidExpansionOutcome("Census does not cover workflow frame: " + stem);
         }
