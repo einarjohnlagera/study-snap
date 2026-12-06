@@ -161,7 +161,8 @@ final class LockOperator {
             } else if (mode.equals(MODE_B_PRIMARY)) {
                 Path parametersFile = path(properties, P_PARAMETERS, repo);
                 FrozenGateParameters parameters = FrozenGateParameters.load(parametersFile);
-                if (!parameters.frbEnabled || !workflows.equals(parameters.frbClassBWorkflows)
+                if (!parameters.frbEnabled || workflows.isEmpty()
+                        || !parameters.frbClassBWorkflows.containsAll(workflows)
                         || !FreezeRecord.sha256(parametersFile).equals(freeze.parametersSha256()))
                     throw new InvalidLockOperation(REFUSED);
                 Path scores = path(properties, P_SCORES, repo);

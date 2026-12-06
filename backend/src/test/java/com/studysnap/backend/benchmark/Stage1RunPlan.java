@@ -81,7 +81,15 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                     ReserveDecisionRecord.manifestFromPackets(trigger.classBPacketDirectory()), trigger.scorers());
             if (!mapping.sha256.equals(freeze.evidenceMappingSha256()))
                 throw new Stage1Receipt.ProtocolDeviation(FRB_MAPPING_REFUSAL);
-            if (!Set.copyOf(lock.workflows()).equals(parameters.frbClassBWorkflows))
+            Set<String> decisionWorkflows = decision.decisions().stream()
+                    .map(ReserveDecisionRecord.WorkflowDecision::workflow)
+                    .collect(java.util.stream.Collectors.toSet());
+            Set<String> positiveWorkflows = decision.decisions().stream()
+                    .filter(item -> item.primaryPairs() > 0)
+                    .map(ReserveDecisionRecord.WorkflowDecision::workflow)
+                    .collect(java.util.stream.Collectors.toSet());
+            if (!decisionWorkflows.equals(parameters.frbClassBWorkflows)
+                    || !Set.copyOf(lock.workflows()).equals(positiveWorkflows))
                 throw new Stage1Receipt.ProtocolDeviation(FRB_LOCK_REFUSAL);
             ReserveDecisionRecord.verify(decision, trigger.classBPacketDirectory(), trigger.classBSealFile(),
                     scores, mapping, Set.copyOf(parameters.frbClassBWorkflows), trigger.classBScoresFile(),

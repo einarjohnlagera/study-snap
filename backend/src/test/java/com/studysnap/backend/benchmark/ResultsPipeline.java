@@ -553,7 +553,7 @@ final class ResultsPipeline {
                 }
                 shortDeliveryReport.add(detail);
             }
-            writeFrbReport(run, frb, provenance, freezeHash, parameters, mapping, mini, paid, target,
+            writeFrbReport(run, frb, provenance, frozen, freezeHash, parameters, mapping, mini, paid, target,
                     scores, suites, costs, costReview, dispositions, reserveByRoute, routeReports, deadline,
                     classifications, excludedEvidence, shortDeliveryReport, systematicAttributionReport);
             Map<String, List<RouteVerdictCalculator.CaseRecord>> immutableRecords = new LinkedHashMap<>();
@@ -1359,7 +1359,8 @@ final class ResultsPipeline {
     }
 
     private static void writeFrbReport(FrbRunInput run, FrbInput frb,
-            FrbProvenance.Verified provenance, String freezeHash, FrozenGateParameters parameters,
+            FrbProvenance.Verified provenance, Map<String, FrozenCase> frozen,
+            String freezeHash, FrozenGateParameters parameters,
             EvidenceMapping mapping, ArmEvidence mini, ArmEvidence paid, ArmEvidence candidate,
             ScoreEvidence.Loaded scores, Map<String, CompatibilitySuiteEvidence.State> suites,
             Map<String, Object> costs, Map<String, OperationalCostReview.Result> costReview,
@@ -1408,6 +1409,36 @@ final class ResultsPipeline {
         report.put("ownerDispositionCount", dispositions.size());
         report.put("excludedFixtureIdsInconclusive", scores.excluded());
         report.put("excludedFixtureEvidence", excludedEvidence);
+        List<Map<String, Object>> whollyExcludedGroups = new ArrayList<>();
+        for (String workflow : parameters.workflows.keySet().stream().sorted().toList()) {
+            List<String> workflowIds = frozen.entrySet().stream()
+                    .filter(entry -> workflow.equals(entry.getValue().workflow()))
+                    .map(Map.Entry::getKey).sorted().toList();
+            if (!workflowIds.isEmpty() && scores.excluded().containsAll(workflowIds))
+                whollyExcludedGroups.add(Map.of("level", "WORKFLOW", "workflow", workflow,
+                        "frozenCaseIds", workflowIds));
+            for (String subgroup : parameters.workflows.get(workflow).subgroups().keySet().stream().sorted().toList()) {
+                List<String> subgroupIds = frozen.entrySet().stream()
+                        .filter(entry -> workflow.equals(entry.getValue().workflow())
+                                && subgroup.equals(entry.getValue().subgroup()))
+                        .map(Map.Entry::getKey).sorted().toList();
+                if (!subgroupIds.isEmpty() && scores.excluded().containsAll(subgroupIds))
+                    whollyExcludedGroups.add(Map.of("level", "SUBGROUP", "workflow", workflow,
+                            "subgroup", subgroup, "frozenCaseIds", subgroupIds));
+            }
+        }
+        report.put("whollyExcludedGroups", whollyExcludedGroups);
+        Map<String, Object> reserveDecisions = new java.util.TreeMap<>();
+        for (ReserveDecisionRecord.WorkflowDecision decision : provenance.record().decisions()) {
+            long excludedPrimaryCount = frozen.entrySet().stream()
+                    .filter(entry -> decision.workflow().equals(entry.getValue().workflow())
+                            && scores.excluded().contains(entry.getKey())).count();
+            reserveDecisions.put(decision.workflow(), Map.of("primaryPairs", decision.primaryPairs(),
+                    "reserveDrawn", decision.reserveDrawn(),
+                    "primaryUnresolved", decision.primaryUnresolved(),
+                    "excludedPrimaryCount", excludedPrimaryCount));
+        }
+        report.put("reserveDecisions", reserveDecisions);
         if (!shortDeliveryReport.isEmpty()) {
             report.put("shortDelivery", shortDeliveryReport);
             report.put("shortDeliveryInterpretation", "SHORT_DELIVERY records a partial list returned by "

@@ -254,7 +254,7 @@ class ScopedAnchoredExportClassBTest {
                 .containsEntry(TIP_A, new java.util.TreeSet<>(Set.of(MINI)));
     }
 
-    @Test void bothFailedAndZeroPairBoundariesRefuseBeforeWrites() throws Exception {
+    @Test void whollyExcludedWorkflowExportsWhileAllExcludedStillRefuses() throws Exception {
         var both = fixture(Map.of(MINI, Map.of(TIP_A, Spec.failed()),
                 LUNA, Map.of(TIP_A, Spec.failed())));
         differential(both, MINI, TIP_A, false);
@@ -266,10 +266,31 @@ class ScopedAnchoredExportClassBTest {
         var workflow = fixture(Map.of(LUNA, Map.of(TIP_A, Spec.failed(), TIP_B, Spec.failed(), TIP_C, Spec.failed())));
         assertThat(pipelinePairs(workflow)).containsExactlyInAnyOrder(ASK_A);
         Path workflowRoot = temp.resolve("workflow-zero");
-        assertThatThrownBy(() -> scoped(workflow, workflowRoot))
-                .isInstanceOf(ClassABlindPacketExport.InvalidScopedExport.class)
-                .hasMessageContaining("omit workflow");
-        assertThat(Files.exists(workflowRoot)).isFalse();
+        var workflowResult = scoped(workflow, workflowRoot);
+        assertThat(packetIds(workflowResult)).containsExactlyInAnyOrder(ASK_A);
+        assertThat(workflowResult.excludedArmsByCaseId().keySet())
+                .containsExactlyInAnyOrder(TIP_A, TIP_B, TIP_C);
+        assertThat(workflowResult.excludedArmsByCaseId().values())
+                .allSatisfy(arms -> assertThat(arms).containsExactly(LUNA));
+        assertThat(Files.exists(workflowRoot.resolve(PACKETS).resolve(TIP + JSONL))).isFalse();
+        assertThat(Files.readString(workflowRoot.resolve(PACKETS).resolve(ASK + JSONL)))
+                .contains(MIDDLE_ANSWER, RIGHT_ANSWER);
+        List<JsonNode> missingRows = Files.readAllLines(workflowResult.exclusionsFile()).stream().map(line -> {
+            try { return IntegritySupport.JSON.readTree(line); }
+            catch (Exception exception) { throw new AssertionError(exception); }
+        }).toList();
+        assertThat(missingRows).extracting(row -> row.path(FIELD_CASE_ID).asText())
+                .containsExactly(TIP_A, TIP_B, TIP_C);
+        assertThat(missingRows).allSatisfy(row -> {
+            assertThat(row.path(FIELD_REASON).asText()).isEqualTo(REASON);
+            assertThat(row.path(FIELD_ARMS).get(0).asText()).isEqualTo(LUNA);
+        });
+        assertThat(PlacementSidecar.load(PlacementSidecar.beside(workflowRoot.resolve(KEY))).excluded())
+                .extracting(PlacementSidecar.Excluded::caseId)
+                .containsExactly(TIP_A, TIP_B, TIP_C);
+        assertThat(PlacementSidecar.load(PlacementSidecar.beside(workflowRoot.resolve(KEY))).excluded())
+                .extracting(PlacementSidecar.Excluded::reason)
+                .containsOnly(REASON);
         var all = fixture(Map.of(LUNA, Map.of(TIP_A, Spec.failed(), TIP_B, Spec.failed(),
                 TIP_C, Spec.failed(), ASK_A, Spec.failed())));
         assertThat(pipelinePairs(all)).isEmpty();
@@ -281,10 +302,10 @@ class ScopedAnchoredExportClassBTest {
         var oneCaseWorkflow = fixture(Map.of(LUNA, Map.of(ASK_A, Spec.failed())));
         assertThat(pipelinePairs(oneCaseWorkflow)).containsExactlyInAnyOrder(TIP_A, TIP_B, TIP_C);
         Path oneCaseRoot = temp.resolve("one-case-workflow-zero");
-        assertThatThrownBy(() -> scoped(oneCaseWorkflow, oneCaseRoot))
-                .isInstanceOf(ClassABlindPacketExport.InvalidScopedExport.class)
-                .hasMessageContaining(ASK);
-        assertThat(Files.exists(oneCaseRoot)).isFalse();
+        var oneCaseResult = scoped(oneCaseWorkflow, oneCaseRoot);
+        assertThat(packetIds(oneCaseResult)).containsExactlyInAnyOrder(TIP_A, TIP_B, TIP_C);
+        assertThat(oneCaseResult.excludedArmsByCaseId()).containsKey(ASK_A);
+        assertThat(Files.exists(oneCaseRoot.resolve(PACKETS).resolve(ASK + JSONL))).isFalse();
     }
 
     @Test void exactPinMissingRowsAndLabelsRefuse() throws Exception {

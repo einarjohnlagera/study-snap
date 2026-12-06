@@ -117,10 +117,10 @@ record ReserveDecisionRecord(int schemaVersion, List<ReserveDecisionRecord.Workf
                     if (criticalA >= 0 && criticalB >= 0)
                         criticals.add(new ClassBReserve.PairCritical(criticalA, criticalB));
                 }
-                if (count == 0) throw new InvalidReserveRecord("No primary pairs for " + workflow);
                 String digest = FreezeRecord.sha256(String.join("\n", digestLines).getBytes(StandardCharsets.UTF_8));
-                result.add(new WorkflowDecision(workflow, count,
-                        !unresolved && ClassBReserve.decideReserve(criticals), unresolved, digest));
+                result.add(count == 0 ? new WorkflowDecision(workflow, 0, false, true, digest)
+                        : new WorkflowDecision(workflow, count,
+                                !unresolved && ClassBReserve.decideReserve(criticals), unresolved, digest));
             }
             return List.copyOf(result);
         } catch (InvalidReserveRecord exception) { throw exception; }
@@ -143,7 +143,8 @@ record ReserveDecisionRecord(int schemaVersion, List<ReserveDecisionRecord.Workf
             if (!created.isAfter(IntegritySupport.utc(primaryLock.lockedAtUtc())))
                 throw new InvalidReserveRecord("Decision must follow primary lock");
             List<WorkflowDecision> sorted = canonical(decisions);
-            Set<String> decisionWorkflows = sorted.stream().map(WorkflowDecision::workflow)
+            Set<String> decisionWorkflows = sorted.stream().filter(item -> item.primaryPairs() > 0)
+                    .map(WorkflowDecision::workflow)
                     .collect(java.util.stream.Collectors.toSet());
             if (!decisionWorkflows.equals(Set.copyOf(primaryLock.workflows())))
                 throw new InvalidReserveRecord("Decision workflows differ from primary lock");
@@ -165,7 +166,7 @@ record ReserveDecisionRecord(int schemaVersion, List<ReserveDecisionRecord.Workf
             List<WorkflowDecision> decisions = new ArrayList<>();
             for (JsonNode row : root.path("decisions")) {
                 IntegritySupport.fields(row, DECISION_FIELDS);
-                if (!row.path("primaryPairs").isInt() || row.path("primaryPairs").asInt() <= 0
+                if (!row.path("primaryPairs").isInt() || row.path("primaryPairs").asInt() < 0
                         || !row.path("reserveDrawn").isBoolean() || !row.path("primaryUnresolved").isBoolean())
                     throw new InvalidReserveRecord("Invalid workflow decision shape");
                 decisions.add(new WorkflowDecision(IntegritySupport.string(row, "workflow"),
@@ -223,9 +224,10 @@ record ReserveDecisionRecord(int schemaVersion, List<ReserveDecisionRecord.Workf
         List<WorkflowDecision> sorted = values.stream().sorted(Comparator.comparing(WorkflowDecision::workflow)).toList();
         Set<String> seen = new HashSet<>();
         for (WorkflowDecision item : sorted)
-            if (item.workflow() == null || !seen.add(item.workflow()) || item.primaryPairs() <= 0
+            if (item.workflow() == null || !seen.add(item.workflow()) || item.primaryPairs() < 0
                     || !IntegritySupport.digest(item.pairDigestSha256())
-                    || item.primaryUnresolved() && item.reserveDrawn())
+                    || item.primaryUnresolved() && item.reserveDrawn()
+                    || item.primaryPairs() == 0 && (!item.primaryUnresolved() || item.reserveDrawn()))
                 throw new InvalidReserveRecord("Invalid workflow decision");
         return List.copyOf(sorted);
     }
