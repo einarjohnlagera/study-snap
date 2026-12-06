@@ -199,12 +199,37 @@ class LockOperatorLogicTest {
                 HUMAN, SCORES_FILE, ArmKeySeal.load(f.seal()).armKeySha256());
     }
 
-    @Test void differentStemSetRefusesBeforeCreate() throws Exception {
+    @Test void subsetStemSetCreatesPrimaryLock() throws Exception {
         Fixture f = fixture(false);
         AtomicInteger creates = new AtomicInteger();
-        assertThatThrownBy(() -> run(f, creates, LATER)).isInstanceOf(AssertionError.class);
-        assertThat(creates).hasValue(0);
-        assertThat(Files.exists(f.lock())).isFalse();
+        assertThat(run(f, creates, LATER)).contains("lock-class-b-primary PASS");
+        assertThat(creates).hasValue(1);
+        assertThat(LockRecord.load(f.lock()).workflows())
+                .containsExactlyInAnyOrderElementsOf(ArmKeySeal.load(f.seal()).workflowStems());
+
+        Fixture extra = fixture(true);
+        Path parameters = Path.of(extra.props().get(P_PARAMETERS));
+        ObjectNode parameterRows = (ObjectNode) IntegritySupport.JSON.readTree(parameters.toFile());
+        ((ObjectNode) parameterRows.path("frb")).set("classBWorkflows",
+                IntegritySupport.JSON.valueToTree(List.of(TIP)));
+        Files.write(parameters, IntegritySupport.JSON.writeValueAsBytes(parameterRows));
+        Files.writeString(IntegritySupport.detached(parameters), FreezeRecord.sha256(parameters));
+        Path freezeFile = Path.of(extra.props().get(P_FREEZE));
+        FreezeRecord prior = FreezeRecord.load(freezeFile);
+        FreezeRecord changed = new FreezeRecord(prior.gitCommit(), prior.preregistrationSha256(),
+                FreezeRecord.sha256(parameters), prior.manifests(), prior.prompts(), prior.arms(),
+                prior.baselineModelsByRoute(), prior.ownerApprovalDate(), prior.recheckEligibleFailureClasses(),
+                prior.evidenceMappingSha256(), prior.compatibilitySuites(),
+                prior.costForecastUsdPerDeliveredCase(), prior.placementCommitments());
+        Files.write(freezeFile, new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .writeValueAsBytes(changed));
+        Files.writeString(IntegritySupport.detached(freezeFile), FreezeRecord.sha256(freezeFile));
+        extra.props().put(P_FREEZE_HASH, FreezeRecord.sha256(freezeFile));
+        AtomicInteger extraCreates = new AtomicInteger();
+        assertThatThrownBy(() -> run(extra, extraCreates, LATER))
+                .isInstanceOf(AssertionError.class);
+        assertThat(extraCreates).hasValue(0);
+        assertThat(Files.exists(extra.lock())).isFalse();
     }
 
     @Test void staleConfirmEqualSealTimeAndChangedPacketsRefuseBeforeCreate() throws Exception {

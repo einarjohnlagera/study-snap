@@ -136,8 +136,6 @@ final class ClassBBlindPacketExport {
         List<ClassBCaseManifest.Case> paired = new ArrayList<>();
         List<Output> outputs = new ArrayList<>();
         SortedMap<String, SortedSet<String>> excludedArms = new TreeMap<>();
-        Set<String> workflows = new java.util.HashSet<>();
-        Set<String> pairedWorkflows = new java.util.HashSet<>();
         for (int index = 0; index < fixtures.size(); index++) {
             ClassBCaseManifest.Case fixture = fixtures.get(index);
             String id = fixture.fixtureId();
@@ -146,7 +144,6 @@ final class ClassBBlindPacketExport {
             String baseline = paid.workflows().contains(workflow) ? PAID : MINI;
             if (!byArm.containsKey(baseline) || armLabels.get(baseline) != ClassBScoreAggregator.Arm.BASELINE)
                 throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export lacks baseline: " + baseline);
-            workflows.add(workflow);
             ClassABlindPacketExport.ArmSource baselineSource = byArm.get(baseline);
             ClassABlindPacketExport.ArmSource candidateSource = byArm.get(candidate);
             requireScopedRow(baselineSource.receipt(), id, baseline);
@@ -168,16 +165,11 @@ final class ClassBBlindPacketExport {
                 throw new ClassABlindPacketExport.InvalidScopedExport(
                         "Scoped class-B paired output is not text: " + id);
             paired.add(fixture);
-            pairedWorkflows.add(workflow);
             outputs.add(new Output(id, ClassBScoreAggregator.Arm.BASELINE, baselineLine.content().textValue()));
             outputs.add(new Output(id, ClassBScoreAggregator.Arm.CANDIDATE, candidateLine.content().textValue()));
         }
         if (paired.isEmpty())
             throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export has no paired fixtures");
-        for (String workflow : workflows)
-            if (!pairedWorkflows.contains(workflow))
-                throw new ClassABlindPacketExport.InvalidScopedExport(
-                        "Scoped export would omit workflow: " + workflow);
         List<PlacementSidecar.Excluded> excluded = excludedArms.keySet().stream()
                 .map(id -> new PlacementSidecar.Excluded(id, PlacementSidecar.MISSING_ARM_OUTPUT)).toList();
         SealedResult sealed = exportSealed(paired, outputs, packetDirectory, armKeyPath,

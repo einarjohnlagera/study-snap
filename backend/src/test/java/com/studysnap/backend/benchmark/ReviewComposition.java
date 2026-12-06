@@ -128,6 +128,9 @@ final class ReviewComposition {
                 throw new InvalidComposition("Report differs from frozen route");
 
             Map<String, Path> lockFiles = lockFiles(frb.provenance());
+            Map<String, ResultsPipeline.FrozenCase> frozen = ResultsPipeline.loadCases(run.manifests(),
+                    FreezeRecord.load(run.freeze()));
+            Set<String> excluded = frb.bundle().evidence().excludedCaseIds();
             Map<String, Set<String>> coverage = new HashMap<>();
             for (var entry : provenance.hashes().entrySet()) {
                 if (!entry.getKey().matches(LOCK_LABEL))
@@ -136,7 +139,8 @@ final class ReviewComposition {
                 if (lockFile == null || !IntegritySupport.detachedHash(lockFile).equals(entry.getValue())
                         || coverage.containsKey(entry.getValue()))
                     throw new InvalidComposition("Provenance lock mapping is incomplete or duplicated");
-                coverage.put(entry.getValue(), covered(LockRecord.load(lockFile), declaration, parameters));
+                coverage.put(entry.getValue(), covered(LockRecord.load(lockFile), declaration, parameters,
+                        frozen, excluded));
             }
             if (coverage.isEmpty() || tokens.size() != coverage.size())
                 throw new InvalidComposition("Exactly one token per provenance lock required");
@@ -169,6 +173,8 @@ final class ReviewComposition {
             byLock.values().forEach(token -> allExtras.addAll(token.extras()));
             Set<FindingsLedger.ReviewSubject> required = new HashSet<>(
                     requiredSubjects(parameters, declaration, routeDerived));
+            required.removeIf(subject -> subject.kind() == ReviewRecord.Kind.CLASS_B_WORKFLOW
+                    && whollyExcluded(frozen, excluded, subject.workflow(), null));
             required.addAll(allExtras);
             required.addAll(attestationSubjects);
 
@@ -245,16 +251,33 @@ final class ReviewComposition {
             throw new InvalidComposition("Report workflows lack lock coverage");
     }
 
-    private static Set<String> covered(LockRecord lock, FrozenGateParameters.Route route,
+    private static boolean whollyExcluded(Map<String, ResultsPipeline.FrozenCase> frozen,
+            Set<String> excluded, String workflow, String subgroup) {
+        Set<String> ids = new HashSet<>();
+        frozen.forEach((id, row) -> {
+            if (workflow.equals(row.workflow()) && Objects.equals(subgroup, row.subgroup())) ids.add(id);
+        });
+        return !ids.isEmpty() && excluded.containsAll(ids);
+    }
+
+    static Set<String> covered(LockRecord lock, FrozenGateParameters.Route route,
             FrozenGateParameters parameters) {
+        return covered(lock, route, parameters, Map.of(), Set.of());
+    }
+
+    static Set<String> covered(LockRecord lock, FrozenGateParameters.Route route,
+            FrozenGateParameters parameters, Map<String, ResultsPipeline.FrozenCase> frozenCases,
+            Set<String> excluded) {
         Set<String> result = new TreeSet<>();
         for (String workflow : route.workflows()) {
             FrozenGateParameters.Workflow frozen = parameters.workflows.get(workflow);
             if (frozen == null) throw new InvalidComposition("Route has undeclared workflow");
             if (frozen.subgroups().isEmpty()) {
-                if (lock.workflows().contains(workflow)) result.add(workflow);
+                if (lock.workflows().contains(workflow)
+                        || whollyExcluded(frozenCases, excluded, workflow, null)) result.add(workflow);
             } else if (frozen.subgroups().keySet().stream()
-                    .allMatch(subgroup -> lock.workflows().contains(workflow + "_" + subgroup))) {
+                    .allMatch(subgroup -> lock.workflows().contains(workflow + "_" + subgroup)
+                            || whollyExcluded(frozenCases, excluded, workflow, subgroup))) {
                 result.add(workflow);
             }
         }
