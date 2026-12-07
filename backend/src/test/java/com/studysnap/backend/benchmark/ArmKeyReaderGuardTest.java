@@ -75,7 +75,7 @@ class ArmKeyReaderGuardTest {
             "ReserveDecisionRecord", "RouteVerdictCalculator", "RouteT2", "FrbGates", "ClassBReserve",
             "ExactPairedTest", "SolRule", "SolT2Improvement", "SolDecisionInputs", "DeadlineRule",
             "LockReadiness", "PairEvidence", "QuestionStatus", "ReviewSets", "Expansion",
-            "ArmSealOperator", "LockOperator", "PrimaryLockReadiness");
+            "ArmSealOperator", "LockOperator", "PrimaryLockReadiness", "ExportOperator", "DecisionOperator");
     private static final Set<String> LEGACY_READERS = Set.of("ScoreEvidence.java", "ResultsPipeline.java",
             "T2TriggerRecord.java");
     private static final Map<String, String> OPERATOR_TEST_EXCLUSIONS = Map.of(
@@ -260,7 +260,8 @@ class ArmKeyReaderGuardTest {
     }
 
     @Test void frbCalculationClassesHaveNoKeyReaderCalls() throws IOException {
-        assertThat(KEY_FREE).contains("ArmSealOperator", "LockOperator", "PrimaryLockReadiness");
+        assertThat(KEY_FREE).contains("ArmSealOperator", "LockOperator", "PrimaryLockReadiness",
+                "ExportOperator", "DecisionOperator");
         Path dir = directory();
         for (String name : KEY_FREE) {
             Path file = dir.resolve(name + ".java");
