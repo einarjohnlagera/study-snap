@@ -128,6 +128,19 @@ record ReserveDecisionRecord(int schemaVersion, List<ReserveDecisionRecord.Workf
         catch (Exception exception) { throw new InvalidReserveRecord("Cannot compute class-B reserve", exception); }
     }
 
+    /**
+     * The decisions of a verified zero-pair class-B primary (ENG-25c-2a): every workflow has no paired fixture,
+     * so none is drawn and each is unresolved. This is a value, never a record: nothing here is written or loaded.
+     */
+    static List<WorkflowDecision> zeroPairDecisions(Set<String> classBWorkflows) {
+        if (classBWorkflows == null || classBWorkflows.isEmpty() || classBWorkflows.stream().anyMatch(java.util.Objects::isNull))
+            throw new InvalidReserveRecord("Incomplete zero-pair decision inputs");
+        String digest = FreezeRecord.sha256(new byte[0]);
+        List<WorkflowDecision> result = new ArrayList<>();
+        for (String workflow : classBWorkflows) result.add(new WorkflowDecision(workflow, 0, false, true, digest));
+        return canonical(result);
+    }
+
     private static String onlyItem(PairMap.Pair pair, String placement) {
         List<String> ids = pair.items().get(placement);
         if (ids == null || ids.size() != 1) throw new InvalidReserveRecord("Invalid class-B placement: " + pair.id());

@@ -121,9 +121,11 @@ class ZeroPairExportsVerifierTest {
         }
     }
 
-    @Test void classBIdsAreRefusedWithTheFixedNotSupportedMessage() throws Exception {
+    @Test void classBReserveIdIsRefusedWithTheFixedNotSupportedMessage() throws Exception {
+        // ENG-25c-2a: CLASS_B_PRIMARY is now supported (ZeroPairClassBExportTest, ZeroPairClassBProvenanceTest);
+        // only the reserve id keeps the fixed refusal.
         Ready ready = ready(2);
-        for (String id : List.of("CLASS_B_PRIMARY", "CLASS_B_RESERVE:STUDY_TIP")) {
+        for (String id : List.of("CLASS_B_RESERVE:STUDY_TIP")) {
             var declaration = new ZeroPairExports.Declaration(id, ready.exported().exclusions(),
                     ready.exported().exclusionsSha256());
             assertThatThrownBy(() -> ZeroPairExports.verify(ready.built().run, declaration, ready.bundle(), Set.of()))

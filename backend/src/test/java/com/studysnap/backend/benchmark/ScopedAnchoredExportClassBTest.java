@@ -254,7 +254,7 @@ class ScopedAnchoredExportClassBTest {
                 .containsEntry(TIP_A, new java.util.TreeSet<>(Set.of(MINI)));
     }
 
-    @Test void whollyExcludedWorkflowExportsWhileAllExcludedStillRefuses() throws Exception {
+    @Test void whollyExcludedWorkflowExportsAndAllExcludedWritesOnlyTheExclusions() throws Exception {
         var both = fixture(Map.of(MINI, Map.of(TIP_A, Spec.failed()),
                 LUNA, Map.of(TIP_A, Spec.failed())));
         differential(both, MINI, TIP_A, false);
@@ -295,10 +295,16 @@ class ScopedAnchoredExportClassBTest {
                 TIP_C, Spec.failed(), ASK_A, Spec.failed())));
         assertThat(pipelinePairs(all)).isEmpty();
         Path allRoot = temp.resolve("all-zero");
-        assertThatThrownBy(() -> scoped(all, allRoot))
-                .isInstanceOf(ClassABlindPacketExport.InvalidScopedExport.class)
-                .hasMessageContaining("no paired");
-        assertThat(Files.exists(allRoot)).isFalse();
+        // ENG-25c-2a: an export with no paired fixture now writes only the exclusions artifact and its detached hash.
+        var allResult = scoped(all, allRoot);
+        assertThat(allResult.export().manifest()).isEmpty();
+        assertThat(allResult.export().armKey()).isEmpty();
+        assertThat(allResult.excludedArmsByCaseId().keySet()).containsExactlyInAnyOrder(TIP_A, TIP_B, TIP_C, ASK_A);
+        assertThat(Files.isRegularFile(allResult.exclusionsFile())).isTrue();
+        assertThat(Files.isRegularFile(IntegritySupport.detached(allResult.exclusionsFile()))).isTrue();
+        assertThat(Files.exists(allRoot.resolve(KEY))).isFalse();
+        assertThat(Files.exists(PlacementSidecar.beside(allRoot.resolve(KEY)))).isFalse();
+        assertThat(Files.exists(allRoot.resolve(PACKETS))).isFalse();
         var oneCaseWorkflow = fixture(Map.of(LUNA, Map.of(ASK_A, Spec.failed())));
         assertThat(pipelinePairs(oneCaseWorkflow)).containsExactlyInAnyOrder(TIP_A, TIP_B, TIP_C);
         Path oneCaseRoot = temp.resolve("one-case-workflow-zero");

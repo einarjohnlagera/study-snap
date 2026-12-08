@@ -25,6 +25,7 @@ import java.util.function.Predicate;
 final class ClassBEvidenceAssembler {
     private static final String PRIMARY_MANIFEST = "classB.primary";
     private static final String RESERVE_MANIFEST = "classB.reserve";
+    private static final String ZERO_PAIR_ID = "CLASS_B_PRIMARY";
     private static final String PAID = "BASELINE_41";
     private static final String MINI = "BASELINE_MINI";
 
@@ -32,6 +33,7 @@ final class ClassBEvidenceAssembler {
 
     static ClassBAssembly assemble(ClassBSources sources) {
         if (sources == null) throw new InvalidClassBAssembly("Class-B sources required");
+        if (sources.zeroPairOrNull() != null) return assembleZeroPair(sources);
         if (sources.freezeFile() == null || sources.parametersFile() == null || sources.mappingFile() == null
                 || sources.candidateReceiptFile() == null || sources.reserveRecordFile() == null
                 || sources.primarySealFile() == null || sources.primaryLockFile() == null)
@@ -140,6 +142,68 @@ final class ClassBEvidenceAssembler {
         }
     }
 
+    /**
+     * Key-free assembly of a declared zero-pair class-B primary (ENG-25c-2a). There is no export, record, seal or lock:
+     * all four must be absent, any partial supply refuses. The facts are empty, every frozen primary case is excluded
+     * with the fixed reason at width one, and the decisions are the recomputed zero-pair ones. The scope comes from the
+     * pinned manifest, never from the exclusions file, which is only hashed.
+     */
+    private static ClassBAssembly assembleZeroPair(ClassBSources sources) {
+        ZeroPairExports.Declaration declaration = sources.zeroPairOrNull();
+        if (sources.primary() != null || sources.reserveRecordFile() != null || sources.primarySealFile() != null
+                || sources.primaryLockFile() != null
+                || sources.reservesByWorkflow() != null && !sources.reservesByWorkflow().isEmpty())
+            throw new InvalidClassBAssembly("A zero-pair class-B part carries no export, record, seal, lock or reserve");
+        if (sources.freezeFile() == null || sources.parametersFile() == null || sources.mappingFile() == null
+                || sources.candidateReceiptFile() == null || declaration.exportId() == null
+                || declaration.exclusionsFile() == null || declaration.expectedExclusionsSha256() == null)
+            throw new InvalidClassBAssembly("Complete class-B source paths required");
+        if (!ZERO_PAIR_ID.equals(declaration.exportId()))
+            throw new InvalidClassBAssembly("Zero-pair class-B part must declare " + ZERO_PAIR_ID);
+        try {
+            SourceDigests.Builder digests = new SourceDigests.Builder();
+            FreezeRecord freeze = digests.file("freeze", sources.freezeFile(),
+                    () -> FreezeRecord.load(sources.freezeFile()));
+            FrozenGateParameters parameters = digests.file("parameters", sources.parametersFile(),
+                    () -> FrozenGateParameters.load(sources.parametersFile()));
+            EvidenceMapping mapping = digests.file("mapping", sources.mappingFile(),
+                    () -> EvidenceMapping.load(sources.mappingFile()));
+            if (!parameters.frbEnabled || !parameters.sha256.equals(freeze.parametersSha256())
+                    || !mapping.sha256.equals(freeze.evidenceMappingSha256()))
+                throw new InvalidClassBAssembly("Class-B freeze parameter or mapping SHA-256 differs");
+            if (freeze.placementCommitments() == null || !freeze.placementCommitments().containsKey(ZERO_PAIR_ID))
+                throw new InvalidClassBAssembly("Zero-pair export id is not committed in the freeze");
+            Map<String, Set<String>> primaryIds = manifest(sources.manifests(), PRIMARY_MANIFEST, freeze, digests);
+            Map<String, Set<String>> reserveIds = manifest(sources.manifests(), RESERVE_MANIFEST, freeze, digests);
+            Set<String> workflows = Set.copyOf(parameters.frbClassBWorkflows);
+            if (workflows.isEmpty() || !workflows.containsAll(reserveIds.keySet())
+                    || !primaryIds.keySet().equals(workflows))
+                throw new InvalidClassBAssembly("Class-B manifests differ from frozen workflows");
+            String candidate = digests.file("candidate.receipt", sources.candidateReceiptFile(),
+                    () -> Stage1Receipt.read(sources.candidateReceiptFile())).arm();
+            if (!freeze.arms().containsKey(candidate) || freeze.arms().get(PAID) == null
+                    || freeze.arms().get(MINI) == null)
+                throw new InvalidClassBAssembly("Class-B receipt or baseline arm absent from freeze");
+            digests.file(ClassAEvidenceAssembler.zeroPairExclusionsRole(ZERO_PAIR_ID), declaration.exclusionsFile(), () -> {
+                if (!declaration.expectedExclusionsSha256().equals(FreezeRecord.sha256(declaration.exclusionsFile())))
+                    throw new InvalidClassBAssembly("Zero-pair exclusions hash differs from the declared digest");
+                return null;
+            });
+            Set<String> scope = union(primaryIds);
+            Map<String, Integer> widths = new java.util.LinkedHashMap<>();
+            Map<String, String> reasons = new java.util.LinkedHashMap<>();
+            for (String id : new java.util.TreeSet<>(scope)) {
+                widths.put(id, 1);
+                reasons.put(id, PlacementSidecar.MISSING_ARM_OUTPUT);
+            }
+            AdjudicatedLoaded facts = new AdjudicatedLoaded(Map.of(), widths.keySet(), widths, reasons);
+            return new ClassBAssembly(facts, List.of(), null, workflows, digests.build(),
+                    ReserveDecisionRecord.zeroPairDecisions(workflows));
+        } catch (IOException exception) {
+            throw new InvalidClassBAssembly("Cannot read class-B assembly source", exception);
+        }
+    }
+
     private static ClassBExport requireExport(ClassBExport export) {
         if (export == null || export.packetDirectory() == null || export.scoresFile() == null
                 || export.scoresFile().getParent() == null
@@ -183,9 +247,18 @@ final class ClassBEvidenceAssembler {
     }
 }
 
+/** {@code zeroPairOrNull}: the declared zero-pair class-B primary (ENG-25c-2a); then no export, record, seal or lock. */
 record ClassBSources(Path freezeFile, Path parametersFile, Path mappingFile, Path candidateReceiptFile,
         Map<String, Path> manifests, ClassBExport primary, Map<String, ClassBExport> reservesByWorkflow,
-        Path reserveRecordFile, Path primarySealFile, Path primaryLockFile) {}
+        Path reserveRecordFile, Path primarySealFile, Path primaryLockFile,
+        ZeroPairExports.Declaration zeroPairOrNull) {
+    ClassBSources(Path freezeFile, Path parametersFile, Path mappingFile, Path candidateReceiptFile,
+            Map<String, Path> manifests, ClassBExport primary, Map<String, ClassBExport> reservesByWorkflow,
+            Path reserveRecordFile, Path primarySealFile, Path primaryLockFile) {
+        this(freezeFile, parametersFile, mappingFile, candidateReceiptFile, manifests, primary,
+                reservesByWorkflow, reserveRecordFile, primarySealFile, primaryLockFile, null);
+    }
+}
 
 record ClassBExport(Path packetDirectory, Path scoresFile,
         Map<String, ClassBScoreFiles.ScorerKind> scorers, ArmKeyAccess.OpenedKey key,
@@ -196,8 +269,19 @@ record ClassBExport(Path packetDirectory, Path scoresFile,
     }
 }
 
+/**
+ * {@code decision} is null only for a verified zero-pair class-B primary, whose {@code decisions} are the recomputed
+ * zero-pair ones; no record is ever built in memory for it (a record with no lock or time would be a forgery).
+ */
 record ClassBAssembly(AdjudicatedLoaded primary, List<FrbEvidenceBundle.ReservePart> reserveParts,
-        ReserveDecisionRecord decision, Set<String> classBWorkflowNames, SourceDigests digests) {}
+        ReserveDecisionRecord decision, Set<String> classBWorkflowNames, SourceDigests digests,
+        List<ReserveDecisionRecord.WorkflowDecision> decisions) {
+    ClassBAssembly(AdjudicatedLoaded primary, List<FrbEvidenceBundle.ReservePart> reserveParts,
+            ReserveDecisionRecord decision, Set<String> classBWorkflowNames, SourceDigests digests) {
+        this(primary, reserveParts, decision, classBWorkflowNames, digests,
+                decision == null ? null : decision.decisions());
+    }
+}
 
 record SourceDigests(SortedMap<String, String> values) {
     SourceDigests { values = Collections.unmodifiableSortedMap(new TreeMap<>(values)); }

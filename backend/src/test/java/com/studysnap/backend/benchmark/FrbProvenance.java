@@ -20,12 +20,22 @@ import java.util.Set;
  * came from the opened keys. The latter requires a file-backed assembler at the freeze step.
  */
 final class FrbProvenance {
+    /**
+     * {@code record} is null only for a verified zero-pair class-B primary, where {@code decisions} are the recomputed
+     * zero-pair decisions; otherwise {@code decisions} are the record's.
+     */
     record Verified(ReserveDecisionRecord record, Instant minimumPrimaryOpen,
-                    Map<String, String> hashes, List<ZeroPairExports.Verified> zeroPairs) {
+                    Map<String, String> hashes, List<ZeroPairExports.Verified> zeroPairs,
+                    List<ReserveDecisionRecord.WorkflowDecision> decisions) {
+        Verified(ReserveDecisionRecord record, Instant minimumPrimaryOpen, Map<String, String> hashes,
+                 List<ZeroPairExports.Verified> zeroPairs) {
+            this(record, minimumPrimaryOpen, hashes, zeroPairs, record == null ? null : record.decisions());
+        }
         Verified(ReserveDecisionRecord record, Instant minimumPrimaryOpen, Map<String, String> hashes) {
             this(record, minimumPrimaryOpen, hashes, List.of());
         }
     }
+    private static final String CLASS_B_PRIMARY = "CLASS_B_PRIMARY";
     private FrbProvenance() {}
 
     static Verified verify(ResultsPipeline.FrbRunInput run, ResultsPipeline.FrbInput frb) {
@@ -40,36 +50,60 @@ final class FrbProvenance {
 
     private static Verified verifyFiles(ResultsPipeline.FrbRunInput run,
                                         ResultsPipeline.FrbInput frb) throws IOException {
-        if (run == null || frb == null || frb.bundle() == null || frb.reserveRecordFile() == null
-                || frb.verification() == null || frb.provenance() == null
+        boolean zeroClassB = frb != null && frb.provenance() != null && frb.provenance().zeroPairs() != null
+                && frb.provenance().zeroPairs().stream().anyMatch(item -> item != null
+                        && CLASS_B_PRIMARY.equals(item.exportId()));
+        if (run == null || frb == null || frb.bundle() == null
+                || !zeroClassB && (frb.reserveRecordFile() == null || frb.verification() == null)
+                || frb.provenance() == null
                 || frb.provenance().primaries() == null || frb.provenance().primaries().isEmpty()
                 || frb.provenance().reserves() == null || run.reserves() == null)
             throw invalid("Missing FRB provenance input");
         verifyPlacement(run, frb.provenance());
         ResultsPipeline.ReserveVerification check = frb.verification();
         ResultsPipeline.ProvenanceLogs logs = frb.provenance();
-        if (check.packetDirectory() == null || check.sealFile() == null || check.scoresFile() == null
-                || check.scorers() == null || check.workflowNames() == null || check.primaryLockFile() == null)
-            throw invalid("Incomplete reserve verification input");
-        FrozenGateParameters parameters = FrozenGateParameters.load(run.parameters());
-        if (!parameters.frbEnabled || !check.workflowNames().equals(parameters.frbClassBWorkflows))
-            throw invalid("Class-B verification workflows differ from FRB parameters");
-        ReserveDecisionRecord record = ReserveDecisionRecord.load(frb.reserveRecordFile());
-        LockRecord primaryClassBLock = LockRecord.load(check.primaryLockFile());
-        ClassBScoreFiles.Validated validated = ClassBScoreFiles.validate(check.scoresFile(),
-                ReserveDecisionRecord.manifestFromPackets(check.packetDirectory()), check.scorers());
-        ReserveDecisionRecord.verify(record, check.packetDirectory(), check.sealFile(), validated,
-                EvidenceMapping.load(run.mapping()), check.workflowNames(), check.scoresFile(),
-                primaryClassBLock, check.primaryLockFile());
-        if (!record.reserveDrawnByWorkflow().equals(frb.bundle().reserveDrawnByWorkflow()))
-            throw invalid("Reserve decisions differ from evidence bundle");
-        if (!frb.bundle().workflowsAwaitingReserve().isEmpty())
-            throw invalid("Workflows awaiting reserve: " + frb.bundle().workflowsAwaitingReserve());
-
-        Set<String> drawn = new HashSet<>();
-        record.reserveDrawnByWorkflow().forEach((workflow, value) -> {
-            if (Boolean.TRUE.equals(value)) drawn.add(workflow);
-        });
+        FrozenGateParameters parameters;
+        ReserveDecisionRecord record = null;
+        List<ReserveDecisionRecord.WorkflowDecision> decisions;
+        Set<String> drawn;
+        if (zeroClassB) {
+            // A zero-pair class-B primary has no seal, lock, scores or record, so the record and the verification
+            // must be absent; the declaration itself is verified below, before any relaxation applies.
+            if (frb.reserveRecordFile() != null || frb.verification() != null)
+                throw invalid("A zero-pair class-B declaration excludes a reserve record or verification input");
+            parameters = FrozenGateParameters.load(run.parameters());
+            if (!parameters.frbEnabled) throw invalid("Class-B verification workflows differ from FRB parameters");
+            if (!run.reserves().isEmpty() || !logs.reserves().isEmpty())
+                throw invalid("A zero-pair class-B declaration excludes reserve inputs and logs");
+            Map<String, Boolean> flags = frb.bundle().reserveDrawnByWorkflow();
+            if (!flags.keySet().equals(parameters.frbClassBWorkflows) || flags.containsValue(Boolean.TRUE)
+                    || flags.containsValue(null) || !frb.bundle().workflowsAwaitingReserve().isEmpty())
+                throw invalid("A zero-pair class-B declaration draws no reserve");
+            decisions = ReserveDecisionRecord.zeroPairDecisions(parameters.frbClassBWorkflows);
+            drawn = Set.of();
+        } else {
+            if (check.packetDirectory() == null || check.sealFile() == null || check.scoresFile() == null
+                    || check.scorers() == null || check.workflowNames() == null || check.primaryLockFile() == null)
+                throw invalid("Incomplete reserve verification input");
+            parameters = FrozenGateParameters.load(run.parameters());
+            if (!parameters.frbEnabled || !check.workflowNames().equals(parameters.frbClassBWorkflows))
+                throw invalid("Class-B verification workflows differ from FRB parameters");
+            record = ReserveDecisionRecord.load(frb.reserveRecordFile());
+            LockRecord primaryClassBLock = LockRecord.load(check.primaryLockFile());
+            ClassBScoreFiles.Validated validated = ClassBScoreFiles.validate(check.scoresFile(),
+                    ReserveDecisionRecord.manifestFromPackets(check.packetDirectory()), check.scorers());
+            ReserveDecisionRecord.verify(record, check.packetDirectory(), check.sealFile(), validated,
+                    EvidenceMapping.load(run.mapping()), check.workflowNames(), check.scoresFile(),
+                    primaryClassBLock, check.primaryLockFile());
+            if (!record.reserveDrawnByWorkflow().equals(frb.bundle().reserveDrawnByWorkflow()))
+                throw invalid("Reserve decisions differ from evidence bundle");
+            if (!frb.bundle().workflowsAwaitingReserve().isEmpty())
+                throw invalid("Workflows awaiting reserve: " + frb.bundle().workflowsAwaitingReserve());
+            decisions = record.decisions();
+            drawn = new HashSet<>();
+            for (var entry : record.reserveDrawnByWorkflow().entrySet())
+                if (Boolean.TRUE.equals(entry.getValue())) drawn.add(entry.getKey());
+        }
         if (!run.reserves().keySet().equals(drawn))
             throw invalid("Reserve receipt inputs differ from drawn workflows: " + drawn);
         if (!logs.reserves().keySet().equals(drawn))
@@ -77,8 +111,10 @@ final class FrbProvenance {
         ResultsPipeline.verifyFrbBundleCases(run, frb.bundle(), drawn);
 
         Map<String, String> hashes = new LinkedHashMap<>();
-        hashes.put("reserveDecisionRecord", FreezeRecord.sha256(frb.reserveRecordFile()));
-        hashes.put("classBPrimaryScores", FreezeRecord.sha256(check.scoresFile()));
+        if (!zeroClassB) {
+            hashes.put("reserveDecisionRecord", FreezeRecord.sha256(frb.reserveRecordFile()));
+            hashes.put("classBPrimaryScores", FreezeRecord.sha256(check.scoresFile()));
+        }
         Map<String, LockRecord> locks = new HashMap<>();
         Map<String, ArmKeySeal.Seal> seals = new HashMap<>();
         List<ArmKeyAccess.AccessEntry> primaryEntries = new ArrayList<>();
@@ -94,7 +130,10 @@ final class FrbProvenance {
             ArmKeySeal.Seal seal = addSeal(label, export.sealFile(), seals, hashes);
             if (lock.kind() != LockRecord.Kind.PRIMARY || !bound(lock, seal, export.sealFile()))
                 throw invalid("Primary lock or seal binding differs: " + label);
-            boolean classB = export.lockFile().equals(check.primaryLockFile());
+            boolean classB = !zeroClassB && export.lockFile().equals(check.primaryLockFile());
+            if (zeroClassB && lock.workflows().stream().anyMatch(parameters.frbClassBWorkflows::contains))
+                throw invalid("A zero-pair class-B declaration excludes a primary lock carrying a class-B workflow: "
+                        + label);
             if (classB) classBLockSupplied = true;
             boolean exclusions = export.exclusionsFileOrNull() != null;
             if (exclusions != (export.expectedExclusionsSha256OrNull() != null))
@@ -123,9 +162,19 @@ final class FrbProvenance {
             }
             primaryEntries.addAll(entries);
         }
-        if (!classBLockSupplied) throw invalid("Class-B PRIMARY lock absent from primary exports");
-        if (minimum == null || !IntegritySupport.utc(record.createdAtUtc()).isBefore(minimum))
-            throw invalid("Reserve decision must strictly precede first primary key opening");
+        List<ZeroPairExports.Verified> zeroPairs = null;
+        if (zeroClassB) {
+            // The declaration is verified (and must name CLASS_B_PRIMARY) before the class-B lock requirement and
+            // the decision-before-first-open ordering are skipped. That relaxes no custody: the zero-pair
+            // decisions are fixed by the receipts and recomputed here, so there is no decision to commit early.
+            zeroPairs = verifyZeroPairs(run, frb.bundle(), logs.zeroPairs(), seals.values(), hashes);
+            if (zeroPairs.stream().noneMatch(item -> CLASS_B_PRIMARY.equals(item.exportId())) || minimum == null)
+                throw invalid("Zero-pair class-B declaration or primary key opening absent");
+        } else {
+            if (!classBLockSupplied) throw invalid("Class-B PRIMARY lock absent from primary exports");
+            if (minimum == null || !IntegritySupport.utc(record.createdAtUtc()).isBefore(minimum))
+                throw invalid("Reserve decision must strictly precede first primary key opening");
+        }
 
         for (String workflow : drawn) {
             ResultsPipeline.ReserveExport export = logs.reserves().get(workflow);
@@ -186,9 +235,9 @@ final class FrbProvenance {
             verifyReserveR28(workflow, export, seal, run.synthetic(), hashes, label);
         }
         for (ArmKeyAccess.AccessEntry entry : primaryEntries) verifyLogLocks(entry, locks.keySet());
-        List<ZeroPairExports.Verified> zeroPairs = verifyZeroPairs(run, frb.bundle(), logs.zeroPairs(),
-                seals.values(), hashes);
-        return new Verified(record, minimum, Map.copyOf(hashes), zeroPairs);
+        if (zeroPairs == null)
+            zeroPairs = verifyZeroPairs(run, frb.bundle(), logs.zeroPairs(), seals.values(), hashes);
+        return new Verified(record, minimum, Map.copyOf(hashes), zeroPairs, decisions);
     }
 
     /**
