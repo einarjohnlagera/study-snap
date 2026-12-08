@@ -1465,7 +1465,7 @@ final class ResultsPipeline {
                 });
         report.put("zeroPairExports", zeroPairExports);
         Map<String, Object> reserveDecisions = new java.util.TreeMap<>();
-        for (ReserveDecisionRecord.WorkflowDecision decision : provenance.record().decisions()) {
+        for (ReserveDecisionRecord.WorkflowDecision decision : provenance.decisions()) {
             long excludedPrimaryCount = frozen.entrySet().stream()
                     .filter(entry -> decision.workflow().equals(entry.getValue().workflow())
                             && scores.excluded().contains(entry.getKey())).count();
@@ -1515,9 +1515,11 @@ final class ResultsPipeline {
         report.put("routeMargins", margins);
         Map<String, Object> frbSection = new LinkedHashMap<>();
         frbSection.put("reserveRecordSha256", provenance.hashes().get("reserveDecisionRecord"));
-        frbSection.put("reserveRecordCreatedAtUtc", provenance.record().createdAtUtc());
+        frbSection.put("reserveRecordCreatedAtUtc",
+                provenance.record() == null ? null : provenance.record().createdAtUtc());
         frbSection.put("provenanceSha256", provenance.hashes());
-        frbSection.put("minimumPrimaryOpenedAtUtc", provenance.minimumPrimaryOpen().toString());
+        frbSection.put("minimumPrimaryOpenedAtUtc",
+                provenance.minimumPrimaryOpen() == null ? null : provenance.minimumPrimaryOpen().toString());
         frbSection.put("reserveDrawnByWorkflow", frb.bundle().reserveDrawnByWorkflow());
         frbSection.put("workflowsAwaitingReserve", frb.bundle().workflowsAwaitingReserve());
         Map<String, Map<String, Object>> rejectionRechecks = new java.util.TreeMap<>();

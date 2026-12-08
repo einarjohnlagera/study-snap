@@ -90,17 +90,9 @@ final class ClassBBlindPacketExport {
                 || Files.exists(exclusions, LinkOption.NOFOLLOW_LINKS)
                 || Files.exists(IntegritySupport.detached(exclusions), LinkOption.NOFOLLOW_LINKS))
             throw new ClassABlindPacketExport.InvalidScopedExport(SCOPED_TARGET_EXISTS);
+        Map<String, ClassABlindPacketExport.ArmSource> byArm = indexSources(sources);
         List<Stage1Receipt> receipts = new ArrayList<>();
-        Map<String, ClassABlindPacketExport.ArmSource> byArm = new HashMap<>();
-        for (ClassABlindPacketExport.ArmSource source : sources) {
-            if (source == null || source.receipt() == null || source.receipt().arm() == null
-                    || source.deliveredOutputs() == null)
-                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export source is missing");
-            String arm = source.receipt().arm();
-            if (byArm.putIfAbsent(arm, source) != null)
-                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export duplicate arm: " + arm);
-            receipts.add(source.receipt());
-        }
+        for (ClassABlindPacketExport.ArmSource source : sources) receipts.add(source.receipt());
         PlacementFreezeAnchor.Binding placement = PlacementFreezeAnchor.require(freezeFile,
                 receipts, PRIMARY_EXPORT_ID);
         if (secret == null || !secret.commitment().equals(placement.commitment()))
@@ -110,6 +102,42 @@ final class ClassBBlindPacketExport {
         catch (FreezeRecord.InvalidFreeze exception) {
             throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export freeze is invalid");
         }
+        Selection selection = select(byArm, armLabels, freeze, manifestFile);
+        if (selection.paired().isEmpty())
+            return exportZeroPair(selection.excludedArms(), packetDirectory, armKeyPath, exclusions);
+        List<PlacementSidecar.Excluded> excluded = selection.excludedArms().keySet().stream()
+                .map(id -> new PlacementSidecar.Excluded(id, PlacementSidecar.MISSING_ARM_OUTPUT)).toList();
+        SealedResult sealed = exportSealed(selection.paired(), selection.outputs(), packetDirectory, armKeyPath,
+                PRIMARY_EXPORT_ID, secret, placement.commitment(), placement.freezeSha256(),
+                PlacementSidecar.FILE_WRITER, excluded, true, selection.excludedArms());
+        return new ScopedExport(sealed.export(), sealed.exclusionsFileOrNull(),
+                sealed.exclusionsSha256OrNull(), selection.excludedArms());
+    }
+
+    /**
+     * The scope selection shared by the sealed export and the key-free zero-pair verifier (ENG-25c-2a). It takes no
+     * placement secret and reads no arm key. {@code excludedArms} maps each fixture lacking a usable output on one arm
+     * to the arm(s) that lack it. A fixture usable on both arms that is not text still throws, as it always has.
+     */
+    record Selection(List<ClassBCaseManifest.Case> fixtures, List<ClassBCaseManifest.Case> paired,
+                     List<Output> outputs, SortedMap<String, SortedSet<String>> excludedArms) {}
+
+    static Map<String, ClassABlindPacketExport.ArmSource> indexSources(List<ClassABlindPacketExport.ArmSource> sources) {
+        Map<String, ClassABlindPacketExport.ArmSource> byArm = new HashMap<>();
+        for (ClassABlindPacketExport.ArmSource source : sources) {
+            if (source == null || source.receipt() == null || source.receipt().arm() == null
+                    || source.deliveredOutputs() == null)
+                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export source is missing");
+            String arm = source.receipt().arm();
+            if (byArm.putIfAbsent(arm, source) != null)
+                throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export duplicate arm: " + arm);
+        }
+        return byArm;
+    }
+
+    static Selection select(Map<String, ClassABlindPacketExport.ArmSource> byArm,
+            Map<String, ClassBScoreAggregator.Arm> armLabels, FreezeRecord freeze, Path manifestFile)
+            throws IOException {
         if (!FreezeRecord.sha256(manifestFile).equals(
                 freeze.manifests().get(manifestFile.toAbsolutePath().toString())))
             throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export manifest is not pinned by exact path");
@@ -179,15 +207,51 @@ final class ClassBBlindPacketExport {
             outputs.add(new Output(id, ClassBScoreAggregator.Arm.BASELINE, baselineLine.content().textValue()));
             outputs.add(new Output(id, ClassBScoreAggregator.Arm.CANDIDATE, candidateLine.content().textValue()));
         }
-        if (paired.isEmpty())
-            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export has no paired fixtures");
-        List<PlacementSidecar.Excluded> excluded = excludedArms.keySet().stream()
-                .map(id -> new PlacementSidecar.Excluded(id, PlacementSidecar.MISSING_ARM_OUTPUT)).toList();
-        SealedResult sealed = exportSealed(paired, outputs, packetDirectory, armKeyPath,
-                PRIMARY_EXPORT_ID, secret, placement.commitment(), placement.freezeSha256(),
-                PlacementSidecar.FILE_WRITER, excluded, true, excludedArms);
-        return new ScopedExport(sealed.export(), sealed.exclusionsFileOrNull(),
-                sealed.exclusionsSha256OrNull(), excludedArms);
+        return new Selection(List.copyOf(fixtures), List.copyOf(paired), List.copyOf(outputs), excludedArms);
+    }
+
+    /**
+     * Every primary fixture lacks a usable output on one arm: write ONLY the exclusions artifact (with arms) and its
+     * detached hash, tracked and rolled back on failure. No packet, arm key or sidecar is created; the pipeline treats
+     * the declared export as unscored and verifies it by re-selection (ZeroPairExports).
+     */
+    private static ScopedExport exportZeroPair(SortedMap<String, SortedSet<String>> excludedArms,
+            Path packetDirectory, Path armKeyPath, Path exclusionsPath) {
+        if (Files.exists(BlindLeakRules.reportPath(armKeyPath), LinkOption.NOFOLLOW_LINKS))
+            throw new ClassABlindPacketExport.InvalidScopedExport("Scoped export leak report exists beside the key");
+        List<Path> created = new ArrayList<>();
+        try {
+            Path repo = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize());
+            guarded(packetDirectory, repo);
+            guarded(armKeyPath, repo);
+            if (armKeyPath.toAbsolutePath().normalize().startsWith(packetDirectory.toAbsolutePath().normalize()))
+                throw new InvalidPacket("Arm key must be separate from packet directory");
+            createTrackedDirectories(armKeyPath.getParent(), created);
+            created.add(exclusionsPath);
+            Files.writeString(exclusionsPath, exclusionsBody(excludedArms),
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            String sha = FreezeRecord.sha256(exclusionsPath);
+            created.add(IntegritySupport.detached(exclusionsPath));
+            Files.writeString(IntegritySupport.detached(exclusionsPath), sha + NEWLINE,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            return new ScopedExport(new Export(List.of(), List.of()), exclusionsPath, sha, excludedArms);
+        } catch (IOException | RuntimeException exception) {
+            rollback(created);
+            throw new InvalidPlacementSeal();
+        }
+    }
+
+    /** The exclusions artifact bytes for a set of excluded fixtures; shared by the writer and the verifier. */
+    static String exclusionsBody(SortedMap<String, SortedSet<String>> excludedArms) throws IOException {
+        List<String> lines = new ArrayList<>();
+        for (Map.Entry<String, SortedSet<String>> entry : excludedArms.entrySet()) {
+            ObjectNode artifactRow = IntegritySupport.JSON.createObjectNode();
+            artifactRow.put("caseId", entry.getKey()).put("reason", PlacementSidecar.MISSING_ARM_OUTPUT);
+            var arms = artifactRow.putArray("arms");
+            new TreeSet<>(entry.getValue()).forEach(arms::add);
+            lines.add(IntegritySupport.JSON.writeValueAsString(artifactRow));
+        }
+        return lines.isEmpty() ? "" : String.join(NEWLINE, lines) + NEWLINE;
     }
 
     private static void requireScopedRow(Stage1Receipt receipt, String id, String arm) {

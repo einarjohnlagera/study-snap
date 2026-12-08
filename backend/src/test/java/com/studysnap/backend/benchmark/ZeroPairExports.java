@@ -3,8 +3,10 @@ package com.studysnap.backend.benchmark;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -16,7 +18,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Key-free verification of a zero-pair class-A export (ENG-25c-1a, OD-14 requirement 9). The export wrote
+ * Key-free verification of a zero-pair class-A export (ENG-25c-1a, OD-14 requirement 9) and of a zero-pair class-B
+ * PRIMARY export (ENG-25c-2a), whose exclusions file is only ever hashed: its arms are key-side data, so the
+ * verifier re-renders the expected bytes from its own re-selection and compares digests. The export wrote
  * only its exclusions file; it has no arm key, packets, seal, lock or scores. Nothing here is trusted from
  * that file: the declaration is VERIFIED by re-running the exporter's own scope selection over the run's
  * receipts, delivered outputs and rechecks, the same receipts the pipeline reads to count U5. The file is
@@ -51,7 +55,8 @@ final class ZeroPairExports {
                 || declaration.expectedExclusionsSha256() == null)
             throw invalid("Incomplete zero-pair declaration");
         String id = declaration.exportId();
-        if (CLASS_B_PRIMARY.equals(id) || id.startsWith(CLASS_B_RESERVE_PREFIX)) throw invalid(NOT_SUPPORTED);
+        if (CLASS_B_PRIMARY.equals(id)) return verifyClassBPrimary(run, declaration, bundle, sealedExportIds);
+        if (id.startsWith(CLASS_B_RESERVE_PREFIX)) throw invalid(NOT_SUPPORTED);
         Matcher matcher = CLASS_A_ID.matcher(id);
         if (!matcher.matches()) throw invalid("Zero-pair export id is not a class-A export id");
         String left = matcher.group(1);
@@ -75,6 +80,82 @@ final class ZeroPairExports {
             requireNoSealedArtifacts(declaration.exclusionsFile());
             Verified verified = reselect(run, freeze, id, left, right, reference, nextReceipt, declaration, bundle);
             return verified;
+        } catch (IOException exception) {
+            throw new InvalidZeroPair("Zero-pair evidence cannot be read", exception);
+        }
+    }
+
+    /**
+     * A zero-pair class-B PRIMARY export wrote only its exclusions file. It is verified by re-running the exporter's
+     * own selection over the run's receipts: no fixture may be usable on both arms (a fixture usable on both arms
+     * that is not text makes the exporter, and so this selection, throw rather than exclude), the scope must be every
+     * frozen class-B primary case, and the re-rendered exclusions bytes must match the declared digest. The file is
+     * hashed, never parsed.
+     */
+    private static Verified verifyClassBPrimary(ResultsPipeline.FrbRunInput run, Declaration declaration,
+            FrbEvidenceBundle bundle, Set<String> sealedExportIds) {
+        try {
+            if (!IntegritySupport.digest(declaration.expectedExclusionsSha256())
+                    || !declaration.expectedExclusionsSha256().equals(
+                            FreezeRecord.sha256(declaration.exclusionsFile())))
+                throw invalid("Zero-pair exclusions hash differs from the declared digest");
+            FreezeRecord freeze = FreezeRecord.load(run.freeze());
+            if (freeze.placementCommitments() == null || !freeze.placementCommitments().containsKey(CLASS_B_PRIMARY))
+                throw invalid("Zero-pair export id is not committed in the freeze");
+            if (sealedExportIds.contains(CLASS_B_PRIMARY)) throw invalid("Zero-pair export id is also a sealed export");
+            requireNoSealedArtifacts(declaration.exclusionsFile());
+            Stage1Receipt nextReceipt = Stage1Receipt.read(run.candidate().receipt());
+            Stage1Receipt mini = Stage1Receipt.read(run.baselineMini().receipt());
+            Stage1Receipt paid = Stage1Receipt.read(run.baseline41().receipt());
+            String freezeSha256 = FreezeRecord.sha256(run.freeze());
+            if (!MINI.equals(mini.arm()) || !PAID.equals(paid.arm()) || MINI.equals(nextReceipt.arm())
+                    || PAID.equals(nextReceipt.arm()) || !freezeSha256.equals(mini.freezeSha256())
+                    || !freezeSha256.equals(paid.freezeSha256()) || !freezeSha256.equals(nextReceipt.freezeSha256()))
+                throw invalid("Zero-pair receipts differ from the run's freeze or arms");
+            Path manifest = run.manifests().get("classB.primary");
+            if (manifest == null) throw invalid("Zero-pair export lacks the class-B primary manifest");
+            ClassBBlindPacketExport.Selection selection;
+            try {
+                selection = ClassBBlindPacketExport.select(ClassBBlindPacketExport.indexSources(List.of(
+                        source(run.baselineMini(), mini), source(run.baseline41(), paid),
+                        source(run.candidate(), nextReceipt))),
+                        Map.of(MINI, ClassBScoreAggregator.Arm.BASELINE, PAID, ClassBScoreAggregator.Arm.BASELINE,
+                                nextReceipt.arm(), ClassBScoreAggregator.Arm.CANDIDATE), freeze, manifest);
+            } catch (RuntimeException exception) {
+                throw new InvalidZeroPair("Zero-pair re-selection refused: "
+                        + exception.getClass().getSimpleName(), exception);
+            }
+            if (!selection.paired().isEmpty())
+                throw invalid("Zero-pair export has a fixture with a usable output on both arms");
+            Set<String> scope = new TreeSet<>();
+            selection.fixtures().forEach(fixture -> scope.add(fixture.fixtureId()));
+            if (!scope.equals(selection.excludedArms().keySet()))
+                throw invalid("Zero-pair export does not exclude every frozen class-B primary case");
+            FrozenGateParameters parameters = FrozenGateParameters.load(run.parameters());
+            Set<String> frozenIds = new TreeSet<>();
+            for (var entry : ResultsPipeline.loadCases(run.manifests(), freeze).entrySet())
+                if (parameters.frbClassBWorkflows.contains(entry.getValue().workflow())) frozenIds.add(entry.getKey());
+            if (!frozenIds.equals(scope)) throw invalid("Zero-pair scope differs from the frozen class-B primary cases");
+            String rendered = FreezeRecord.sha256(ClassBBlindPacketExport.exclusionsBody(selection.excludedArms())
+                    .getBytes(StandardCharsets.UTF_8));
+            if (!rendered.equals(declaration.expectedExclusionsSha256()))
+                throw invalid("Zero-pair exclusions differ from the re-selected scope and arms");
+            AdjudicatedLoaded evidence = bundle.evidence();
+            Set<String> factCases = new HashSet<>();
+            for (String identity : evidence.byCaseArm().keySet())
+                factCases.add(identity.substring(0, Math.max(0, identity.indexOf(SEPARATOR))));
+            for (String caseId : scope) {
+                if (factCases.contains(caseId)) throw invalid("Zero-pair scope case has a scored fact");
+                if (!evidence.excludedCaseIds().contains(caseId))
+                    throw invalid("Zero-pair scope case is omitted from the bundle's excluded cases");
+                if (!PlacementSidecar.MISSING_ARM_OUTPUT.equals(evidence.excludedReasons().get(caseId)))
+                    throw invalid("Zero-pair scope case reason differs in the bundle");
+                if (!Objects.equals(evidence.requestedQuestionsByCaseId().get(caseId), 1))
+                    throw invalid("Zero-pair scope case width differs in the bundle");
+            }
+            SortedMap<String, String> reasons = new TreeMap<>();
+            scope.forEach(caseId -> reasons.put(caseId, PlacementSidecar.MISSING_ARM_OUTPUT));
+            return new Verified(CLASS_B_PRIMARY, new TreeSet<>(scope), reasons, declaration.expectedExclusionsSha256());
         } catch (IOException exception) {
             throw new InvalidZeroPair("Zero-pair evidence cannot be read", exception);
         }

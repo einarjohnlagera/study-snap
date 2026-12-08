@@ -102,7 +102,10 @@ final class ExportOperator {
                 called = true;
                 var result = ClassBBlindPacketExport.exportScoped(sources, labels,
                         packets, armKey, freezeFile, manifest, secret);
-                out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
+                if (result.export().manifest().isEmpty())
+                    out.println(step + " ZERO_PAIR excluded=" + result.excludedArmsByCaseId().size()
+                            + " exclusionsSha256=" + result.exclusionsSha256() + " " + ZERO_PAIR_NEXT);
+                else out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
                         + result.excludedArmsByCaseId().size() + " pairsByWorkflow="
                         + pairsByWorkflow(result.export()) + " exclusionsSha256="
                         + result.exclusionsSha256() + " " + NEXT);

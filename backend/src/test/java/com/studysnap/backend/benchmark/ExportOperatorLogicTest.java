@@ -447,7 +447,7 @@ class ExportOperatorLogicTest {
         assertThat(output).doesNotContain(MINI, PAID, LUNA);
     }
 
-    @Test void classBWholeWorkflowExcludedStillExportsAndNothingPairedRefuses() throws Exception {
+    @Test void classBWholeWorkflowExcludedStillExportsAndNothingPairedWritesOnlyTheExclusions() throws Exception {
         Fixture whole = classB(Map.of(LUNA, Map.of(ScopedClassBFixtureBuilder.ASK_A,
                 ScopedClassBFixtureBuilder.Spec.failed())));
         String output = run(whole.props());
@@ -457,8 +457,17 @@ class ExportOperatorLogicTest {
                 ScopedClassBFixtureBuilder.TIP_C, ScopedClassBFixtureBuilder.ASK_A))
             all.put(id, ScopedClassBFixtureBuilder.Spec.failed());
         Fixture none = classB(Map.of(LUNA, all));
-        refused("classB-nothing-paired", none, none.props(), CLASS_B, SCOPED, DO_NOT_REUSE);
-        assertNothingWritten(none);
+        // ENG-25c-2a: a class-B export in which no fixture is paired is no longer refused; it writes only the
+        // exclusions file and detached hash and prints ZERO_PAIR (never PASS).
+        String zero = run(none.props());
+        assertThat(zero).contains("class-b-primary ZERO_PAIR excluded=4 exclusionsSha256=").doesNotContain("PASS");
+        Path exclusions = none.key().resolveSibling(none.key().getFileName() + EXCLUSIONS);
+        assertThat(Files.isRegularFile(exclusions)).isTrue();
+        assertThat(Files.exists(IntegritySupport.detached(exclusions))).isTrue();
+        assertThat(Files.exists(none.key())).isFalse();
+        assertThat(Files.exists(PlacementSidecar.beside(none.key()))).isFalse();
+        assertThat(Files.exists(none.packets())).isFalse();
+        assertSafe(none, zero);
     }
 
     @Test void recheckedFailureUsesRepeatAndPairedCount() throws Exception {

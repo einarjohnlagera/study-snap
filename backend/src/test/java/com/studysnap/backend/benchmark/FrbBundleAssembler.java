@@ -55,6 +55,7 @@ final class FrbBundleAssembler {
     private static final String B_PRIMARY = "classB.primary";
     private static final String A_RESERVE = "classA.reserve";
     private static final String B_RESERVE = "classB.reserve";
+    private static final String B_PRIMARY_ID = "CLASS_B_PRIMARY";
     private static final String MANIFEST = "manifest.";
     private static final String SPOT_PLAN_MANIFEST = "classA.spotCheckPlan";
     private static final String ZERO_PAIR_DECLARATIONS_DIFFER = "Zero-pair declarations differ from assembled parts";
@@ -166,6 +167,17 @@ final class FrbBundleAssembler {
                 || classB.classBWorkflowNames() == null || classB.primary() == null
                 || classB.reserveParts() == null || classB.reserveParts().stream().anyMatch(item -> item == null))
             throw new InvalidFrbBundle("Complete assembly parts and sources required");
+        boolean zeroClassB = classBSources.zeroPairOrNull() != null;
+        if ((classB.decision() == null) != zeroClassB || classB.decisions() == null
+                || zeroClassB && !classB.reserveParts().isEmpty())
+            throw new InvalidFrbBundle("Class-B decisions differ from the zero-pair declaration");
+        Map<String, Boolean> drawnByWorkflow = new LinkedHashMap<>();
+        for (ReserveDecisionRecord.WorkflowDecision decision : classB.decisions())
+            if (decision == null || drawnByWorkflow.put(decision.workflow(), decision.reserveDrawn()) != null)
+                throw new InvalidFrbBundle("Class-B decisions are incomplete or duplicated");
+        if (zeroClassB && !classB.decisions().equals(
+                ReserveDecisionRecord.zeroPairDecisions(classB.classBWorkflowNames())))
+            throw new InvalidFrbBundle("Zero-pair class-B decisions differ from the recomputed ones");
         try {
             ClassASources first = classASources.getFirst();
             if (first.freezeFile() == null || first.parametersFile() == null || first.manifests() == null)
@@ -251,7 +263,7 @@ final class FrbBundleAssembler {
             if (!workflows.equals(expectedAWorkflows) || !findings.keySet().equals(expectedAWorkflows))
                 throw new InvalidFrbBundle("Class-A workflows lack complete findings");
             FrbEvidenceBundle bundle = FrbEvidenceBundle.assemble(facts, classB.primary(), classB.reserveParts(),
-                    allA, allB, classB.decision(), classB.classBWorkflowNames());
+                    allA, allB, drawnByWorkflow, classB.classBWorkflowNames());
             return new Assembled(bundle, outcomes, findings,
                     new BoundAssemblies(ordered, pScoresByExportId), classB, digests, orderedZero);
         } catch (IOException | ResultsPipeline.InvalidInput | FreezeRecord.InvalidFreeze
@@ -318,7 +330,8 @@ final class FrbBundleAssembler {
             boolean export = A_PLAN.equals(base) || A_EXPORT.contains(base) || base.matches("classA\\.lock\\.finding\\.[0-9]+");
             boolean zeroPair = classA && exportId != null
                     && base.equals(ClassAEvidenceAssembler.zeroPairExclusionsRole(exportId));
-            boolean onlyB = B_ONLY.contains(base) || base.matches("primary\\.finding\\.[0-9]+")
+            boolean zeroPairB = !classA && base.equals(ClassAEvidenceAssembler.zeroPairExclusionsRole(B_PRIMARY_ID));
+            boolean onlyB = zeroPairB || B_ONLY.contains(base) || base.matches("primary\\.finding\\.[0-9]+")
                     || base.matches("reserve\\.[A-Z][A-Z0-9_]*\\.(packets|scores|exclusions)");
             if (!(common || classA && (equalA || export || zeroPair) || !classA && onlyB))
                 throw new InvalidFrbBundle(UNCLASSIFIED_ROLE_MESSAGE + role);
@@ -340,20 +353,32 @@ final class FrbBundleAssembler {
             if (run.manifests() == null) throw new InvalidFrbBundle("Run manifests required");
             for (String role : List.of(A_PRIMARY, B_PRIMARY, B_RESERVE))
                 hash(assembled, MANIFEST + role, run.manifests().get(role));
-            hash(assembled, RESERVE_RECORD_ROLE, frb.reserveRecordFile());
-            ResultsPipeline.ReserveVerification verification = frb.verification();
-            if (verification == null || !assembled.classB().classBWorkflowNames().equals(verification.workflowNames()))
-                throw new InvalidFrbBundle("Verification workflows differ");
-            directory(assembled, PRIMARY_PACKETS_ROLE, verification.packetDirectory());
-            hash(assembled, PRIMARY_SCORES_ROLE, verification.scoresFile());
-            hash(assembled, PRIMARY_SEAL_ROLE, verification.sealFile());
-            hash(assembled, PRIMARY_LOCK_ROLE, verification.primaryLockFile());
+            if (zeroClassB(assembled)) {
+                // A zero-pair class-B part has no record, packets, scores, seal or lock to bind: the record and the
+                // verification must be absent, and its declaration is bound in bindZeroPairs.
+                if (frb.reserveRecordFile() != null || frb.verification() != null)
+                    throw new InvalidFrbBundle("A zero-pair class-B part has no record or verification to bind");
+            } else {
+                hash(assembled, RESERVE_RECORD_ROLE, frb.reserveRecordFile());
+                ResultsPipeline.ReserveVerification verification = frb.verification();
+                if (verification == null
+                        || !assembled.classB().classBWorkflowNames().equals(verification.workflowNames()))
+                    throw new InvalidFrbBundle("Verification workflows differ");
+                directory(assembled, PRIMARY_PACKETS_ROLE, verification.packetDirectory());
+                hash(assembled, PRIMARY_SCORES_ROLE, verification.scoresFile());
+                hash(assembled, PRIMARY_SEAL_ROLE, verification.sealFile());
+                hash(assembled, PRIMARY_LOCK_ROLE, verification.primaryLockFile());
+            }
             bindPrimaries(assembled, frb.provenance());
             bindReserves(assembled, frb.provenance());
             bindZeroPairs(assembled, run, frb.provenance());
         } catch (IOException exception) {
             throw new InvalidFrbBundle("Cannot hash FRB binding input", exception);
         }
+    }
+
+    private static boolean zeroClassB(Assembled assembled) {
+        return assembled.classB().decision() == null;
     }
 
     private static void hash(Assembled assembled, String role, Path path) throws IOException {
@@ -419,7 +444,7 @@ final class FrbBundleAssembler {
                 } else hash(assembled, role + CLASS_A_EXCLUSIONS_ROLE, export.exclusionsFileOrNull());
             }
         }
-        if (found.size() != assembled.classAAssemblies().size() + 1)
+        if (found.size() != assembled.classAAssemblies().size() + (zeroClassB(assembled) ? 0 : 1))
             throw new InvalidFrbBundle("Missing assembled primary export");
     }
 
@@ -442,7 +467,17 @@ final class FrbBundleAssembler {
         for (ZeroPairAssembly zero : assembled.zeroPairs())
             if (built.putIfAbsent(zero.declaration().exportId(), zero.declaration()) != null)
                 throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
-        if (!declared.keySet().equals(built.keySet())) throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+        Set<String> expectedIds = new HashSet<>(built.keySet());
+        if (zeroClassB(assembled)) {
+            expectedIds.add(B_PRIMARY_ID);
+            ZeroPairExports.Declaration have = declared.get(B_PRIMARY_ID);
+            String role = ClassAEvidenceAssembler.zeroPairExclusionsRole(B_PRIMARY_ID);
+            if (have == null || have.exclusionsFile() == null
+                    || !Objects.equals(have.expectedExclusionsSha256(), assembled.digests().get(role)))
+                throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+            hash(assembled, role, have.exclusionsFile());
+        }
+        if (!declared.keySet().equals(expectedIds)) throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
         for (var entry : built.entrySet()) {
             ZeroPairExports.Declaration want = entry.getValue();
             ZeroPairExports.Declaration have = declared.get(entry.getKey());
@@ -469,9 +504,8 @@ final class FrbBundleAssembler {
             throws IOException {
         if (provenance.reserves() == null) throw new InvalidFrbBundle("Reserve provenance required");
         Set<String> drawn = new HashSet<>();
-        assembled.classB().decision().reserveDrawnByWorkflow().forEach((workflow, value) -> {
-            if (Boolean.TRUE.equals(value)) drawn.add(workflow);
-        });
+        for (ReserveDecisionRecord.WorkflowDecision decision : assembled.classB().decisions())
+            if (decision.reserveDrawn()) drawn.add(decision.workflow());
         Set<String> supplied = new HashSet<>();
         assembled.classB().reserveParts().forEach(part -> supplied.add(part.workflow()));
         if (!supplied.equals(drawn))

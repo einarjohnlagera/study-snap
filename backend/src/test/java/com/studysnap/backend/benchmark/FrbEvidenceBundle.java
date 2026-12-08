@@ -28,11 +28,20 @@ record FrbEvidenceBundle(AdjudicatedLoaded evidence,
             AdjudicatedLoaded classBPrimary, List<ReservePart> classBReserveParts,
             Set<String> allFrozenClassACaseIds, Set<String> allFrozenClassBPrimaryCaseIds,
             ReserveDecisionRecord verifiedRecord, Set<String> classBWorkflowNames) {
+        if (verifiedRecord == null) throw new InvalidEvidence("Complete FRB bundle inputs required");
+        return assemble(classAParts, classBPrimary, classBReserveParts, allFrozenClassACaseIds,
+                allFrozenClassBPrimaryCaseIds, verifiedRecord.reserveDrawnByWorkflow(), classBWorkflowNames);
+    }
+
+    /** The drawn flags come from verified decisions, which for a zero-pair class-B primary are not a record. */
+    static FrbEvidenceBundle assemble(List<AdjudicatedLoaded> classAParts,
+            AdjudicatedLoaded classBPrimary, List<ReservePart> classBReserveParts,
+            Set<String> allFrozenClassACaseIds, Set<String> allFrozenClassBPrimaryCaseIds,
+            Map<String, Boolean> decisions, Set<String> classBWorkflowNames) {
         if (classAParts == null || classBPrimary == null || classBReserveParts == null
                 || allFrozenClassACaseIds == null || allFrozenClassBPrimaryCaseIds == null
-                || verifiedRecord == null || classBWorkflowNames == null)
+                || decisions == null || classBWorkflowNames == null)
             throw new InvalidEvidence("Complete FRB bundle inputs required");
-        Map<String, Boolean> decisions = verifiedRecord.reserveDrawnByWorkflow();
         if (!decisions.keySet().equals(classBWorkflowNames))
             throw new InvalidEvidence("Reserve decision workflows differ from frozen class-B workflows");
         AdjudicatedLoaded classA = AdjudicatedLoaded.merge(classAParts, allFrozenClassACaseIds);
