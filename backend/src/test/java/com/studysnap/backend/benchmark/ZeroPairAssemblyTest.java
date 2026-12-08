@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * (itself copied from RouteClassificationInputsTest and FrbBundleAssemblerTest): it starts from
  * ZeroPairFixtures.build, adds the frozen spot-check plan to the freeze and the run, re-stamps every receipt
  * against the new freeze, then runs the real scoped zero-pair exporter and a sealed export for the other
- * class-A workflow. An all-zero-pair run (empty class-A exports) is ENG-25c-2b and is refused here.
+ * class-A workflow. An all-zero-pair run (empty class-A exports) is exercised by the WholeRunZeroPair tests (ENG-25c-2b).
  */
 class ZeroPairAssemblyTest {
     private static final String ROUTE = "INTERACTIVE_QUIZ";
@@ -493,9 +493,17 @@ class ZeroPairAssemblyTest {
                 .isInstanceOf(InvalidFrbBundle.class).hasMessageStartingWith("Zero-pair findings differ");
     }
 
-    @Test void sourcesRefuseEmptySealedExportsEvenWithAZeroPairAndNullZeroPairs() throws Exception {
+    @Test void sourcesAcceptEmptySealedExportsOnlyWithAZeroPairAndRefuseNullZeroPairs() throws Exception {
         Combined c = combined();
-        assertThatThrownBy(() -> new FrbBundleAssembler.Sources(List.of(), c.b(), List.of(c.zero())))
+        // ENG-25c-2b: empty sealed exports construct when a zero-pair source is present; the assembler (not the
+        // sources) then refuses a part set that leaves the sealed workflow without findings.
+        var classB = c.b();
+        var zeroOnly = new FrbBundleAssembler.Sources(List.of(), classB, List.of(c.zero()));
+        List<ClassASources> noSealed = List.of();
+        List<ZeroPairSources> noZero = List.of();
+        assertThatThrownBy(() -> FrbBundleAssembler.assemble(zeroOnly))
+                .isInstanceOf(InvalidFrbBundle.class).hasMessage(LACK_FINDINGS);
+        assertThatThrownBy(() -> new FrbBundleAssembler.Sources(noSealed, classB, noZero))
                 .isInstanceOf(InvalidFrbBundle.class).hasMessage("Complete class-A exports and class-B sources required");
         assertThatThrownBy(() -> new FrbBundleAssembler.Sources(List.of(c.aSources()), c.b(), null))
                 .isInstanceOf(InvalidFrbBundle.class).hasMessage("Zero-pair sources must not contain null");

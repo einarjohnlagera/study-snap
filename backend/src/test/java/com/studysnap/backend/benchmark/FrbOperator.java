@@ -76,6 +76,8 @@ final class FrbOperator {
      * verification: its bundle and its route classifications are ignored and replaced by the flow.
      * costLedgers may be null (no ledger-backed cost evidence). costApproval is an optional
      * switch-time report reference; it changes only the switch check, not written classification.
+     * A keyless run (FrbProvenance.keyless) has no access log, hence no anchor note (AnchorNoteOperator needs 1 to
+     * 5 bindings), and no ledger: only then may the notes, the ledgers and the fresh heads all be empty.
      */
     record Sources(FrbBundleAssembler.Sources bundleSources, ResultsPipeline.FrbRunInput run,
             ResultsPipeline.FrbInput frb, Map<Path, String> notedAnchorTextByAccessLog,
@@ -98,8 +100,11 @@ final class FrbOperator {
                     || ledgers == null || freshNotedHeadsByLockSha256 == null || owner == null
                     || run.report() == null)
                 throw new InvalidOperatorInputs("Every operator source except the cost ledgers is required");
-            if (notedAnchorTextByAccessLog.isEmpty())
+            boolean keyless = FrbProvenance.keyless(frb.provenance());
+            if (notedAnchorTextByAccessLog.isEmpty() && !keyless)
                 throw new InvalidOperatorInputs("At least one noted anchor text is required");
+            if (ledgers.ledgersByLockSha256().isEmpty() && !keyless)
+                throw new InvalidOperatorInputs("Route ledgers are required when any lock exists");
             if (notedAnchorTextByAccessLog.keySet().stream().anyMatch(Objects::isNull)
                     || notedAnchorTextByAccessLog.values().stream().anyMatch(Objects::isNull)
                     || freshNotedHeadsByLockSha256.keySet().stream().anyMatch(Objects::isNull)
