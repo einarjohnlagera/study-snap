@@ -72,8 +72,9 @@ final class FrbBundleAssembler {
     private FrbBundleAssembler() {}
 
     /**
-     * classAExports must stay non-empty even when zeroPairs is non-empty: a run in which every class-A export is
-     * zero-pair is ENG-25c-2b, not this assembler.
+     * classAExports may be empty only when zeroPairs is non-empty (ENG-25c-2b): a run in which every class-A export
+     * is zero-pair has no sealed class-A part. With both empty there is no class-A evidence at all and the sources
+     * are refused. Whether the parts cover every class-A workflow is checked by assemble, not here.
      */
     record Sources(List<ClassASources> classAExports, ClassBSources classB, List<ZeroPairSources> zeroPairs) {
         Sources(List<ClassASources> classAExports, ClassBSources classB) {
@@ -81,8 +82,8 @@ final class FrbBundleAssembler {
         }
 
         Sources {
-            if (classAExports == null || classAExports.isEmpty() || classAExports.stream().anyMatch(item -> item == null)
-                    || classB == null)
+            if (classAExports == null || classAExports.stream().anyMatch(item -> item == null)
+                    || classB == null || classAExports.isEmpty() && (zeroPairs == null || zeroPairs.isEmpty()))
                 throw new InvalidFrbBundle("Complete class-A exports and class-B sources required");
             if (zeroPairs == null || zeroPairs.stream().anyMatch(item -> item == null))
                 throw new InvalidFrbBundle("Zero-pair sources must not contain null");
@@ -138,7 +139,7 @@ final class FrbBundleAssembler {
         List<ZeroPairAssembly> zeroPairs = new ArrayList<>();
         for (ZeroPairSources source : sources.zeroPairs()) zeroPairs.add(ClassAEvidenceAssembler.assembleZeroPair(source));
         ClassBAssembly classB = ClassBEvidenceAssembler.assemble(sources.classB());
-        return assembleParts(parts, sources.classAExports(), zeroPairs, classB, sources.classB());
+        return assembleParts(parts, sources.classAExports(), zeroPairs, sources.zeroPairs(), classB, sources.classB());
     }
 
     /**
@@ -153,11 +154,24 @@ final class FrbBundleAssembler {
     /** Test-only seam with the zero-pair parts a caller produced; assemble supplies only parts it just built. */
     static Assembled assembleParts(List<ClassAAssembly> classA, List<ClassASources> classASources,
             List<ZeroPairAssembly> zeroPairs, ClassBAssembly classB, ClassBSources classBSources) {
+        return assembleParts(classA, classASources, zeroPairs, List.of(), classB, classBSources);
+    }
+
+    /**
+     * Test-only seam with the zero-pair parts and their sources. With no sealed class-A part the frozen files and
+     * manifests are read from the zero-pair source with the smallest export id, and every zero-pair source's
+     * frozen files must still hash to the digests merged from the assembled parts.
+     */
+    static Assembled assembleParts(List<ClassAAssembly> classA, List<ClassASources> classASources,
+            List<ZeroPairAssembly> zeroPairs, List<ZeroPairSources> zeroPairSources, ClassBAssembly classB,
+            ClassBSources classBSources) {
         if (zeroPairs == null || zeroPairs.stream().anyMatch(item -> item == null || item.facts() == null
                 || item.digests() == null || item.findings() == null || item.declaration() == null
                 || item.workflows() == null))
             throw new InvalidFrbBundle("Complete zero-pair parts required");
-        if (classA == null || classASources == null || classA.isEmpty() || classA.size() != classASources.size()
+        if (classA == null || classASources == null || zeroPairSources == null
+                || classA.isEmpty() && zeroPairs.isEmpty() || classA.size() != classASources.size()
+                || zeroPairSources.stream().anyMatch(item -> item == null)
                 || classA.stream().anyMatch(item -> item == null) || classASources.stream().anyMatch(item -> item == null)
                 || classA.stream().anyMatch(item -> item.facts() == null || item.digests() == null
                         || item.expansionObligations() == null)
@@ -179,12 +193,27 @@ final class FrbBundleAssembler {
                 ReserveDecisionRecord.zeroPairDecisions(classB.classBWorkflowNames())))
             throw new InvalidFrbBundle("Zero-pair class-B decisions differ from the recomputed ones");
         try {
-            ClassASources first = classASources.getFirst();
-            if (first.freezeFile() == null || first.parametersFile() == null || first.manifests() == null)
+            Path freezeFile;
+            Path parametersFile;
+            Map<String, Path> firstManifests;
+            if (!classASources.isEmpty()) {
+                ClassASources first = classASources.getFirst();
+                freezeFile = first.freezeFile();
+                parametersFile = first.parametersFile();
+                firstManifests = first.manifests();
+            } else {
+                requireZeroPairSourcesMatch(zeroPairs, zeroPairSources);
+                ZeroPairSources first = zeroPairSources.stream().min(java.util.Comparator.comparing(
+                        item -> item.declaration().exportId())).orElseThrow();
+                freezeFile = first.freezeFile();
+                parametersFile = first.parametersFile();
+                firstManifests = first.manifests();
+            }
+            if (freezeFile == null || parametersFile == null || firstManifests == null)
                 throw new InvalidFrbBundle("Complete frozen class-A sources required");
-            FreezeRecord freeze = FreezeRecord.load(first.freezeFile());
-            FrozenGateParameters parameters = FrozenGateParameters.load(first.parametersFile());
-            Map<String, Path> manifests = new HashMap<>(first.manifests());
+            FreezeRecord freeze = FreezeRecord.load(freezeFile);
+            FrozenGateParameters parameters = FrozenGateParameters.load(parametersFile);
+            Map<String, Path> manifests = new HashMap<>(firstManifests);
             if (classBSources.manifests() == null) throw new InvalidFrbBundle("Class-B manifests required");
             for (String role : List.of(B_PRIMARY, B_RESERVE)) manifests.put(role, classBSources.manifests().get(role));
             for (String role : List.of(A_PRIMARY, A_RESERVE, B_PRIMARY, B_RESERVE))
@@ -262,6 +291,16 @@ final class FrbBundleAssembler {
             }
             if (!workflows.equals(expectedAWorkflows) || !findings.keySet().equals(expectedAWorkflows))
                 throw new InvalidFrbBundle("Class-A workflows lack complete findings");
+            if (classASources.isEmpty()) {
+                // The frozen files were read from a source, not from a digested assembly path: they must be the
+                // very bytes every assembled zero-pair part digested.
+                for (ZeroPairSources zero : zeroPairSources) {
+                    if (zero.freezeFile() == null || zero.parametersFile() == null
+                            || !FreezeRecord.sha256(zero.freezeFile()).equals(digests.get(FREEZE_ROLE))
+                            || !FreezeRecord.sha256(zero.parametersFile()).equals(digests.get(PARAMETERS_ROLE)))
+                        throw new InvalidFrbBundle("Frozen source differs from the assembled digest");
+                }
+            }
             FrbEvidenceBundle bundle = FrbEvidenceBundle.assemble(facts, classB.primary(), classB.reserveParts(),
                     allA, allB, drawnByWorkflow, classB.classBWorkflowNames());
             return new Assembled(bundle, outcomes, findings,
@@ -270,6 +309,18 @@ final class FrbBundleAssembler {
                 | FrozenGateParameters.InvalidParameters exception) {
             throw new InvalidFrbBundle("Cannot read frozen FRB manifests", exception);
         }
+    }
+
+    private static void requireZeroPairSourcesMatch(List<ZeroPairAssembly> zeroPairs,
+            List<ZeroPairSources> zeroPairSources) {
+        Set<ZeroPairExports.Declaration> built = new HashSet<>();
+        zeroPairs.forEach(item -> built.add(item.declaration()));
+        Set<ZeroPairExports.Declaration> given = new HashSet<>();
+        zeroPairSources.forEach(item -> given.add(item.declaration()));
+        if (built.size() != zeroPairs.size() || given.size() != zeroPairSources.size() || !built.equals(given)
+                || zeroPairSources.stream().anyMatch(item -> item.declaration() == null
+                        || item.declaration().exportId() == null))
+            throw new InvalidFrbBundle("Zero-pair sources differ from assembled parts");
     }
 
     private static String exportId(ClassAAssembly part) {

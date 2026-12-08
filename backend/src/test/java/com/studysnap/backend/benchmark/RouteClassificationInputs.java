@@ -70,11 +70,16 @@ final class RouteClassificationInputs {
         }
     }
 
-    /** The whole composition's ledgers, identical for every route, keyed by provenance lock hash. */
+    /**
+     * The whole composition's ledgers, identical for every route, keyed by provenance lock hash. Two EQUAL EMPTY
+     * maps are permitted (a whole run has no lock); completeness is bound by requireCompleteLockSet against the
+     * provenance locks, which is the binding guard, and FrbOperator.Sources refuses empty ledgers unless the
+     * provenance is keyless.
+     */
     record RouteLedgers(Map<String, FindingsLedger> ledgersByLockSha256,
             Map<String, FindingsLedger.ExternalHeads> notedHeadsByLockSha256) {
         RouteLedgers {
-            if (ledgersByLockSha256 == null || notedHeadsByLockSha256 == null || ledgersByLockSha256.isEmpty()
+            if (ledgersByLockSha256 == null || notedHeadsByLockSha256 == null
                     || !ledgersByLockSha256.keySet().equals(notedHeadsByLockSha256.keySet())
                     || ledgersByLockSha256.values().stream().anyMatch(Objects::isNull)
                     || notedHeadsByLockSha256.values().stream().anyMatch(Objects::isNull))

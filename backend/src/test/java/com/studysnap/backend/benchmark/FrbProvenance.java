@@ -22,7 +22,8 @@ import java.util.Set;
 final class FrbProvenance {
     /**
      * {@code record} is null only for a verified zero-pair class-B primary, where {@code decisions} are the recomputed
-     * zero-pair decisions; otherwise {@code decisions} are the record's.
+     * zero-pair decisions; otherwise {@code decisions} are the record's. {@code minimumPrimaryOpen} is null only for a
+     * verified whole run (no primary export at all: every export is a verified zero-pair declaration).
      */
     record Verified(ReserveDecisionRecord record, Instant minimumPrimaryOpen,
                     Map<String, String> hashes, List<ZeroPairExports.Verified> zeroPairs,
@@ -37,6 +38,18 @@ final class FrbProvenance {
     }
     private static final String CLASS_B_PRIMARY = "CLASS_B_PRIMARY";
     private FrbProvenance() {}
+
+    /**
+     * Keyless provenance: no primary export, no reserve export and a zero-pair class-B primary declaration, so
+     * no key was opened and no lock exists. Null-safe; this is only the shape test, the declarations are
+     * verified by verify. A keyless run has no access log (so no anchor note) and no ledger.
+     */
+    static boolean keyless(ResultsPipeline.ProvenanceLogs logs) {
+        return logs != null && logs.primaries() != null && logs.primaries().isEmpty()
+                && logs.reserves() != null && logs.reserves().isEmpty()
+                && logs.zeroPairs() != null && logs.zeroPairs().stream().anyMatch(item -> item != null
+                        && CLASS_B_PRIMARY.equals(item.exportId()));
+    }
 
     static Verified verify(ResultsPipeline.FrbRunInput run, ResultsPipeline.FrbInput frb) {
         try {
@@ -56,7 +69,7 @@ final class FrbProvenance {
         if (run == null || frb == null || frb.bundle() == null
                 || !zeroClassB && (frb.reserveRecordFile() == null || frb.verification() == null)
                 || frb.provenance() == null
-                || frb.provenance().primaries() == null || frb.provenance().primaries().isEmpty()
+                || frb.provenance().primaries() == null || !zeroClassB && frb.provenance().primaries().isEmpty()
                 || frb.provenance().reserves() == null || run.reserves() == null)
             throw invalid("Missing FRB provenance input");
         verifyPlacement(run, frb.provenance());
@@ -168,8 +181,19 @@ final class FrbProvenance {
             // the decision-before-first-open ordering are skipped. That relaxes no custody: the zero-pair
             // decisions are fixed by the receipts and recomputed here, so there is no decision to commit early.
             zeroPairs = verifyZeroPairs(run, frb.bundle(), logs.zeroPairs(), seals.values(), hashes);
-            if (zeroPairs.stream().noneMatch(item -> CLASS_B_PRIMARY.equals(item.exportId())) || minimum == null)
+            if (zeroPairs.stream().noneMatch(item -> CLASS_B_PRIMARY.equals(item.exportId())))
                 throw invalid("Zero-pair class-B declaration or primary key opening absent");
+            if (logs.primaries().isEmpty()) {
+                // A whole run: no key was opened, so there is no opening to order. The verified declarations must
+                // then cover EVERY frozen primary case, or a sealed export would be unaccounted for.
+                Set<String> covered = new HashSet<>();
+                zeroPairs.forEach(item -> covered.addAll(item.scopeIds()));
+                Set<String> frozen = ResultsPipeline.loadCases(run.manifests(), FreezeRecord.load(run.freeze()))
+                        .keySet();
+                if (!covered.equals(frozen))
+                    throw invalid("Empty primary exports require zero-pair declarations covering every frozen "
+                            + "primary case");
+            } else if (minimum == null) throw invalid("Zero-pair class-B declaration or primary key opening absent");
         } else {
             if (!classBLockSupplied) throw invalid("Class-B PRIMARY lock absent from primary exports");
             if (minimum == null || !IntegritySupport.utc(record.createdAtUtc()).isBefore(minimum))

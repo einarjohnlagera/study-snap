@@ -1242,8 +1242,9 @@ class RouteClassificationInputsTest {
         Map<String, FindingsLedger.ExternalHeads> noHeads = Map.of();
         assertThatThrownBy(() -> new RouteClassificationInputs.RouteLedgers(ledgers, fewerHeads))
                 .isInstanceOf(RouteClassificationInputs.InvalidRouteInputs.class);
-        assertThatThrownBy(() -> new RouteClassificationInputs.RouteLedgers(empty, noHeads))
-                .isInstanceOf(RouteClassificationInputs.InvalidRouteInputs.class);
+        // ENG-25c-2b: two EQUAL EMPTY maps are now permitted (a whole run has no ledger); completeness is
+        // bound by requireCompleteLockSet against the provenance locks, not by this constructor.
+        assertThat(new RouteClassificationInputs.RouteLedgers(empty, noHeads).ledgersByLockSha256()).isEmpty();
         assertThatThrownBy(() -> new RouteClassificationInputs.RouteLedgers(null, noHeads))
                 .isInstanceOf(RouteClassificationInputs.InvalidRouteInputs.class);
         Set<String> none = Set.of();
