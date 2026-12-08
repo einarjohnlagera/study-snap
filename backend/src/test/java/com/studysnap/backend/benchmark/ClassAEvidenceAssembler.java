@@ -52,6 +52,15 @@ final class ClassAEvidenceAssembler {
     private static final String F_CASE_ID = "caseId";
     private static final String F_SUBGROUP = "subgroup";
     private static final String F_QUESTION_COUNT = "requestedQuestionCount";
+    private static final String ZERO_PAIR_ROLE_PREFIX = "zeroPair[";
+    private static final String ZERO_PAIR_EXCLUSIONS_SUFFIX = "].exclusions";
+    private static final String ZERO_PAIR_CLASS_B_PRIMARY = "CLASS_B_PRIMARY";
+    private static final String ZERO_PAIR_CLASS_B_RESERVE_PREFIX = "CLASS_B_RESERVE:";
+    private static final java.util.regex.Pattern ZERO_PAIR_ID =
+            java.util.regex.Pattern.compile("CLASS_A:([A-Z0-9_]+)-([A-Z0-9_]+)");
+    static final String ZERO_PAIR_FINDING_REASON =
+            "Zero-pair class-A export: no pair was scored, so no expansion outcome exists";
+    private static final String ZERO_PAIR_PLANNING_NOTE = "no pair scored; planning figure not applicable";
     private static final ObjectMapper PLAN_JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -194,6 +203,98 @@ final class ClassAEvidenceAssembler {
         }
     }
 
+    /**
+     * Key-free assembly of a declared zero-pair class-A export (ENG-25c-1b). No arm key, seal, lock or score
+     * file exists for it: the facts are empty, every frozen scope case is excluded with the file's reason, and
+     * each scope workflow gets an UNSUPPLIED expansion finding. The scope is derived from the pinned manifest
+     * and the freeze's reference-arm mapping, never from the exclusions file; the file must equal it.
+     */
+    static ZeroPairAssembly assembleZeroPair(ZeroPairSources sources) {
+        if (sources == null || sources.freezeFile() == null || sources.parametersFile() == null
+                || sources.mappingFile() == null || sources.manifests() == null || sources.declaration() == null
+                || sources.declaration().exportId() == null || sources.declaration().exclusionsFile() == null
+                || sources.declaration().expectedExclusionsSha256() == null)
+            throw new InvalidClassAAssembly("Complete zero-pair sources required");
+        ZeroPairExports.Declaration declaration = sources.declaration();
+        String id = declaration.exportId();
+        String reference = zeroPairReference(id);
+        SourceDigests.Builder digests = new SourceDigests.Builder(ClassAEvidenceAssembler::packetName,
+                InvalidClassAAssembly::new);
+        try {
+            FreezeRecord freeze = digests.file(ROLE_FREEZE, sources.freezeFile(),
+                    () -> FreezeRecord.load(sources.freezeFile()));
+            FrozenGateParameters parameters = digests.file(ROLE_PARAMETERS, sources.parametersFile(),
+                    () -> FrozenGateParameters.load(sources.parametersFile()));
+            EvidenceMapping mapping = digests.file(ROLE_MAPPING, sources.mappingFile(),
+                    () -> EvidenceMapping.load(sources.mappingFile()));
+            if (!parameters.frbEnabled || !parameters.sha256.equals(freeze.parametersSha256())
+                    || !mapping.sha256.equals(freeze.evidenceMappingSha256()))
+                throw new InvalidClassAAssembly("Frozen parameters or mapping differ");
+            if (freeze.placementCommitments() == null || !freeze.placementCommitments().containsKey(id))
+                throw new InvalidClassAAssembly("Zero-pair export id is not committed in the freeze");
+            if (freeze.arms().get(PAID) == null || freeze.arms().get(MINI) == null)
+                throw new InvalidClassAAssembly("Freeze lacks a reference arm");
+            Path manifestFile = pinned(sources.manifests(), freeze, PRIMARY);
+            Map<String, FrozenRow> all = digests.file(MANIFEST_ROLE_PREFIX + PRIMARY, manifestFile,
+                    () -> manifest(manifestFile));
+            Path planFile = pinned(sources.manifests(), freeze, PLAN);
+            digests.file(MANIFEST_ROLE_PREFIX + PLAN, planFile, () -> spotPlan(planFile));
+            Map<String, Integer> widths = new LinkedHashMap<>();
+            Set<String> workflows = new java.util.TreeSet<>();
+            all.forEach((caseId, row) -> {
+                String mapped = freeze.arms().get(PAID).workflows().contains(row.workflow()) ? PAID : MINI;
+                if (mapped.equals(reference)) {
+                    widths.put(caseId, row.width());
+                    workflows.add(row.workflow());
+                }
+            });
+            if (widths.isEmpty()) throw new InvalidClassAAssembly("Zero-pair export has no frozen scope");
+            String role = zeroPairExclusionsRole(id);
+            Map<String, String> reasons = digests.file(role, declaration.exclusionsFile(),
+                    () -> AdjudicatedConverter.exclusions(declaration.exclusionsFile(),
+                            declaration.expectedExclusionsSha256()));
+            if (!reasons.keySet().equals(widths.keySet()))
+                throw new InvalidClassAAssembly("Zero-pair exclusions differ from the frozen reference-arm scope");
+            digests.file(ROLE_FREEZE, sources.freezeFile(), () -> null);
+            digests.file(ROLE_PARAMETERS, sources.parametersFile(), () -> null);
+            digests.file(ROLE_MAPPING, sources.mappingFile(), () -> null);
+            digests.file(MANIFEST_ROLE_PREFIX + PRIMARY, manifestFile, () -> null);
+            digests.file(MANIFEST_ROLE_PREFIX + PLAN, planFile, () -> null);
+            digests.file(role, declaration.exclusionsFile(), () -> null);
+            pinned(sources.manifests(), freeze, PRIMARY);
+            pinned(sources.manifests(), freeze, PLAN);
+            AdjudicatedLoaded facts = new AdjudicatedLoaded(Map.of(), widths.keySet(), widths, reasons);
+            Map<String, ExpansionOutcomes.Finding> findings = new LinkedHashMap<>();
+            for (String workflow : workflows) findings.put(workflow, unsuppliedFinding(workflow));
+            return new ZeroPairAssembly(facts, digests.build(), findings, declaration, Set.copyOf(workflows));
+        } catch (IOException exception) {
+            throw new InvalidClassAAssembly("Cannot read zero-pair assembly source", exception);
+        }
+    }
+
+    static String zeroPairExclusionsRole(String exportId) {
+        return ZERO_PAIR_ROLE_PREFIX + exportId + ZERO_PAIR_EXCLUSIONS_SUFFIX;
+    }
+
+    private static ExpansionOutcomes.Finding unsuppliedFinding(String workflow) {
+        return new ExpansionOutcomes.Finding(workflow, null, false, ZERO_PAIR_FINDING_REASON, null, false,
+                Set.of(), List.of(), List.of(), List.of(), 0, 0, ExpansionDecision.PREREGISTERED_EXPANSION_CAP_MINUTES,
+                false, false, false, null, ZERO_PAIR_PLANNING_NOTE);
+    }
+
+    private static String zeroPairReference(String id) {
+        if (ZERO_PAIR_CLASS_B_PRIMARY.equals(id) || id != null && id.startsWith(ZERO_PAIR_CLASS_B_RESERVE_PREFIX))
+            throw new InvalidClassAAssembly(ZeroPairExports.NOT_SUPPORTED);
+        java.util.regex.Matcher matcher = id == null ? null : ZERO_PAIR_ID.matcher(id);
+        if (matcher == null || !matcher.matches())
+            throw new InvalidClassAAssembly("Zero-pair export id is not a class-A export id");
+        boolean leftReference = PAID.equals(matcher.group(1)) || MINI.equals(matcher.group(1));
+        boolean rightReference = PAID.equals(matcher.group(2)) || MINI.equals(matcher.group(2));
+        if (leftReference == rightReference)
+            throw new InvalidClassAAssembly("Zero-pair export id must name exactly one frozen reference arm");
+        return leftReference ? matcher.group(1) : matcher.group(2);
+    }
+
     private static void require(ClassASources sources) {
         if (sources == null || sources.freezeFile() == null || sources.parametersFile() == null
                 || sources.mappingFile() == null || sources.manifests() == null || sources.export() == null
@@ -229,7 +330,11 @@ final class ClassAEvidenceAssembler {
     }
 
     private static Path pinned(ClassASources sources, FreezeRecord freeze, String role) throws IOException {
-        Path path = sources.manifests().get(role);
+        return pinned(sources.manifests(), freeze, role);
+    }
+
+    private static Path pinned(Map<String, Path> manifests, FreezeRecord freeze, String role) throws IOException {
+        Path path = manifests.get(role);
         if (path == null || !FreezeRecord.sha256(path).equals(freeze.manifests().get(path.toAbsolutePath().toString())))
             throw new InvalidClassAAssembly("Unpinned class-A manifest: " + role);
         return path;
@@ -408,6 +513,20 @@ record ClassASources(Path freezeFile, Path parametersFile, Path mappingFile,
 record ClassAExport(Path packetDirectory, Path pScores, Path sScores, Path hScores,
         ArmKeyAccess.OpenedKey key, Path sealFile, Path lockFile,
         Path exclusionsFileOrNull, String expectedExclusionsSha256OrNull) {}
+/** The key-free sources of one declared zero-pair class-A export (ENG-25c-1b). */
+record ZeroPairSources(Path freezeFile, Path parametersFile, Path mappingFile, Map<String, Path> manifests,
+        ZeroPairExports.Declaration declaration) {}
+/** The assembled zero-pair part: empty facts, the scope as exclusions, and unsupplied expansion findings. */
+record ZeroPairAssembly(AdjudicatedLoaded facts, SourceDigests digests,
+        Map<String, ExpansionOutcomes.Finding> findings, ZeroPairExports.Declaration declaration,
+        Set<String> workflows) {
+    ZeroPairAssembly {
+        if (facts == null || digests == null || findings == null || declaration == null || workflows == null)
+            throw new InvalidClassAAssembly("Incomplete zero-pair assembly");
+        findings = Map.copyOf(findings);
+        workflows = Set.copyOf(workflows);
+    }
+}
 record ClassAAssembly(AdjudicatedLoaded facts, Map<String, QuestionStatus> statuses, PairMap pairs,
         ReviewSets sets, Set<String> reviewRequiredPairs, List<DrawLog.Entry> drawEntries, SourceDigests digests,
         Map<String, ExpansionObligation.Disclosure> expansionObligations, ExpansionDecision.Declared declared) {

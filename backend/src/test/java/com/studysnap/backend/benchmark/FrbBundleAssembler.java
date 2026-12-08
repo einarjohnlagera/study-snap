@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -55,6 +56,8 @@ final class FrbBundleAssembler {
     private static final String A_RESERVE = "classA.reserve";
     private static final String B_RESERVE = "classB.reserve";
     private static final String MANIFEST = "manifest.";
+    private static final String SPOT_PLAN_MANIFEST = "classA.spotCheckPlan";
+    private static final String ZERO_PAIR_DECLARATIONS_DIFFER = "Zero-pair declarations differ from assembled parts";
     private static final Set<String> COMMON = Set.of(FREEZE_ROLE, PARAMETERS_ROLE, MAPPING_ROLE);
     private static final String A_EQUAL = "manifest.classA.primary";
     private static final String A_PLAN = "manifest.classA.spotCheckPlan";
@@ -67,22 +70,43 @@ final class FrbBundleAssembler {
 
     private FrbBundleAssembler() {}
 
-    record Sources(List<ClassASources> classAExports, ClassBSources classB) {
+    /**
+     * classAExports must stay non-empty even when zeroPairs is non-empty: a run in which every class-A export is
+     * zero-pair is ENG-25c-2b, not this assembler.
+     */
+    record Sources(List<ClassASources> classAExports, ClassBSources classB, List<ZeroPairSources> zeroPairs) {
+        Sources(List<ClassASources> classAExports, ClassBSources classB) {
+            this(classAExports, classB, List.of());
+        }
+
         Sources {
             if (classAExports == null || classAExports.isEmpty() || classAExports.stream().anyMatch(item -> item == null)
                     || classB == null)
                 throw new InvalidFrbBundle("Complete class-A exports and class-B sources required");
+            if (zeroPairs == null || zeroPairs.stream().anyMatch(item -> item == null))
+                throw new InvalidFrbBundle("Zero-pair sources must not contain null");
             classAExports = List.copyOf(classAExports);
+            zeroPairs = List.copyOf(zeroPairs);
         }
     }
 
+    /** zeroPairs holds the assembled zero-pair class-A parts; classAAssemblies holds only sealed exports. */
     record Assembled(FrbEvidenceBundle bundle, Map<String, String> expansionOutcomeByWorkflow,
             Map<String, ExpansionOutcomes.Finding> expansionFindings, List<ClassAAssembly> classAAssemblies,
-            ClassBAssembly classB, SortedMap<String, String> digests) {
+            ClassBAssembly classB, SortedMap<String, String> digests, List<ZeroPairAssembly> zeroPairs) {
+        Assembled(FrbEvidenceBundle bundle, Map<String, String> expansionOutcomeByWorkflow,
+                Map<String, ExpansionOutcomes.Finding> expansionFindings, List<ClassAAssembly> classAAssemblies,
+                ClassBAssembly classB, SortedMap<String, String> digests) {
+            this(bundle, expansionOutcomeByWorkflow, expansionFindings, classAAssemblies, classB, digests,
+                    List.of());
+        }
+
         Assembled {
             if (bundle == null || expansionOutcomeByWorkflow == null || expansionFindings == null
-                    || classAAssemblies == null || classB == null || digests == null)
+                    || classAAssemblies == null || classB == null || digests == null || zeroPairs == null
+                    || zeroPairs.stream().anyMatch(item -> item == null))
                 throw new InvalidFrbBundle("Incomplete assembled bundle");
+            zeroPairs = List.copyOf(zeroPairs);
             expansionOutcomeByWorkflow = Collections.unmodifiableMap(new LinkedHashMap<>(expansionOutcomeByWorkflow));
             expansionFindings = Collections.unmodifiableMap(new LinkedHashMap<>(expansionFindings));
             classAAssemblies = classAAssemblies instanceof BoundAssemblies
@@ -110,8 +134,10 @@ final class FrbBundleAssembler {
         if (sources == null) throw new InvalidFrbBundle("Sources required");
         List<ClassAAssembly> parts = new ArrayList<>();
         for (ClassASources source : sources.classAExports()) parts.add(ClassAEvidenceAssembler.assemble(source));
+        List<ZeroPairAssembly> zeroPairs = new ArrayList<>();
+        for (ZeroPairSources source : sources.zeroPairs()) zeroPairs.add(ClassAEvidenceAssembler.assembleZeroPair(source));
         ClassBAssembly classB = ClassBEvidenceAssembler.assemble(sources.classB());
-        return assembleParts(parts, sources.classAExports(), classB, sources.classB());
+        return assembleParts(parts, sources.classAExports(), zeroPairs, classB, sources.classB());
     }
 
     /**
@@ -120,6 +146,16 @@ final class FrbBundleAssembler {
      */
     static Assembled assembleParts(List<ClassAAssembly> classA, List<ClassASources> classASources,
             ClassBAssembly classB, ClassBSources classBSources) {
+        return assembleParts(classA, classASources, List.of(), classB, classBSources);
+    }
+
+    /** Test-only seam with the zero-pair parts a caller produced; assemble supplies only parts it just built. */
+    static Assembled assembleParts(List<ClassAAssembly> classA, List<ClassASources> classASources,
+            List<ZeroPairAssembly> zeroPairs, ClassBAssembly classB, ClassBSources classBSources) {
+        if (zeroPairs == null || zeroPairs.stream().anyMatch(item -> item == null || item.facts() == null
+                || item.digests() == null || item.findings() == null || item.declaration() == null
+                || item.workflows() == null))
+            throw new InvalidFrbBundle("Complete zero-pair parts required");
         if (classA == null || classASources == null || classA.isEmpty() || classA.size() != classASources.size()
                 || classA.stream().anyMatch(item -> item == null) || classASources.stream().anyMatch(item -> item == null)
                 || classA.stream().anyMatch(item -> item.facts() == null || item.digests() == null
@@ -192,12 +228,32 @@ final class FrbBundleAssembler {
                 result.findings().keySet().stream().sorted()
                         .forEach(workflow -> putUnique(findings, workflow, result.findings().get(workflow)));
             }
+            List<ZeroPairAssembly> orderedZero = new ArrayList<>(zeroPairs);
+            orderedZero.sort(java.util.Comparator.comparing(item -> item.declaration().exportId()));
+            Set<String> zeroIds = new HashSet<>();
+            for (ZeroPairAssembly zero : orderedZero) {
+                String id = zero.declaration().exportId();
+                if (id == null || id.isBlank() || !zeroIds.add(id))
+                    throw new InvalidFrbBundle("Duplicate zero-pair export: " + id);
+                if (!Collections.disjoint(workflows, zero.workflows()))
+                    throw new InvalidFrbBundle("Workflow appears in two class-A exports: " + id);
+                workflows.addAll(zero.workflows());
+                if (!zero.findings().keySet().equals(zero.workflows()))
+                    throw new InvalidFrbBundle("Zero-pair findings differ from its workflows: " + id);
+                facts.add(zero.facts());
+                mergeDigests(digests, zero.digests().values(), id, true);
+                zero.findings().keySet().stream().sorted().forEach(workflow -> {
+                    ExpansionOutcomes.Finding finding = zero.findings().get(workflow);
+                    putUnique(findings, workflow, finding);
+                    if (finding.supplied()) putUnique(outcomes, workflow, finding.outcome());
+                });
+            }
             if (!workflows.equals(expectedAWorkflows) || !findings.keySet().equals(expectedAWorkflows))
                 throw new InvalidFrbBundle("Class-A workflows lack complete findings");
             FrbEvidenceBundle bundle = FrbEvidenceBundle.assemble(facts, classB.primary(), classB.reserveParts(),
                     allA, allB, classB.decision(), classB.classBWorkflowNames());
             return new Assembled(bundle, outcomes, findings,
-                    new BoundAssemblies(ordered, pScoresByExportId), classB, digests);
+                    new BoundAssemblies(ordered, pScoresByExportId), classB, digests, orderedZero);
         } catch (IOException | ResultsPipeline.InvalidInput | FreezeRecord.InvalidFreeze
                 | FrozenGateParameters.InvalidParameters exception) {
             throw new InvalidFrbBundle("Cannot read frozen FRB manifests", exception);
@@ -260,9 +316,11 @@ final class FrbBundleAssembler {
             boolean common = COMMON.contains(base);
             boolean equalA = A_EQUAL.equals(base);
             boolean export = A_PLAN.equals(base) || A_EXPORT.contains(base) || base.matches("classA\\.lock\\.finding\\.[0-9]+");
+            boolean zeroPair = classA && exportId != null
+                    && base.equals(ClassAEvidenceAssembler.zeroPairExclusionsRole(exportId));
             boolean onlyB = B_ONLY.contains(base) || base.matches("primary\\.finding\\.[0-9]+")
                     || base.matches("reserve\\.[A-Z][A-Z0-9_]*\\.(packets|scores|exclusions)");
-            if (!(common || classA && (equalA || export) || !classA && onlyB))
+            if (!(common || classA && (equalA || export || zeroPair) || !classA && onlyB))
                 throw new InvalidFrbBundle(UNCLASSIFIED_ROLE_MESSAGE + role);
             String merged = classA && export ? CLASS_A_NAMESPACE_PREFIX + exportId + NAMESPACE_SEPARATOR + role : role;
             String prior = target.putIfAbsent(merged, entry.getValue());
@@ -292,6 +350,7 @@ final class FrbBundleAssembler {
             hash(assembled, PRIMARY_LOCK_ROLE, verification.primaryLockFile());
             bindPrimaries(assembled, frb.provenance());
             bindReserves(assembled, frb.provenance());
+            bindZeroPairs(assembled, run, frb.provenance());
         } catch (IOException exception) {
             throw new InvalidFrbBundle("Cannot hash FRB binding input", exception);
         }
@@ -362,6 +421,43 @@ final class FrbBundleAssembler {
         }
         if (found.size() != assembled.classAAssemblies().size() + 1)
             throw new InvalidFrbBundle("Missing assembled primary export");
+    }
+
+    /**
+     * The assembled zero-pair declarations must equal the supplied ones (ids, files, digests, both ways), each
+     * declared file must still hash to its assembled digest, and the run's frozen spot-check plan must hash to
+     * the digest assembled for each zero-pair export (else the report would fail after the data is processed).
+     * A run with no zero-pair part and no declaration is unaffected.
+     */
+    private static void bindZeroPairs(Assembled assembled, ResultsPipeline.FrbRunInput run,
+            ResultsPipeline.ProvenanceLogs provenance) throws IOException {
+        List<ZeroPairExports.Declaration> supplied = provenance.zeroPairs();
+        if (supplied == null) throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+        Map<String, ZeroPairExports.Declaration> declared = new HashMap<>();
+        for (ZeroPairExports.Declaration declaration : supplied)
+            if (declaration == null || declaration.exportId() == null
+                    || declared.putIfAbsent(declaration.exportId(), declaration) != null)
+                throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+        Map<String, ZeroPairExports.Declaration> built = new HashMap<>();
+        for (ZeroPairAssembly zero : assembled.zeroPairs())
+            if (built.putIfAbsent(zero.declaration().exportId(), zero.declaration()) != null)
+                throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+        if (!declared.keySet().equals(built.keySet())) throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+        for (var entry : built.entrySet()) {
+            ZeroPairExports.Declaration want = entry.getValue();
+            ZeroPairExports.Declaration have = declared.get(entry.getKey());
+            if (have.exclusionsFile() == null || want.exclusionsFile() == null
+                    || !have.exclusionsFile().toAbsolutePath().normalize()
+                            .equals(want.exclusionsFile().toAbsolutePath().normalize())
+                    || !Objects.equals(have.expectedExclusionsSha256(), want.expectedExclusionsSha256()))
+                throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+            hash(assembled, ClassAEvidenceAssembler.zeroPairExclusionsRole(entry.getKey()), have.exclusionsFile());
+        }
+        if (built.isEmpty()) return;
+        Path plan = run.manifests().get(SPOT_PLAN_MANIFEST);
+        if (plan == null) throw new InvalidFrbBundle("Run spot-check plan required for a zero-pair export");
+        for (String id : new java.util.TreeSet<>(built.keySet()))
+            hash(assembled, CLASS_A_NAMESPACE_PREFIX + id + NAMESPACE_SEPARATOR + A_PLAN, plan);
     }
 
     private static boolean matches(Assembled assembled, String role, Path path) throws IOException {
