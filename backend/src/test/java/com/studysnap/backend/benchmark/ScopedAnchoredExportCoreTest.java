@@ -354,7 +354,7 @@ class ScopedAnchoredExportCoreTest {
         assertThat(Files.exists(output)).isFalse();
     }
 
-    @Test void allExcludedRefusesBeforeWriting() throws Exception {
+    @Test void allExcludedExportsZeroPairWithOnlyTheExclusionsFile() throws Exception {
         CaseSpec failed = CaseSpec.failed(SCHEMA_OR_PARSE,
                 new RepeatSpec(null, SCHEMA_OR_PARSE, null, false),
                 new RepeatSpec(null, SCHEMA_OR_PARSE, null, false));
@@ -362,10 +362,15 @@ class ScopedAnchoredExportCoreTest {
         assertDifferential(fixture, fixture.mini(), A, 2, false);
         assertDifferential(fixture, fixture.mini(), B, 2, false);
         Path output = temp.resolve("empty-stem");
-        assertThatThrownBy(() -> fixture.export(output))
-                .isInstanceOf(ClassABlindPacketExport.InvalidScopedExport.class)
-                .hasMessageContaining("no paired cases");
-        assertThat(Files.exists(output)).isFalse();
+        ClassABlindPacketExport.Export exported = fixture.export(output);
+        assertThat(exported.itemCount()).isZero();
+        assertThat(exported.packets()).isEmpty();
+        assertThat(exported.armKey()).isNull();
+        assertThat(exported.excluded()).containsOnlyKeys(A, B);
+        assertThat(Files.exists(output.resolve(PACKETS))).isFalse();
+        assertThat(Files.exists(output.resolve(ARM_FILE))).isFalse();
+        assertThat(Files.exists(PlacementSidecar.beside(output.resolve(ARM_FILE)))).isFalse();
+        assertThat(IntegritySupport.detachedHash(exported.exclusions())).isEqualTo(exported.exclusionsSha256());
     }
 
     @Test void whollyExcludedScopedStemKeepsTheOtherPacket() throws Exception {

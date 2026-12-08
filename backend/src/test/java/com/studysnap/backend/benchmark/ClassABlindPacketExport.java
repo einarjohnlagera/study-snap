@@ -141,6 +141,25 @@ final class ClassABlindPacketExport {
         catch (FreezeRecord.InvalidFreeze exception) {
             throw new InvalidScopedExport("Scoped export freeze is invalid");
         }
+        Selection selection = select(first, second, firstArm, secondArm, freeze, manifestFile);
+        if (selection.pairedStems().isEmpty())
+            return exportZeroPair(selection, packetDirectory, armKeyPath, exclusions);
+        return export(selection.scope(), selection.outputs(), firstArm, secondArm, packetDirectory, armKeyPath,
+                exportId, secret, placement.commitment(), placement.freezeSha256());
+    }
+
+    /**
+     * The scope selection shared by the sealed export and the key-free zero-pair verifier. {@code scope} is
+     * every manifest case mapped to the frozen reference arm; {@code excluded} maps each scope case that has
+     * no usable output on BOTH arms to its reason; {@code selectedLines} holds the raw selected line per arm
+     * (unvalidated); {@code outputs} holds only cases selected on both arms after the array and question
+     * checks. An unpaired malformed arm is therefore excluded rather than thrown (ENG-25c-1a).
+     */
+    record Selection(List<ClassACaseManifest.Case> scope, List<Output> outputs, Map<String, String> excluded,
+                     Set<String> pairedStems, Map<String, Map<String, DeliveredOutputs.Line>> selectedLines) {}
+
+    static Selection select(ArmSource first, ArmSource second, String firstArm, String secondArm,
+            FreezeRecord freeze, Path manifestFile) throws IOException {
         if (!FreezeRecord.sha256(manifestFile).equals(
                 freeze.manifests().get(manifestFile.toAbsolutePath().toString())))
             throw new InvalidScopedExport("Scoped export manifest is not pinned by exact path");
@@ -177,8 +196,7 @@ final class ClassABlindPacketExport {
             hashes.put(fixture.caseId(), hash);
         }
         if (selected.isEmpty()) throw new InvalidScopedExport("Scoped export has no baseline cases");
-        List<Output> outputs = new ArrayList<>();
-        Map<String, Map<String, JsonNode>> byCase = new HashMap<>();
+        Map<String, Map<String, DeliveredOutputs.Line>> selectedLines = new HashMap<>();
         for (ClassACaseManifest.Case fixture : selected) {
             String workflow = Stage1RunPlan.workflowName(fixture.workflow().name());
             for (ArmSource source : List.of(first, second)) {
@@ -186,6 +204,17 @@ final class ClassABlindPacketExport {
                         source.deliveredOutputs(), source.rechecksOrNull(), source.recheckDirectoryOrNull(),
                         fixture.caseId(), workflow, hashes.get(fixture.caseId()), fixture.requestedQuestionCount());
                 if (line == null) continue;
+                selectedLines.computeIfAbsent(fixture.caseId(), ignored -> new HashMap<>())
+                        .put(source.receipt().arm(), line);
+            }
+        }
+        List<Output> outputs = new ArrayList<>();
+        Map<String, Map<String, JsonNode>> byCase = new HashMap<>();
+        for (ClassACaseManifest.Case fixture : selected) {
+            Map<String, DeliveredOutputs.Line> lines = selectedLines.get(fixture.caseId());
+            if (lines == null || lines.size() != 2) continue;
+            for (ArmSource source : List.of(first, second)) {
+                DeliveredOutputs.Line line = lines.get(source.receipt().arm());
                 if (line.content() == null || !line.content().isArray())
                     throw new InvalidScopedExport("Scoped class-A output is not an array: " + fixture.caseId());
                 requireScopedQuestions(line.content());
@@ -194,16 +223,54 @@ final class ClassABlindPacketExport {
                         .put(source.receipt().arm(), line.content());
             }
         }
-        Set<String> actualStems = new HashSet<>();
+        Set<String> pairedStems = new HashSet<>();
+        Map<String, String> excluded = new java.util.TreeMap<>();
         for (ClassACaseManifest.Case fixture : selected) {
-            String stem = stem(fixture);
-            if (exclusionReason(byCase.get(fixture.caseId()), firstArm, secondArm,
-                    fixture.requestedQuestionCount()) == null) actualStems.add(stem);
+            String reason = exclusionReason(byCase.get(fixture.caseId()), firstArm, secondArm,
+                    fixture.requestedQuestionCount());
+            if (reason == null) pairedStems.add(stem(fixture));
+            else excluded.put(fixture.caseId(), reason);
         }
-        if (actualStems.isEmpty())
-            throw new InvalidScopedExport("Scoped export has no paired cases");
-        return export(selected, outputs, firstArm, secondArm, packetDirectory, armKeyPath,
-                exportId, secret, placement.commitment(), placement.freezeSha256());
+        return new Selection(List.copyOf(selected), List.copyOf(outputs),
+                Collections.unmodifiableMap(excluded), Collections.unmodifiableSet(pairedStems), selectedLines);
+    }
+
+    /**
+     * Every scope case lacks a usable output on one arm: write ONLY the class-A exclusions file and its
+     * detached hash (CREATE_NEW, rolled back on failure). No packet directory, packet, arm key or sidecar
+     * is created; the pipeline treats the declared export as unscored (ZeroPairExports).
+     */
+    private static Export exportZeroPair(Selection selection, Path packetDirectory, Path armKeyPath,
+            Path exclusionsPath) {
+        if (Files.exists(BlindLeakRules.reportPath(armKeyPath), LinkOption.NOFOLLOW_LINKS))
+            throw new InvalidScopedExport("Scoped export leak report exists beside the key");
+        List<Path> created = new ArrayList<>();
+        try {
+            Path repo = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize());
+            ClassBBlindPacketExport.guarded(packetDirectory, repo);
+            ClassBBlindPacketExport.guarded(armKeyPath, repo);
+            if (armKeyPath.toAbsolutePath().normalize().startsWith(packetDirectory.toAbsolutePath().normalize()))
+                throw new InvalidPacket("Arm key must be separate from packet directory");
+            createTrackedDirectories(armKeyPath.getParent(), created);
+            created.add(exclusionsPath);
+            Files.writeString(exclusionsPath, exclusionsBody(selection.excluded()),
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            String exclusionsSha256 = FreezeRecord.sha256(exclusionsPath);
+            created.add(IntegritySupport.detached(exclusionsPath));
+            Files.writeString(IntegritySupport.detached(exclusionsPath), exclusionsSha256 + NEWLINE,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            return new Export(List.of(), null, 0, exclusionsPath, selection.excluded(), exclusionsSha256);
+        } catch (IOException | RuntimeException exception) {
+            rollback(created);
+            throw new InvalidPlacementSeal();
+        }
+    }
+
+    private static String exclusionsBody(Map<String, String> excluded) throws IOException {
+        List<String> excludedLines = new ArrayList<>();
+        for (var entry : excluded.entrySet())
+            excludedLines.add(JSON.writeValueAsString(JSON.createObjectNode().put(CASE_ID_FIELD, entry.getKey()).put("reason", entry.getValue())));
+        return excludedLines.isEmpty() ? "" : String.join(NEWLINE, excludedLines) + NEWLINE;
     }
 
     private static Map<String, Stage1Receipt.CaseRow> rowsById(Stage1Receipt receipt) {
@@ -480,11 +547,8 @@ final class ClassABlindPacketExport {
             Files.writeString(armKeyPath, String.join(NEWLINE, keys) + NEWLINE,
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE, sealed ? StandardOpenOption.WRITE : StandardOpenOption.TRUNCATE_EXISTING);
-            List<String> excludedLines = new ArrayList<>();
-            for (var entry : excluded.entrySet())
-                excludedLines.add(JSON.writeValueAsString(JSON.createObjectNode().put(CASE_ID_FIELD, entry.getKey()).put("reason", entry.getValue())));
             if (sealed) created.add(exclusionsPath);
-            Files.writeString(exclusionsPath, excludedLines.isEmpty() ? "" : String.join(NEWLINE, excludedLines) + NEWLINE,
+            Files.writeString(exclusionsPath, exclusionsBody(excluded),
                     sealed ? StandardOpenOption.CREATE_NEW : StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE, sealed ? StandardOpenOption.WRITE : StandardOpenOption.TRUNCATE_EXISTING);
             String exclusionsSha256 = FreezeRecord.sha256(exclusionsPath);
