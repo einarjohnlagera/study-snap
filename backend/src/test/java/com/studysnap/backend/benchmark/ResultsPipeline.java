@@ -73,7 +73,17 @@ final class ResultsPipeline {
                     lockForReserveOpening, findingsDirectory, null, null, null, null, null);
         }
     }
-    record ProvenanceLogs(List<PrimaryExport> primaries, Map<String, ReserveExport> reserves) {}
+    /** {@code zeroPairs}: class-A exports that wrote only an exclusions file; verified by re-selection. */
+    record ProvenanceLogs(List<PrimaryExport> primaries, Map<String, ReserveExport> reserves,
+                          List<ZeroPairExports.Declaration> zeroPairs) {
+        ProvenanceLogs {
+            zeroPairs = zeroPairs == null ? List.of()
+                    : java.util.Collections.unmodifiableList(new ArrayList<>(zeroPairs));
+        }
+        ProvenanceLogs(List<PrimaryExport> primaries, Map<String, ReserveExport> reserves) {
+            this(primaries, reserves, List.of());
+        }
+    }
     record FrbInput(FrbEvidenceBundle bundle, Path reserveRecordFile,
                     ReserveVerification verification, ProvenanceLogs provenance,
                     Map<String, FrbClassificationInput> routeClassifications,
@@ -1444,6 +1454,16 @@ final class ResultsPipeline {
             }
         }
         report.put("whollyExcludedGroups", whollyExcludedGroups);
+        List<Map<String, Object>> zeroPairExports = new ArrayList<>();
+        provenance.zeroPairs().stream().sorted(java.util.Comparator.comparing(ZeroPairExports.Verified::exportId))
+                .forEach(verified -> {
+                    Map<String, Object> exported = new LinkedHashMap<>();
+                    exported.put("exportId", verified.exportId());
+                    exported.put("frozenCaseIds", new ArrayList<>(verified.scopeIds()));
+                    exported.put("reasonsByCaseId", new java.util.TreeMap<>(verified.reasons()));
+                    zeroPairExports.add(exported);
+                });
+        report.put("zeroPairExports", zeroPairExports);
         Map<String, Object> reserveDecisions = new java.util.TreeMap<>();
         for (ReserveDecisionRecord.WorkflowDecision decision : provenance.record().decisions()) {
             long excludedPrimaryCount = frozen.entrySet().stream()

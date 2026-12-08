@@ -1,0 +1,170 @@
+package com.studysnap.backend.benchmark;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.SortedMap;
+import java.util.SortedSet;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Key-free verification of a zero-pair class-A export (ENG-25c-1a, OD-14 requirement 9). The export wrote
+ * only its exclusions file; it has no arm key, packets, seal, lock or scores. Nothing here is trusted from
+ * that file: the declaration is VERIFIED by re-running the exporter's own scope selection over the run's
+ * receipts, delivered outputs and rechecks, the same receipts the pipeline reads to count U5. The file is
+ * accepted only if that selection yields zero paired cases and exactly the file's rows. No arm key,
+ * placement secret or sidecar content is read; only the existence of the artifacts a sealed export would
+ * have left is tested.
+ */
+final class ZeroPairExports {
+    static final class InvalidZeroPair extends RuntimeException {
+        InvalidZeroPair(String message) { super(message); }
+        InvalidZeroPair(String message, Throwable cause) { super(message, cause); }
+    }
+    /** Declared at the evaluation run by export id; the file digest is the owner's recorded one. */
+    record Declaration(String exportId, Path exclusionsFile, String expectedExclusionsSha256) {}
+    record Verified(String exportId, SortedSet<String> scopeIds, SortedMap<String, String> reasons,
+                    String exclusionsSha256) {}
+
+    static final String NOT_SUPPORTED = "Zero-pair export is not supported for class-B ids";
+    private static final String FILE_SUFFIX = ".exclusions.jsonl";
+    private static final String CLASS_B_PRIMARY = "CLASS_B_PRIMARY";
+    private static final String CLASS_B_RESERVE_PREFIX = "CLASS_B_RESERVE:";
+    private static final String MINI = "BASELINE_MINI";
+    private static final String PAID = "BASELINE_41";
+    private static final Pattern CLASS_A_ID = Pattern.compile("CLASS_A:([A-Z0-9_]+)-([A-Z0-9_]+)");
+    private static final String SEPARATOR = "\u0000";
+    private ZeroPairExports() {}
+
+    static Verified verify(ResultsPipeline.FrbRunInput run, Declaration declaration, FrbEvidenceBundle bundle,
+            Set<String> sealedExportIds) {
+        if (run == null || declaration == null || bundle == null || sealedExportIds == null
+                || declaration.exportId() == null || declaration.exclusionsFile() == null
+                || declaration.expectedExclusionsSha256() == null)
+            throw invalid("Incomplete zero-pair declaration");
+        String id = declaration.exportId();
+        if (CLASS_B_PRIMARY.equals(id) || id.startsWith(CLASS_B_RESERVE_PREFIX)) throw invalid(NOT_SUPPORTED);
+        Matcher matcher = CLASS_A_ID.matcher(id);
+        if (!matcher.matches()) throw invalid("Zero-pair export id is not a class-A export id");
+        String left = matcher.group(1);
+        String right = matcher.group(2);
+        if (isReference(left) == isReference(right))
+            throw invalid("Zero-pair export id must name exactly one frozen reference arm");
+        String reference = isReference(left) ? left : right;
+        String next = isReference(left) ? right : left;
+        try {
+            Stage1Receipt nextReceipt = Stage1Receipt.read(run.candidate().receipt());
+            if (!next.equals(nextReceipt.arm()))
+                throw invalid("Zero-pair export new arm differs from the run's new arm");
+            FreezeRecord freeze = FreezeRecord.load(run.freeze());
+            if (freeze.placementCommitments() == null || !freeze.placementCommitments().containsKey(id))
+                throw invalid("Zero-pair export id is not committed in the freeze");
+            if (sealedExportIds.contains(id)) throw invalid("Zero-pair export id is also a sealed export");
+            if (!IntegritySupport.digest(declaration.expectedExclusionsSha256())
+                    || !declaration.expectedExclusionsSha256().equals(
+                            FreezeRecord.sha256(declaration.exclusionsFile())))
+                throw invalid("Zero-pair exclusions hash differs from the declared digest");
+            requireNoSealedArtifacts(declaration.exclusionsFile());
+            Verified verified = reselect(run, freeze, id, left, right, reference, nextReceipt, declaration, bundle);
+            return verified;
+        } catch (IOException exception) {
+            throw new InvalidZeroPair("Zero-pair evidence cannot be read", exception);
+        }
+    }
+
+    private static Verified reselect(ResultsPipeline.FrbRunInput run, FreezeRecord freeze, String id,
+            String left, String right, String reference, Stage1Receipt nextReceipt, Declaration declaration,
+            FrbEvidenceBundle bundle) throws IOException {
+        ResultsPipeline.ArmFiles referenceFiles = MINI.equals(reference) ? run.baselineMini() : run.baseline41();
+        Stage1Receipt referenceReceipt = Stage1Receipt.read(referenceFiles.receipt());
+        String freezeSha256 = FreezeRecord.sha256(run.freeze());
+        if (!reference.equals(referenceReceipt.arm()) || !freezeSha256.equals(referenceReceipt.freezeSha256())
+                || !freezeSha256.equals(nextReceipt.freezeSha256()))
+            throw invalid("Zero-pair receipts differ from the run's freeze or arms");
+        ClassABlindPacketExport.ArmSource referenceSource = source(referenceFiles, referenceReceipt);
+        ClassABlindPacketExport.ArmSource nextSource = source(run.candidate(), nextReceipt);
+        boolean referenceFirst = reference.equals(left);
+        Path manifest = run.manifests().get("classA.primary");
+        if (manifest == null) throw invalid("Zero-pair export lacks the class-A primary manifest");
+        ClassABlindPacketExport.Selection selection;
+        try {
+            selection = ClassABlindPacketExport.select(referenceFirst ? referenceSource : nextSource,
+                    referenceFirst ? nextSource : referenceSource, left, right, freeze, manifest);
+        } catch (RuntimeException exception) {
+            throw new InvalidZeroPair("Zero-pair re-selection refused: "
+                    + exception.getClass().getSimpleName(), exception);
+        }
+        if (!selection.pairedStems().isEmpty())
+            throw invalid("Zero-pair export has a case with a usable output on both arms");
+        Map<String, Integer> widths = new TreeMap<>();
+        selection.scope().forEach(fixture -> widths.put(fixture.caseId(), fixture.requestedQuestionCount()));
+        requireIndependentScope(run, freeze, reference, widths.keySet());
+        Map<String, String> declared = AdjudicatedConverter.exclusions(declaration.exclusionsFile(),
+                declaration.expectedExclusionsSha256());
+        if (!new TreeMap<>(declared).equals(new TreeMap<>(selection.excluded()))
+                || !selection.excluded().keySet().equals(widths.keySet()))
+            throw invalid("Zero-pair exclusions differ from the re-selected scope and reasons");
+        AdjudicatedLoaded evidence = bundle.evidence();
+        Set<String> factCases = new HashSet<>();
+        for (String identity : evidence.byCaseArm().keySet())
+            factCases.add(identity.substring(0, Math.max(0, identity.indexOf(SEPARATOR))));
+        for (var entry : widths.entrySet()) {
+            String caseId = entry.getKey();
+            if (factCases.contains(caseId)) throw invalid("Zero-pair scope case has a scored fact");
+            if (!evidence.excludedCaseIds().contains(caseId))
+                throw invalid("Zero-pair scope case is omitted from the bundle's excluded cases");
+            if (!Objects.equals(evidence.excludedReasons().get(caseId), selection.excluded().get(caseId)))
+                throw invalid("Zero-pair scope case reason differs in the bundle");
+            if (!Objects.equals(evidence.requestedQuestionsByCaseId().get(caseId), entry.getValue()))
+                throw invalid("Zero-pair scope case width differs in the bundle");
+        }
+        return new Verified(id, new TreeSet<>(widths.keySet()),
+                new TreeMap<>(selection.excluded()), declaration.expectedExclusionsSha256());
+    }
+
+    /**
+     * The scope again, derived the way runFrb derives its reference arm per workflow (usesPaidBaseline over
+     * ResultsPipeline.loadCases, class-B workflows removed) rather than by the exporter's own loop.
+     */
+    private static void requireIndependentScope(ResultsPipeline.FrbRunInput run, FreezeRecord freeze,
+            String reference, Set<String> scope) throws IOException {
+        FrozenGateParameters parameters = FrozenGateParameters.load(run.parameters());
+        Set<String> expected = new TreeSet<>();
+        for (var entry : ResultsPipeline.loadCases(run.manifests(), freeze).entrySet()) {
+            String workflow = entry.getValue().workflow();
+            if (parameters.frbClassBWorkflows.contains(workflow)) continue;
+            if (OperationalCostReview.usesPaidBaseline(freeze, workflow) == PAID.equals(reference))
+                expected.add(entry.getKey());
+        }
+        if (!expected.equals(scope)) throw invalid("Zero-pair scope differs from the frozen reference-arm scope");
+    }
+
+    private static void requireNoSealedArtifacts(Path exclusionsFile) {
+        String name = exclusionsFile.getFileName().toString();
+        if (!name.endsWith(FILE_SUFFIX) || name.length() == FILE_SUFFIX.length())
+            throw invalid("Zero-pair exclusions file is not a class-A exclusions file");
+        Path armFile = exclusionsFile.resolveSibling(name.substring(0, name.length() - FILE_SUFFIX.length()));
+        if (Files.exists(armFile, LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(PlacementSidecar.beside(armFile), LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(BlindLeakRules.reportPath(armFile), LinkOption.NOFOLLOW_LINKS))
+            throw invalid("A sealed-export artifact exists beside the zero-pair exclusions file");
+    }
+
+    private static ClassABlindPacketExport.ArmSource source(ResultsPipeline.ArmFiles files, Stage1Receipt receipt) {
+        RecheckReceipt rechecks = files.recheckReceipt() == null ? null : RecheckReceipt.read(files.recheckReceipt());
+        return new ClassABlindPacketExport.ArmSource(receipt, files.delivered(), rechecks,
+                rechecks == null ? null : files.recheckDirectory());
+    }
+
+    private static boolean isReference(String arm) { return MINI.equals(arm) || PAID.equals(arm); }
+
+    private static InvalidZeroPair invalid(String message) { return new InvalidZeroPair(message); }
+}

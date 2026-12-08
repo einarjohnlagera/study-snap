@@ -138,7 +138,7 @@ final class AdjudicatedConverter {
         return placement;
     }
 
-    private static Map<String, String> exclusions(Path exclusionsFileOrNull, String expectedHash) {
+    static Map<String, String> exclusions(Path exclusionsFileOrNull, String expectedHash) {
         if ((exclusionsFileOrNull == null) != (expectedHash == null))
             throw new InvalidEvidence("Exclusions file and expected SHA-256 must be supplied together");
         if (exclusionsFileOrNull == null) return Map.of();

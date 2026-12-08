@@ -21,7 +21,11 @@ import java.util.Set;
  */
 final class FrbProvenance {
     record Verified(ReserveDecisionRecord record, Instant minimumPrimaryOpen,
-                    Map<String, String> hashes) {}
+                    Map<String, String> hashes, List<ZeroPairExports.Verified> zeroPairs) {
+        Verified(ReserveDecisionRecord record, Instant minimumPrimaryOpen, Map<String, String> hashes) {
+            this(record, minimumPrimaryOpen, hashes, List.of());
+        }
+    }
     private FrbProvenance() {}
 
     static Verified verify(ResultsPipeline.FrbRunInput run, ResultsPipeline.FrbInput frb) {
@@ -182,7 +186,35 @@ final class FrbProvenance {
             verifyReserveR28(workflow, export, seal, run.synthetic(), hashes, label);
         }
         for (ArmKeyAccess.AccessEntry entry : primaryEntries) verifyLogLocks(entry, locks.keySet());
-        return new Verified(record, minimum, Map.copyOf(hashes));
+        List<ZeroPairExports.Verified> zeroPairs = verifyZeroPairs(run, frb.bundle(), logs.zeroPairs(),
+                seals.values(), hashes);
+        return new Verified(record, minimum, Map.copyOf(hashes), zeroPairs);
+    }
+
+    /**
+     * Verifies every declared zero-pair class-A export by re-selection over the run's own arm files. A
+     * declared id must not be a sealed export, two declarations must not share an id or a scope case, and
+     * each verified export's exclusions digest is recorded as {@code zeroPair[id].exclusions}.
+     */
+    static List<ZeroPairExports.Verified> verifyZeroPairs(ResultsPipeline.FrbRunInput run,
+            FrbEvidenceBundle bundle, List<ZeroPairExports.Declaration> declarations,
+            java.util.Collection<ArmKeySeal.Seal> seals, Map<String, String> hashes) {
+        Set<String> sealedIds = new HashSet<>();
+        for (ArmKeySeal.Seal seal : seals)
+            if (seal.placementExportId() != null) sealedIds.add(seal.placementExportId());
+        List<ZeroPairExports.Verified> verified = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        Set<String> scoped = new HashSet<>();
+        for (ZeroPairExports.Declaration declaration : declarations) {
+            if (declaration == null) throw invalid("Incomplete zero-pair declaration");
+            ZeroPairExports.Verified item = ZeroPairExports.verify(run, declaration, bundle, sealedIds);
+            if (!ids.add(item.exportId())) throw invalid("Duplicate zero-pair declaration: " + item.exportId());
+            for (String caseId : item.scopeIds())
+                if (!scoped.add(caseId)) throw invalid("Zero-pair declarations overlap: " + caseId);
+            hashes.put("zeroPair[" + item.exportId() + "].exclusions", item.exclusionsSha256());
+            verified.add(item);
+        }
+        return List.copyOf(verified);
     }
 
     static void verifyPlacement(ResultsPipeline.FrbRunInput run,

@@ -43,6 +43,8 @@ final class ExportOperator {
     private static final String FAILURE = "do not reuse the packet directory or key path after failure";
     private static final String LEAK = "private leak report exists beside the key";
     private static final String NEXT = "seal the key and packets next";
+    private static final String ZERO_PAIR_NEXT = "no key, packets, seal, lock, scores or decision exist for this "
+            + "export; record the digest and declare the export id at the evaluation run";
     private static final String EXCLUSIONS = ".exclusions.jsonl";
     private ExportOperator() {}
 
@@ -83,7 +85,10 @@ final class ExportOperator {
                 called = true;
                 var result = ClassABlindPacketExport.exportScoped(sources.get(0), sources.get(1),
                         arms[0], arms[1], packets, armKey, freezeFile, manifest, exportId, secret);
-                out.println(step + " PASS items=" + result.itemCount() + " excluded="
+                if (result.itemCount() == 0)
+                    out.println(step + " ZERO_PAIR excluded=" + result.excluded().size()
+                            + " exclusionsSha256=" + result.exclusionsSha256() + " " + ZERO_PAIR_NEXT);
+                else out.println(step + " PASS items=" + result.itemCount() + " excluded="
                         + result.excluded().size() + " exclusionsSha256=" + result.exclusionsSha256()
                         + " " + NEXT);
             } else {

@@ -75,7 +75,8 @@ class ArmKeyReaderGuardTest {
             "ReserveDecisionRecord", "RouteVerdictCalculator", "RouteT2", "FrbGates", "ClassBReserve",
             "ExactPairedTest", "SolRule", "SolT2Improvement", "SolDecisionInputs", "DeadlineRule",
             "LockReadiness", "PairEvidence", "QuestionStatus", "ReviewSets", "Expansion",
-            "ArmSealOperator", "LockOperator", "PrimaryLockReadiness", "ExportOperator", "DecisionOperator");
+            "ArmSealOperator", "LockOperator", "PrimaryLockReadiness", "ExportOperator", "DecisionOperator",
+            "ZeroPairExports");
     private static final Set<String> LEGACY_READERS = Set.of("ScoreEvidence.java", "ResultsPipeline.java",
             "T2TriggerRecord.java");
     private static final Map<String, String> OPERATOR_TEST_EXCLUSIONS = Map.of(

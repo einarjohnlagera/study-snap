@@ -289,8 +289,15 @@ class ExportOperatorLogicTest {
         assertSafe(whole, output);
         Fixture none = classA(new ASpec(List.of(
                 new ACase(CASE_A, ClassACaseManifest.Workflow.NOTE_ADAPTIVE, true)), false, true, null));
-        refused("classA-nothing-paired", none, none.props(), CLASS_A, SCOPED);
-        assertNothingWritten(none);
+        // ENG-25c-1a: a class-A export in which no case is paired is no longer refused; it writes only the
+        // exclusions file and detached hash and prints ZERO_PAIR (never PASS).
+        String zero = run(none.props());
+        assertThat(zero).contains("class-a ZERO_PAIR excluded=1 exclusionsSha256=").doesNotContain("PASS");
+        Path exclusions = none.key().resolveSibling(none.key().getFileName() + EXCLUSIONS);
+        assertThat(Files.isRegularFile(exclusions)).isTrue();
+        assertThat(Files.exists(none.key())).isFalse();
+        assertThat(Files.exists(PlacementSidecar.beside(none.key()))).isFalse();
+        assertSafe(none, zero);
     }
 
     @Test void classARefusalsNameTheirClassAndWriteNothing() throws Exception {
