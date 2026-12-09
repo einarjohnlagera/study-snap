@@ -1,5 +1,6 @@
 package com.studysnap.backend.benchmark;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
@@ -533,5 +534,357 @@ final class EvaluationAudits {
             }
             throw exception;
         }
+    }
+
+    // ------------------------------------------------------------------ 5g-2b: verifySummary
+
+    private static final String VERIFY_BLOCKED = "Evaluation audit summary refused by ";
+    private static final String VERIFY_DIFFERS = "Summary differs from the recomputed value: ";
+    private static final String VERIFIED = "VERIFIED";
+    private static final String FREEZE_ANCHOR = "FREEZE";
+    private static final String FLAGGED = "flagged";
+    private static final String WORKFLOWS = "workflows";
+    private static final String OVERALL = "overall";
+    private static final String RESERVE_WORKFLOWS = "reserveWorkflows";
+    private static final String RESERVE_OVERALL = "reserveOverall";
+    private static final Set<String> SUMMARY_FIELDS = Set.of("schema", "alpha", "freezeSha256", "inventorySha256",
+            "parametersSha256", "manifestSha256s", "forbiddenWords", "zeroPair", "reserveDecisionRecordSha256",
+            "drawnWorkflows", "exports", "limitations");
+    private static final Set<String> ENTRY_FIELDS = Set.of("exportId", "kind", "placementCommitmentSha256",
+            "sealSha256", "armKeySha256", "placementSidecarSha256", "packetSetSha256", "frozenMapSha256",
+            "placementReportSha256", "featureReportSha256", "seedCheck", "commitmentAnchor", "placementFlags",
+            "featureFlags");
+
+    /** The packet directory and the seal file of one sealed export, as supplied to {@link #verifySummary}. */
+    record ExportMaterial(Path packets, Path seal) {}
+
+    /**
+     * A summary that {@link #verifySummary} has re-derived and found equal in every recorded field. Final,
+     * with a private constructor: it cannot be built outside {@code verifySummary}. It holds no key.
+     */
+    static final class Verified {
+        private final Summary summary;
+
+        private Verified(Summary summary) { this.summary = summary; }
+
+        String summarySha256() { return summary.sha256(); }
+        String freezeSha256() { return summary.freezeSha256(); }
+        String inventorySha256() { return summary.inventorySha256(); }
+        String parametersSha256() { return summary.parametersSha256(); }
+        /** The sealed (audited) export ids, sorted. */
+        List<String> sealedExportIds() { return List.copyOf(summary.exports().keySet()); }
+        String sealSha256(String exportId) { return entry(exportId).sealSha256(); }
+        String armKeySha256(String exportId) { return entry(exportId).armKeySha256(); }
+        String placementCommitmentSha256(String exportId) { return entry(exportId).placementCommitmentSha256(); }
+        String packetSetSha256(String exportId) { return entry(exportId).packetSetSha256(); }
+        String placementReportSha256(String exportId) { return entry(exportId).placementReportSha256(); }
+        String featureReportSha256(String exportId) { return entry(exportId).featureReportSha256(); }
+        String seedCheck(String exportId) { return entry(exportId).seedCheck(); }
+        String commitmentAnchor(String exportId) { return entry(exportId).commitmentAnchor(); }
+        List<String> placementFlags(String exportId) { return entry(exportId).placementFlags(); }
+        List<String> featureFlags(String exportId) { return entry(exportId).featureFlags(); }
+        SortedMap<String, String> zeroPair() { return Collections.unmodifiableSortedMap(summary.zeroPair()); }
+        /** The record digest, or {@link #NO_RECORD} when the class-B primary is zero-pair. */
+        String reserveDecisionRecordSha256() { return summary.reserveDecisionRecordSha256(); }
+        List<String> drawnWorkflows() { return summary.drawnWorkflows(); }
+        SortedMap<String, String> manifestSha256s() {
+            return Collections.unmodifiableSortedMap(summary.manifestSha256s());
+        }
+        List<String> forbiddenWords() { return summary.forbiddenWords(); }
+
+        private ExportEntry entry(String exportId) {
+            ExportEntry entry = summary.exports().get(exportId);
+            if (entry == null) throw new InvalidEvaluationAudits("No such sealed export in the verified summary");
+            return entry;
+        }
+    }
+
+    /**
+     * Verifies a written summary without opening any key and without writing anything. It re-runs the gate's
+     * freeze, manifest, completeness, zero-pair and decision-record steps (not the audits) and requires: the
+     * summary file (outside the working tree, named {@link #SUMMARY_FILE}) to hash to {@code expectedSha256}
+     * and to re-render byte-identically from a strict parse; its inventory, freeze (against the file AND the
+     * inventory) and parameters digests; the sealed set to equal {@code existingExportIds} and the material
+     * keys; the zero-pair map, record digest (or the no-record marker), drawn set, forbidden words, manifest
+     * role digests and per-export frozen-map digests to equal what is recomputed; per sealed export the seal's
+     * detached digest, its placement fields against the freeze, and the packet-set digest recomputed from the
+     * ACTUAL packets; each report file and its detached digest; the seed check and every flag re-derived from
+     * the report bytes (a seed check other than VERIFIED against the freeze anchor is refused); and the output
+     * directory to hold exactly the summary, its digest file and the expected report files.
+     *
+     * <p>Limits: the key digest and sidecar digest are copied from the seal (not recomputable without the key
+     * path); a zero-pair declaration and the decision record are only pre-checked here, so the skip-by-
+     * declaration path stays open until the FRB step has checked this summary against its own provenance in
+     * both directions BEFORE the FRB run starts.
+     */
+    static Verified verifySummary(Path summaryFile, String expectedSha256, FreezeInventory.Verified inventory,
+                                  Set<String> existingExportIds, List<ZeroPairExports.Declaration> zeroPairDeclarations,
+                                  Path reserveDecisionRecordFileOrNull, Path freezeFile, Map<String, Path> manifests,
+                                  Map<String, ExportMaterial> material, Path repoRoot) {
+        if (summaryFile == null || expectedSha256 == null || inventory == null || existingExportIds == null
+                || zeroPairDeclarations == null || freezeFile == null || manifests == null || material == null
+                || repoRoot == null)
+            throw new InvalidEvaluationAudits("Every input of the summary verification is required");
+        try {
+            return verification(summaryFile, expectedSha256, inventory, existingExportIds, zeroPairDeclarations,
+                    reserveDecisionRecordFileOrNull, freezeFile, manifests, material, repoRoot);
+        } catch (InvalidEvaluationAudits exception) {
+            throw exception;
+        } catch (RuntimeException | IOException exception) {
+            throw new InvalidEvaluationAudits(VERIFY_BLOCKED + exception.getClass().getSimpleName(), exception);
+        }
+    }
+
+    private static Verified verification(Path summaryFile, String expectedSha256, FreezeInventory.Verified inventory,
+            Set<String> existingExportIds, List<ZeroPairExports.Declaration> declarations, Path recordFile,
+            Path freezeFile, Map<String, Path> manifests, Map<String, ExportMaterial> material, Path repoRoot)
+            throws IOException {
+        Path file = summaryFile.toAbsolutePath();
+        Path directory = requireSummaryFile(file, expectedSha256, repoRoot);
+        byte[] bytes = Files.readAllBytes(file);
+        if (!FreezeRecord.sha256(bytes).equals(expectedSha256))
+            throw new InvalidEvaluationAudits("Summary digest differs from the recorded SHA-256");
+        requireDigestLine(file, expectedSha256);
+        Summary summary = parseSummary(bytes, expectedSha256);
+        if (!render(summary).equals(new String(bytes, StandardCharsets.UTF_8)))
+            throw new InvalidEvaluationAudits("Summary is not canonical");
+        if (summary.schema() != SCHEMA || !ALPHA_TEXT.equals(summary.alpha()) || !LIMITATIONS.equals(summary.limitations()))
+            throw new InvalidEvaluationAudits("Summary schema, alpha or limitations differ from the gate's");
+        FreezeInventory.requireFreezeUnchanged(freezeFile, inventory.freezeSha256());
+        FreezeRecord freeze = FreezeRecord.load(freezeFile);
+        FreezeInventory.requireFreezeUnchanged(freezeFile, inventory.freezeSha256());
+        requireSame("freezeSha256 against the file", FreezeRecord.sha256(freezeFile), summary.freezeSha256());
+        requireSame("freezeSha256 against the inventory", inventory.freezeSha256(), summary.freezeSha256());
+        requireSame("inventorySha256", inventory.inventorySha256(), summary.inventorySha256());
+        requireSame("parametersSha256", inventory.parametersSha256(), summary.parametersSha256());
+        SortedMap<String, String> roleDigests = new TreeMap<>();
+        Map<String, ResultsPipeline.FrozenCase> primary = new LinkedHashMap<>();
+        Map<String, ResultsPipeline.FrozenCase> reserve = new LinkedHashMap<>();
+        requireManifests(freeze, manifests, roleDigests, primary, reserve);
+        requireSame("manifestSha256s", roleDigests, summary.manifestSha256s());
+        Set<String> sealedIds = new TreeSet<>(summary.exports().keySet());
+        requireSame("sealed export set against the existing ids", new TreeSet<>(existingExportIds), sealedIds);
+        requireSame("sealed export set against the material", new TreeSet<>(material.keySet()), sealedIds);
+        Map<String, ArmKeySeal.Seal> seals = new TreeMap<>();
+        for (String id : sealedIds) {
+            ExportMaterial export = material.get(id);
+            if (export == null || export.packets() == null || export.seal() == null)
+                throw new InvalidEvaluationAudits("Export material is incomplete: " + id);
+            seals.put(id, ArmKeySeal.load(export.seal()));
+        }
+        SortedMap<String, String> zeroPair = requireZeroPair(declarations, sealedIds, existingExportIds, seals, inventory);
+        requireSame("zeroPair", zeroPair, summary.zeroPair());
+        Set<String> drawn = new TreeSet<>();
+        String recordDigest = requireDecisionRecord(recordFile, zeroPair, sealedIds, inventory, drawn);
+        requireSame("reserveDecisionRecordSha256", recordDigest, summary.reserveDecisionRecordSha256());
+        requireSame("drawnWorkflows", List.copyOf(drawn), summary.drawnWorkflows());
+        requireSame("forbiddenWords", List.copyOf(forbiddenWords(freeze)), summary.forbiddenWords());
+        for (String id : sealedIds) {
+            Map<String, Set<String>> frozen = frozenFor(id, primary, reserve, inventory, freeze);
+            requireExport(summary.exports().get(id), seals.get(id), material.get(id), freeze, frozen, directory);
+        }
+        requireDirectory(directory, sealedIds);
+        FreezeInventory.requireFreezeUnchanged(freezeFile, inventory.freezeSha256());
+        return new Verified(summary);
+    }
+
+    private static Path requireSummaryFile(Path file, String expectedSha256, Path repoRoot) throws IOException {
+        for (Path segment : file)
+            if ("..".equals(segment.toString())) throw new InvalidEvaluationAudits("Parent traversal refused");
+        if (!DIGEST.matcher(expectedSha256).matches())
+            throw new InvalidEvaluationAudits("A lowercase SHA-256 is required for the summary");
+        if (!SUMMARY_FILE.equals(file.getFileName().toString()) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+            throw new InvalidEvaluationAudits("Summary must be the regular file " + SUMMARY_FILE);
+        Path directory = file.getParent();
+        if (directory.toRealPath().startsWith(repoRoot.toRealPath()))
+            throw new InvalidEvaluationAudits("Summary must be outside the working tree");
+        return directory;
+    }
+
+    /** The detached digest file must hold exactly the digest and one line feed, as the gate writes it. */
+    private static void requireDigestLine(Path file, String digest) throws IOException {
+        Path detached = IntegritySupport.detached(file);
+        if (!Files.isRegularFile(detached, LinkOption.NOFOLLOW_LINKS)
+                || !(digest + "\n").equals(Files.readString(detached, StandardCharsets.UTF_8)))
+            throw new InvalidEvaluationAudits("Detached digest file is missing or differs: " + file.getFileName());
+    }
+
+    private static void requireSame(String what, Object recomputed, Object recorded) {
+        if (!recomputed.equals(recorded)) throw new InvalidEvaluationAudits(VERIFY_DIFFERS + what);
+    }
+
+    private static Summary parseSummary(byte[] bytes, String sha256) throws IOException {
+        JsonNode root = IntegritySupport.JSON.readTree(bytes);
+        IntegritySupport.fields(root, SUMMARY_FIELDS);
+        if (!root.get("schema").isIntegralNumber() || !root.get("schema").canConvertToInt())
+            throw new InvalidEvaluationAudits("Summary schema is not an integer");
+        SortedMap<String, ExportEntry> exports = new TreeMap<>();
+        JsonNode exportNodes = objectNode(root, "exports");
+        for (String id : fieldNames(exportNodes)) {
+            JsonNode node = exportNodes.get(id);
+            IntegritySupport.fields(node, ENTRY_FIELDS);
+            if (!id.equals(IntegritySupport.string(node, "exportId")))
+                throw new InvalidEvaluationAudits("Summary export key differs from its export id");
+            exports.put(id, new ExportEntry(id, IntegritySupport.string(node, "kind"),
+                    IntegritySupport.hash(node, "placementCommitmentSha256"), IntegritySupport.hash(node, "sealSha256"),
+                    IntegritySupport.hash(node, "armKeySha256"), IntegritySupport.hash(node, "placementSidecarSha256"),
+                    IntegritySupport.hash(node, "packetSetSha256"), IntegritySupport.hash(node, "frozenMapSha256"),
+                    IntegritySupport.hash(node, "placementReportSha256"),
+                    IntegritySupport.hash(node, "featureReportSha256"), IntegritySupport.string(node, "seedCheck"),
+                    IntegritySupport.string(node, "commitmentAnchor"), stringList(node, "placementFlags"),
+                    stringList(node, "featureFlags")));
+        }
+        return new Summary(root.get("schema").asInt(), IntegritySupport.string(root, "alpha"),
+                IntegritySupport.hash(root, "freezeSha256"), IntegritySupport.hash(root, "inventorySha256"),
+                IntegritySupport.hash(root, "parametersSha256"), stringMap(root, "manifestSha256s"),
+                stringList(root, "forbiddenWords"), stringMap(root, "zeroPair"),
+                IntegritySupport.string(root, "reserveDecisionRecordSha256"), stringList(root, "drawnWorkflows"),
+                exports, stringList(root, "limitations"), sha256);
+    }
+
+    private static JsonNode objectNode(JsonNode parent, String name) {
+        JsonNode node = parent.get(name);
+        if (node == null || !node.isObject()) throw new InvalidEvaluationAudits("Expected a JSON object: " + name);
+        return node;
+    }
+
+    private static List<String> fieldNames(JsonNode node) {
+        List<String> names = new ArrayList<>();
+        node.fieldNames().forEachRemaining(names::add);
+        return names;
+    }
+
+    private static SortedMap<String, String> stringMap(JsonNode parent, String name) {
+        JsonNode node = objectNode(parent, name);
+        SortedMap<String, String> map = new TreeMap<>();
+        for (String key : fieldNames(node)) {
+            if (!node.get(key).isTextual()) throw new InvalidEvaluationAudits("Expected text in " + name);
+            map.put(key, node.get(key).asText());
+        }
+        return map;
+    }
+
+    private static List<String> stringList(JsonNode parent, String name) {
+        JsonNode node = parent.get(name);
+        if (node == null || !node.isArray()) throw new InvalidEvaluationAudits("Expected a JSON array: " + name);
+        List<String> values = new ArrayList<>();
+        for (JsonNode element : node) {
+            if (!element.isTextual()) throw new InvalidEvaluationAudits("Expected text in " + name);
+            values.add(element.asText());
+        }
+        return List.copyOf(values);
+    }
+
+    /** One sealed export: every recorded field against the seal, the freeze, the actual packets and reports. */
+    private static void requireExport(ExportEntry entry, ArmKeySeal.Seal seal, ExportMaterial material,
+            FreezeRecord freeze, Map<String, Set<String>> frozen, Path directory) throws IOException {
+        String id = entry.exportId();
+        String commitment = freeze.placementCommitments().get(id);
+        requireSame(id + " kind", id.startsWith(CLASS_A_PREFIX) ? PlacementSidecar.CLASS_A : PlacementSidecar.CLASS_B,
+                entry.kind());
+        if (commitment == null || !id.equals(seal.placementExportId())
+                || !commitment.equals(seal.placementCommitmentSha256()))
+            throw new InvalidEvaluationAudits("The seal does not carry this export's frozen placement commitment");
+        requireSame(id + " placementCommitmentSha256", commitment, entry.placementCommitmentSha256());
+        requireSame(id + " sealSha256", IntegritySupport.detachedHash(material.seal()), entry.sealSha256());
+        requireSame(id + " armKeySha256", seal.armKeySha256(), entry.armKeySha256());
+        requireSame(id + " placementSidecarSha256", seal.placementSidecarSha256(), entry.placementSidecarSha256());
+        ArmKeySeal.verifyPackets(material.packets(), seal);
+        StringBuilder packetSet = new StringBuilder();
+        for (ArmKeySeal.PacketFile packet : seal.packetFiles())
+            packetSet.append(packet.name()).append(':').append(packet.sha256()).append('\n');
+        requireSame(id + " packetSetSha256", FreezeRecord.sha256(packetSet.toString().getBytes(StandardCharsets.UTF_8)),
+                entry.packetSetSha256());
+        requireSame(id + " frozenMapSha256", FreezeRecord.sha256(IntegritySupport.JSON
+                .writeValueAsString(new TreeMap<>(frozen)).getBytes(StandardCharsets.UTF_8)), entry.frozenMapSha256());
+        String stem = id.replace(':', '-');
+        byte[] placement = reportBytes(directory, stem + PLACEMENT_REPORT_SUFFIX, entry.placementReportSha256());
+        byte[] features = reportBytes(directory, stem + FEATURE_REPORT_SUFFIX, entry.featureReportSha256());
+        JsonNode placementReport = IntegritySupport.JSON.readTree(placement);
+        JsonNode featureReport = IntegritySupport.JSON.readTree(features);
+        String seedCheck = IntegritySupport.string(placementReport, "seedCheck");
+        String anchor = IntegritySupport.string(placementReport, "commitmentAnchor");
+        if (!VERIFIED.equals(seedCheck) || !FREEZE_ANCHOR.equals(anchor))
+            throw new InvalidEvaluationAudits("The recorded placement audit is not verified against the freeze");
+        requireSame(id + " seedCheck", seedCheck, entry.seedCheck());
+        requireSame(id + " commitmentAnchor", anchor, entry.commitmentAnchor());
+        requireSame(id + " placementFlags", placementFlagsFrom(placementReport), entry.placementFlags());
+        requireSame(id + " featureFlags", featureFlagsFrom(featureReport), entry.featureFlags());
+    }
+
+    private static byte[] reportBytes(Path directory, String name, String recordedSha256) throws IOException {
+        Path report = directory.resolve(name);
+        if (!Files.isRegularFile(report, LinkOption.NOFOLLOW_LINKS))
+            throw new InvalidEvaluationAudits("Report file is missing: " + name);
+        byte[] bytes = Files.readAllBytes(report);
+        requireSame(name + " digest", FreezeRecord.sha256(bytes), recordedSha256);
+        requireDigestLine(report, recordedSha256);
+        return bytes;
+    }
+
+    private static boolean flagged(JsonNode row) {
+        JsonNode flag = row == null ? null : row.get(FLAGGED);
+        if (flag == null || !flag.isBoolean()) throw new InvalidEvaluationAudits("A report row has no flagged value");
+        return flag.asBoolean();
+    }
+
+    private static List<String> placementFlagsFrom(JsonNode report) {
+        List<String> flags = new ArrayList<>();
+        rowFlags(objectNode(report, WORKFLOWS), PRIMARY, flags);
+        if (flagged(objectNode(report, OVERALL))) flags.add(PRIMARY + OVERALL_SUFFIX);
+        rowFlags(objectNode(report, RESERVE_WORKFLOWS), RESERVE, flags);
+        if (flagged(objectNode(report, RESERVE_OVERALL))) flags.add(RESERVE + OVERALL_SUFFIX);
+        Collections.sort(flags);
+        return List.copyOf(flags);
+    }
+
+    private static void rowFlags(JsonNode rows, String level, List<String> flags) {
+        for (String stem : fieldNames(rows))
+            if (flagged(rows.get(stem))) flags.add(level + ":" + stem);
+    }
+
+    private static List<String> featureFlagsFrom(JsonNode report) {
+        List<String> flags = new ArrayList<>();
+        featureGroupFlags(objectNode(report, WORKFLOWS), PRIMARY, flags);
+        featureFlags(objectNode(report, OVERALL), PRIMARY + OVERALL_SUFFIX, flags);
+        featureGroupFlags(objectNode(report, RESERVE_WORKFLOWS), RESERVE, flags);
+        featureFlags(objectNode(report, RESERVE_OVERALL), RESERVE + OVERALL_SUFFIX, flags);
+        Collections.sort(flags);
+        return List.copyOf(flags);
+    }
+
+    private static void featureGroupFlags(JsonNode groups, String level, List<String> flags) {
+        for (String stem : fieldNames(groups)) {
+            JsonNode features = groups.get(stem);
+            if (!features.isObject()) throw new InvalidEvaluationAudits("A feature report group is not an object");
+            featureFlags(features, level + ":" + stem, flags);
+        }
+    }
+
+    private static void featureFlags(JsonNode features, String prefix, List<String> flags) {
+        for (String name : fieldNames(features))
+            if (flagged(features.get(name))) flags.add(prefix + ":" + name);
+    }
+
+    /** The output directory holds the summary, its digest file and the expected report files, nothing else. */
+    private static void requireDirectory(Path directory, Set<String> sealedIds) throws IOException {
+        Set<String> expected = new TreeSet<>(List.of(SUMMARY_FILE, SUMMARY_FILE + SHA_SUFFIX));
+        for (String id : sealedIds) {
+            String stem = id.replace(':', '-');
+            for (String suffix : List.of(PLACEMENT_REPORT_SUFFIX, FEATURE_REPORT_SUFFIX)) {
+                expected.add(stem + suffix);
+                expected.add(stem + suffix + SHA_SUFFIX);
+            }
+        }
+        Set<String> actual = new TreeSet<>();
+        try (java.util.stream.Stream<Path> list = Files.list(directory)) {
+            for (Path path : list.toList()) {
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    throw new InvalidEvaluationAudits("The audit output directory holds something that is not a file");
+                actual.add(path.getFileName().toString());
+            }
+        }
+        if (!actual.equals(expected))
+            throw new InvalidEvaluationAudits("The audit output directory differs from the expected file set");
     }
 }
