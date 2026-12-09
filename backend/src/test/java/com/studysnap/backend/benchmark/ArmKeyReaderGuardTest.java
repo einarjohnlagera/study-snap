@@ -77,6 +77,8 @@ class ArmKeyReaderGuardTest {
             "LockReadiness", "PairEvidence", "QuestionStatus", "ReviewSets", "Expansion",
             "ArmSealOperator", "LockOperator", "PrimaryLockReadiness", "ExportOperator", "DecisionOperator",
             "ZeroPairExports");
+    /** The key-free run driver (5r-3b-1); held apart so the set above is untouched. */
+    private static final Set<String> KEY_FREE_RUN_DRIVER = Set.of("FrbRunOperator", "FrbRunManifest");
     private static final Set<String> LEGACY_READERS = Set.of("ScoreEvidence.java", "ResultsPipeline.java",
             "T2TriggerRecord.java");
     private static final Map<String, String> OPERATOR_TEST_EXCLUSIONS = Map.of(
@@ -274,6 +276,29 @@ class ArmKeyReaderGuardTest {
             for (String forbidden : List.of("ScoreEvidence.load(", "QualityScoreFiles.",
                     "ClassAScoreFilesV2.load(", "ArmKeyAccess.open(", "ArmKeySeal.verifyKeyBytes("))
                 if (source.contains(forbidden)) fail("FRB key-free class calls reader: " + name + " " + forbidden);
+        }
+    }
+
+    @Test void theKeyFreeRunDriverHasNoKeyReaderCalls() throws IOException {
+        Path dir = directory();
+        for (String name : KEY_FREE_RUN_DRIVER) {
+            Path file = dir.resolve(name + ".java");
+            if (!Files.isRegularFile(file)) fail("Missing run driver class: " + name);
+            String source = stripComments(Files.readString(file));
+            Map<String, Integer> found = scan(source);
+            if (!found.isEmpty()) fail("Run driver class has reader: " + name + " " + found);
+            for (String forbidden : List.of("ScoreEvidence.load(", "QualityScoreFiles.",
+                    "ClassAScoreFilesV2.load(", "ArmKeyAccess.open(", "ArmKeySeal.verifyKeyBytes("))
+                if (source.contains(forbidden)) fail("Run driver class calls reader: " + name + " " + forbidden);
+        }
+    }
+
+    @Test void noPackageFileReferencesTheKeyGateAsAMethodReference() throws IOException {
+        String needle = "ArmKeyAccess::" + "open";
+        try (Stream<Path> files = Files.list(directory())) {
+            for (Path file : files.filter(path -> path.toString().endsWith(".java")).toList())
+                if (stripComments(Files.readString(file)).contains(needle))
+                    fail("Method reference to the key gate: " + file.getFileName());
         }
     }
 
