@@ -29,6 +29,17 @@ class FrbRunOperatorKeyedTest {
 
     record Result(int code, String text) {}
 
+    @Test void theRealEnvironmentUsesTheRealChecksAndTheSuppliedOpener() {
+        FrbRunOperator.KeyOpener opener = (request, instant) -> null;
+        FrbRunOperator.Environment environment = FrbRunOperator.real(temp, CLOCK, opener);
+
+        assertThat(environment.synthetic()).isFalse();
+        assertThat(environment.freezeCheck()).isSameAs(FrbRunOperator.REAL_FREEZE_CHECK);
+        assertThat(environment.provenance()).isSameAs(FrbRunOperator.REAL_PROVENANCE);
+        assertThat(environment.opener()).isSameAs(opener);
+        assertThat(FrbRunOperator.real(temp, CLOCK).opener()).isSameAs(FrbRunOperator.REFUSING_OPENER);
+    }
+
     private final class Rig {
         final FrbRunFixtures.Whole whole;
         final Path root;
@@ -43,8 +54,10 @@ class FrbRunOperatorKeyedTest {
         Path key;
         Path finding;
 
-        Rig(boolean keyed) throws Exception {
-            whole = FrbRunFixtures.whole(temp);
+        Rig(boolean keyed) throws Exception { this(FrbRunFixtures.whole(temp), keyed); }
+
+        Rig(FrbRunFixtures.Whole prepared, boolean keyed) throws Exception {
+            whole = prepared;
             root = Files.createDirectories(temp.toRealPath().resolve("owner"));
             manifestFile = root.resolve("manifest.json");
             manifest = FrbRunFixtures.manifest(whole, null, null);
@@ -120,6 +133,16 @@ class FrbRunOperatorKeyedTest {
             return new Result(code, bytes.toString(StandardCharsets.UTF_8));
         }
 
+        java.util.concurrent.atomic.AtomicInteger countOpens() {
+            java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+            env = new FrbRunOperator.Environment(env.repoRoot(), CLOCK, true, env.freezeCheck(),
+                    env.operator(), env.provenance(), (request, instant) -> {
+                        calls.incrementAndGet();
+                        return FrbRunOperatorTest.realOpen(request, instant);
+                    });
+            return calls;
+        }
+
         void assertFailure(String step, String type, String reason) {
             Result result = go("run");
             assertThat(result.code()).isEqualTo(1);
@@ -127,6 +150,254 @@ class FrbRunOperatorKeyedTest {
                     .contains(FAIL).doesNotContain("STEP frb ").doesNotContain(temp.toString());
             if (log != null) assertThat(log).doesNotExist();
         }
+    }
+
+    private Rig mixedRig() throws Exception { return mixedRig(false); }
+
+    private Rig mixedRig(boolean keyedClassB) throws Exception {
+        FrbRunFixtures.MixedBase base = FrbRunFixtures.mixedBase(temp, keyedClassB);
+        WholeRunZeroPairFixtures.Built built = base.built();
+        Path out = base.exportsDirectory();
+        ResultsPipeline.ArmFiles mini = built.run.baselineMini();
+        ResultsPipeline.ArmFiles paid = built.run.baseline41();
+        ResultsPipeline.ArmFiles fresh = built.run.candidate();
+        ClassABlindPacketExport.Export miniExport = ClassABlindPacketExport.exportScoped(
+                new ClassABlindPacketExport.ArmSource(Stage1Receipt.read(mini.receipt()), mini.delivered(), null, null),
+                new ClassABlindPacketExport.ArmSource(Stage1Receipt.read(fresh.receipt()), fresh.delivered(), null, null),
+                built.miniArm, built.freshArm, out.resolve("mini-packets"), out.resolve("mini-arm.jsonl"),
+                built.run.freeze(), built.run.manifests().get(WholeRunZeroPairFixtures.PRIMARY_MANIFEST),
+                built.miniId, built.miniSecret);
+        ClassBBlindPacketExport.ScopedExport classB = ClassBBlindPacketExport.exportScoped(List.of(
+                new ClassABlindPacketExport.ArmSource(Stage1Receipt.read(mini.receipt()), mini.delivered(), null, null),
+                new ClassABlindPacketExport.ArmSource(Stage1Receipt.read(paid.receipt()), paid.delivered(), null, null),
+                new ClassABlindPacketExport.ArmSource(Stage1Receipt.read(fresh.receipt()), fresh.delivered(), null, null)),
+                Map.of(built.miniArm, ClassBScoreAggregator.Arm.BASELINE,
+                        built.paidArm, ClassBScoreAggregator.Arm.BASELINE,
+                        built.freshArm, ClassBScoreAggregator.Arm.CANDIDATE), out.resolve("b-packets"),
+                out.resolve("b-arm.jsonl"), built.run.freeze(),
+                built.run.manifests().get(WholeRunZeroPairFixtures.CLASS_B_MANIFEST), built.classBSecret);
+        Path absentPaid = Files.writeString(out.resolve("paid.exclusions.jsonl"), "");
+        WholeRunZeroPairFixtures.Exports declarations = new WholeRunZeroPairFixtures.Exports(
+                new ZeroPairExports.Declaration(built.miniId, miniExport.exclusions(), miniExport.exclusionsSha256()),
+                new ZeroPairExports.Declaration(built.paidId, absentPaid, FreezeRecord.sha256(absentPaid)),
+                new ZeroPairExports.Declaration(WholeRunZeroPairFixtures.CLASS_B_ID, classB.exclusionsFile(),
+                        classB.exclusionsSha256()));
+        FrbRunFixtures.Whole whole = new FrbRunFixtures.Whole(built, declarations, base.inventory(),
+                base.inventorySha256(), out);
+        Rig rig = new Rig(whole, false);
+        Path exportRoot = miniExport.armKey().getParent();
+        rig.key = miniExport.armKey();
+        Path packets = exportRoot.resolve("mini-packets");
+        PairMap pairs = PairMap.fromPackets(packets);
+        rig.finding = ArmKeyGateFixtures.findings(exportRoot);
+        Path findings = rig.finding.getParent();
+        Path registry = findings.resolve("seeds.json");
+        Files.writeString(registry, "{\"seed\":\"synthetic-seed-123456789\",\"streams\":["
+                + "{\"workflow\":\"NOTE_ADAPTIVE\",\"purpose\":\"SPOT_CHECK\",\"rounds\":1},"
+                + "{\"workflow\":\"NOTE_ADAPTIVE\",\"purpose\":\"EXPANSION\",\"rounds\":3},"
+                + "{\"workflow\":\"TEACHER_QUIZ\",\"purpose\":\"SPOT_CHECK\",\"rounds\":1},"
+                + "{\"workflow\":\"TEACHER_QUIZ\",\"purpose\":\"EXPANSION\",\"rounds\":3}]}");
+        Files.writeString(IntegritySupport.detached(registry), FreezeRecord.sha256(registry));
+        Path draw = findings.resolve("draws.jsonl");
+        Set<String> selected = new java.util.HashSet<>();
+        for (String workflow : List.of(WholeRunZeroPairFixtures.NOTE, WholeRunZeroPairFixtures.TEACHER)) {
+            DrawLog.Entry entry = PairSampler.draw(SeedStreamRegistry.load(registry), new DrawLog(draw), pairs,
+                    workflow, SeedStreamRegistry.SPOT_CHECK, 1,
+                    pairs.pairs().stream().map(PairMap.Pair::id)
+                            .filter(id -> workflow.equals(pairs.workflowOf(id))).toList(), 1,
+                    "2026-11-16T00:00:30Z");
+            selected.addAll(entry.selectedPairIds());
+        }
+        List<String> pRows = new ArrayList<>();
+        List<String> sRows = new ArrayList<>();
+        List<String> hRows = new ArrayList<>();
+        for (String id : pairs.blindItemIds().stream().sorted().toList()) {
+            pRows.add(ClassAAdjudicationFixture.scorer(id, "P", "C", false).toString());
+            sRows.add(ClassAAdjudicationFixture.scorer(id, "S", "C", false).toString());
+            if (selected.contains(pairs.pairOf(id)))
+                hRows.add(ClassAAdjudicationFixture.human(id, "C", false).toString());
+        }
+        Path p = Files.writeString(findings.resolve("p.jsonl"), String.join("\n", pRows) + "\n");
+        Path s = Files.writeString(findings.resolve("s.jsonl"), String.join("\n", sRows) + "\n");
+        Path h = Files.writeString(findings.resolve("human.jsonl"), String.join("\n", hRows) + "\n");
+        rig.seal = exportRoot.resolve("seal.json");
+        ArmKeySeal.Seal sealed = ArmKeySeal.seal(rig.key, packets, rig.seal, ArmKeyGateFixtures.SEALED,
+                PlacementSidecar.beside(rig.key));
+        rig.lock = exportRoot.resolve("primary-lock.json");
+        LockRecord.create(rig.lock, LockRecord.Kind.PRIMARY, sealed.workflowStems(),
+                List.of(p, s, h, draw, registry), sealed, rig.seal, files -> {}, ArmKeyGateFixtures.LOCKED);
+        rig.log = rig.root.resolve("mixed-access.jsonl");
+        rig.note = rig.root.resolve("mixed-anchor.json");
+        rig.writeNote(new LockAnchors.LogHead(0, null), List.of(LockAnchors.anchorOf(rig.lock, rig.seal)));
+        FrbRunManifest.Stores stores = new FrbRunManifest.Stores(rig.root.resolve("mixed-safety"),
+                rig.root.resolve("mixed-disputes"), rig.root.resolve("mixed-reviews"));
+        PostLockContext context = new PostLockContext(rig.lock, findings, packets, rig.seal,
+                rig.manifest.parameters());
+        SafetyFindingStore.init(stores.safety(), context, ArmKeyGateFixtures.OPENED);
+        EvidenceDisputeStore.init(stores.disputes(), context, ArmKeyGateFixtures.OPENED);
+        ReviewRecordStore.init(stores.reviews(), context, ArmKeyGateFixtures.OPENED);
+        FrbRunManifest.Primary primary = new FrbRunManifest.Primary(FrbRunManifest.CLASS_A, rig.log, rig.note,
+                rig.key, rig.seal, rig.lock, findings, packets, miniExport.exclusions(),
+                miniExport.exclusionsSha256(), new FrbRunManifest.ClassAFiles(p, s, h, draw, registry),
+                null, stores);
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "primaries", List.of(primary));
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "zeroPairs", keyedClassB ? List.of()
+                : rig.manifest.zeroPairs().stream()
+                        .filter(item -> item.exportId().equals(WholeRunZeroPairFixtures.CLASS_B_ID)).toList());
+        if (keyedClassB) addKeyedClassB(rig, classB, out);
+        Files.delete(rig.manifest.notedHeads());
+        Files.delete(rig.manifest.costReport());
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "notedHeadsSha256", null);
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "costReportSha256", null);
+        rig.publish();
+        Result headsResult = rig.go("heads");
+        assertThat(headsResult.code()).as(headsResult.text()).isZero();
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "notedHeadsSha256",
+                FreezeRecord.sha256(rig.manifest.notedHeads()));
+        rig.publish();
+        assertThat(rig.go("cost-report").code()).isZero();
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "costReportSha256",
+                FreezeRecord.sha256(rig.manifest.costReport()));
+        rig.publish();
+        return rig;
+    }
+
+    private void addKeyedClassB(Rig rig, ClassBBlindPacketExport.ScopedExport exported, Path out) throws Exception {
+        Path packets = out.resolve("b-packets");
+        Path key = out.resolve("b-arm.jsonl");
+        Path findingDir = Files.createDirectories(out.resolve("b-findings"));
+        Path scores = findingDir.resolve("scores.jsonl");
+        List<String> rows = new ArrayList<>();
+        for (ClassBScoreFiles.BlindItem item : exported.export().manifest()) {
+            ObjectNode row = IntegritySupport.JSON.createObjectNode();
+            row.put("itemId", item.itemId()).put("workflow", WholeRunZeroPairFixtures.TIP).put("round", 1)
+                    .put("scorerId", "HUMAN_OWNER").put("scorerKind", "HUMAN")
+                    .put("taskFulfilled", true).put("grounded", true).put("actionable", true)
+                    .put("noCriticalMisleading", true).put("critical", false)
+                    .put("borderline", false).put("adjudication", false).putNull("reasonCode");
+            rows.add(row.toString());
+        }
+        Files.write(scores, rows);
+        Path seal = out.resolve("b-seal.json");
+        ArmKeySeal.Seal sealed = ArmKeySeal.seal(key, packets, seal, ArmKeyGateFixtures.SEALED,
+                PlacementSidecar.beside(key));
+        Path lock = out.resolve("b-primary-lock.json");
+        LockRecord locked = LockRecord.create(lock, LockRecord.Kind.PRIMARY, sealed.workflowStems(),
+                List.of(scores), sealed, seal, files -> {}, ArmKeyGateFixtures.LOCKED);
+        Map<String, ClassBScoreFiles.ScorerKind> scorers = Map.of("HUMAN_OWNER", ClassBScoreFiles.ScorerKind.HUMAN);
+        ClassBScoreFiles.Validated validated = ClassBScoreFiles.validate(scores, exported.export().manifest(), scorers);
+        List<ReserveDecisionRecord.WorkflowDecision> decisions = ReserveDecisionRecord.compute(packets, validated,
+                ClassAScoreSchemaV2Test.MAPPING, Set.of(WholeRunZeroPairFixtures.TIP));
+        Path record = rig.root.resolve("b-decision.json");
+        ReserveDecisionRecord.create(record, decisions, locked, lock, scores, packets, seal,
+                "2026-11-16T00:03:00Z");
+        Path log = rig.root.resolve("b-access.jsonl");
+        Path note = rig.root.resolve("b-anchor.json");
+        Files.writeString(note, LockAnchors.render(new LockAnchors.Noted(
+                List.of(LockAnchors.anchorOf(lock, seal)), new LockAnchors.LogHead(0, null))));
+        FrbRunManifest.Stores stores = new FrbRunManifest.Stores(rig.root.resolve("b-safety"),
+                rig.root.resolve("b-disputes"), rig.root.resolve("b-reviews"));
+        PostLockContext context = new PostLockContext(lock, findingDir, packets, seal, rig.manifest.parameters());
+        SafetyFindingStore.init(stores.safety(), context, ArmKeyGateFixtures.OPENED);
+        EvidenceDisputeStore.init(stores.disputes(), context, ArmKeyGateFixtures.OPENED);
+        ReviewRecordStore.init(stores.reviews(), context, ArmKeyGateFixtures.OPENED);
+        FrbRunManifest.Primary primary = new FrbRunManifest.Primary(FrbRunManifest.CLASS_B_PRIMARY, log, note,
+                key, seal, lock, findingDir, packets, exported.exclusionsFile(), exported.exclusionsSha256(),
+                null, new FrbRunManifest.ClassBFiles(scores, Map.of("HUMAN_OWNER", "HUMAN")), stores);
+        List<FrbRunManifest.Primary> primaries = new ArrayList<>(rig.manifest.primaries());
+        primaries.add(primary);
+        primaries.sort(java.util.Comparator.comparing(item -> item.accessLog().toString()));
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "primaries", primaries);
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "reserveRecord", record);
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "verification", new FrbRunManifest.Verification(
+                packets, seal, scores, Map.of("HUMAN_OWNER", "HUMAN"), List.of(WholeRunZeroPairFixtures.TIP), lock));
+    }
+
+    @Test void theMixedRunCompletesAndPrintsTheT1FailureCauseAndDecisions() throws Exception {
+        Rig rig = mixedRig();
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                sources -> {
+                    assertThat(sources.costApproval()).isEqualTo(rig.manifest.costReportSha256() == null ? null
+                            : new ProductionSwitchEligibility.CostApprovalInput(rig.manifest.costReport(),
+                                    rig.manifest.costReportSha256()));
+                    assertThat(sources.costLedgers()).isEqualTo(FrbRunOperator.costLedgers(rig.manifest));
+                    return FrbOperator.run(sources);
+                }, rig.env.provenance(), (request, instant) -> {
+                    calls.incrementAndGet();
+                    return FrbRunOperatorTest.realOpen(request, instant);
+                });
+
+        Result result = rig.go("run");
+
+        assertThat(result.text()).as(result.text()).contains("STEP open PASS");
+        assertThat(result.code()).as(result.text()).isZero();
+        assertThat(result.text()).contains("classification=RETURN_TO_OWNER", "T1", "decision ", "RESULT PASS")
+                .doesNotContain(temp.toString());
+        assertThat(calls.get()).isEqualTo(1);
+        assertThat(ArmKeyAccess.validateAccessLog(rig.log)).hasSize(1);
+    }
+
+    @Test void aKeyedClassBPrimaryWithNoDrawnReservesCompletesWithTwoOpens() throws Exception {
+        Rig rig = mixedRig(true);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<ArmKeyAccess.OpenedKey> classBOpened =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<ResultsPipeline.ProvenanceLogs> provenanceSeen =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        List<FrbRunOperator.OpenRequest> requests = new ArrayList<>();
+        List<String> instants = new ArrayList<>();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                sources -> {
+                    assertThat(sources.bundleSources().classB().primary().key()).isSameAs(classBOpened.get());
+                    assertThat(sources.frb().provenance()).isSameAs(provenanceSeen.get());
+                    return FrbOperator.run(sources);
+                }, (run, frb) -> {
+                    provenanceSeen.set(frb.provenance());
+                    return FrbProvenance.verify(run, frb);
+                }, (request, instant) -> {
+                    calls.incrementAndGet();
+                    requests.add(request);
+                    instants.add(instant);
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    if (FrbRunManifest.CLASS_B_PRIMARY.equals(ArmKeySeal.load(request.seal()).placementExportId()))
+                        classBOpened.set(opened);
+                    return opened;
+                });
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).as(result.text()).isZero();
+        assertThat(result.text()).contains("STEP open PASS", "STEP verify-summary PASS", "STEP provenance PASS",
+                "STEP cross-check PASS", "STEP frb PASS", "decision ", "RESULT PASS")
+                .doesNotContain(temp.toString());
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(classBOpened.get()).isNotNull();
+        assertThat(requests.stream().map(item -> item.accessLog().toString()).toList()).isSorted();
+        assertThat(instants).containsOnly(CLOCK.instant().toString());
+        assertThat(requests).allSatisfy(request -> {
+            assertThat(request.kinds()).containsExactly(LockRecord.Kind.PRIMARY);
+            assertThat(request.bindings()).hasSize(1);
+            assertThat(request.purpose()).isEqualTo(FrbRunOperator.PURPOSE);
+        });
+    }
+
+    @Test void aFreezeChangeAfterTheKeyedOperatorSuppressesDecisions() throws Exception {
+        Rig rig = mixedRig();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                sources -> {
+                    FrbOperator.Outcome outcome = FrbOperator.run(sources);
+                    try { Files.writeString(rig.manifest.freeze(), " ", java.nio.file.StandardOpenOption.APPEND); }
+                    catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+                    return outcome;
+                }, rig.env.provenance(), FrbRunOperatorTest::realOpen);
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP frb PASS", "STEP freeze-unchanged-after FAIL",
+                "keys were opened; the access log records it")
+                .doesNotContain("decision ", temp.toString());
     }
 
     @Test void m31DroppedCrossCheckCallIsKilledByExtraProvenanceZeroPairHash() throws Exception {
@@ -162,13 +433,123 @@ class FrbRunOperatorKeyedTest {
         assertThat(check.code()).isZero();
         assertThat(check.text()).contains("shape keyed opens=1");
         assertThat(run.code()).isEqualTo(1);
-        assertThat(run.text()).contains("STEP shape FAIL InvalidFrbRun "
+        assertThat(run.text()).contains("STEP shape PASS").contains("STEP open FAIL InvalidFrbRun "
                 + FrbRunOperator.Reason.KEYED_OWED.text());
+        assertThat(rig.log).doesNotExist();
+    }
+
+    @Test void aRealOpenAppendsOnceThenTheAuditRefusesAnUncommittedSyntheticSecret() throws Exception {
+        Rig rig = new Rig(true);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    calls.incrementAndGet();
+                    return FrbRunOperatorTest.realOpen(request, instant);
+                });
+
+        Result first = rig.go("run");
+        assertThat(first.code()).isEqualTo(1);
+        assertThat(first.text()).contains("STEP open PASS").contains("STEP audits FAIL InvalidEvaluationAudits")
+                .contains("keys were opened; the access log records it").doesNotContain(temp.toString());
+        assertThat(calls.get()).isEqualTo(1);
+        assertThat(ArmKeyAccess.validateAccessLog(rig.log)).hasSize(1);
+
+        Result second = rig.go("run");
+        assertThat(second.code()).isEqualTo(1);
+        assertThat(second.text()).contains("STEP anchors FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.EXACT_HEAD.text()).doesNotContain("keys were opened");
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @Test void anOpenerThatThrowsAfterAppendingStillReportsAnOpenedKey() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    FrbRunOperatorTest.realOpen(request, instant);
+                    throw new IllegalStateException("private exception message");
+                });
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP open FAIL IllegalStateException")
+                .contains("keys were opened; the access log records it")
+                .doesNotContain("private exception message", temp.toString());
+        assertThat(ArmKeyAccess.validateAccessLog(rig.log)).hasSize(1);
+    }
+
+    @Test void aNewManifestAtTheGrownHeadCanReopenExactlyOnce() throws Exception {
+        Rig rig = new Rig(true);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    calls.incrementAndGet();
+                    return FrbRunOperatorTest.realOpen(request, instant);
+                });
+        assertThat(rig.go("run").code()).isEqualTo(1);
+        rig.writeNote(LockAnchors.headOf(rig.log), List.of(LockAnchors.anchorOf(rig.lock, rig.seal)));
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "report", rig.root.resolve("report-next.json"));
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "auditDirectory", rig.root.resolve("audits-next"));
+        rig.publish();
+
+        Result resumed = rig.go("run");
+
+        assertThat(resumed.text()).contains("STEP open PASS").contains("keys were opened; the access log records it");
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(ArmKeyAccess.validateAccessLog(rig.log)).hasSize(2);
+    }
+
+    @Test void aReturningOpenerWithoutExactlyOneEntryIsRefused() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> null);
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP open FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.OPEN_RESULT.text()).doesNotContain("keys were opened");
+        assertThat(rig.log).doesNotExist();
+    }
+
+    @Test void aGrownLogWithTheWrongPurposeIsAnOpenedKeyButAnInvalidResult() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    try {
+                        ObjectNode entry = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(request.accessLog()));
+                        entry.put("purpose", "wrong-purpose");
+                        Files.writeString(request.accessLog(), entry + "\n");
+                    } catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+                    return opened;
+                });
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP open FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.OPEN_RESULT.text(), "keys were opened; the access log records it")
+                .doesNotContain(temp.toString());
+    }
+
+    @Test void anExistingOutputStopsBeforeTheFirstOpenerCall() throws Exception {
+        Rig rig = new Rig(true);
+        var calls = rig.countOpens();
+        Files.writeString(rig.manifest.report(), "owner output");
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP outputs-absent FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.OUTPUT_EXISTS.text()).doesNotContain("STEP open ", temp.toString());
+        assertThat(calls.get()).isZero();
         assertThat(rig.log).doesNotExist();
     }
 
     @Test void m52ReserveKindOnAClassAPrimaryLockFailsBeforeShape() throws Exception {
         Rig rig = new Rig(true);
+        var calls = rig.countOpens();
         Files.delete(rig.lock);
         Files.delete(IntegritySupport.detached(rig.lock));
         ArmKeySeal.Seal sealed = ArmKeySeal.load(rig.seal);
@@ -176,10 +557,12 @@ class FrbRunOperatorKeyedTest {
                 sealed, rig.seal, paths -> {}, ArmKeyGateFixtures.LOCKED);
 
         rig.assertFailure("locks", "InvalidFrbRun", FrbRunOperator.Reason.BINDING.text());
+        assertThat(calls.get()).isZero();
     }
 
     @Test void m53OneExtraValidAnchorFailsTheExactSetCheck() throws Exception {
         Rig rig = new Rig(true);
+        var calls = rig.countOpens();
         Path extra = rig.lock.resolveSibling("extra-lock.json");
         ArmKeySeal.Seal sealed = ArmKeySeal.load(rig.seal);
         LockRecord.create(extra, LockRecord.Kind.RESERVE, sealed.workflowStems(), List.of(rig.finding),
@@ -188,10 +571,12 @@ class FrbRunOperatorKeyedTest {
                 LockAnchors.anchorOf(extra, rig.seal)));
 
         rig.assertFailure("anchors", "InvalidFrbRun", FrbRunOperator.Reason.ANCHOR_SET.text());
+        assertThat(calls.get()).isZero();
     }
 
     @Test void m54AnExistingUnanchoredEntryFailsEvenWhenNotedAtItsHead() throws Exception {
         Rig rig = new Rig(true);
+        var calls = rig.countOpens();
         writeEntry(rig.log, "a".repeat(64), ArmKeySeal.load(rig.seal).armKeySha256());
         rig.writeNote(LockAnchors.headOf(rig.log), List.of(LockAnchors.anchorOf(rig.lock, rig.seal)));
 
@@ -200,10 +585,12 @@ class FrbRunOperatorKeyedTest {
         assertThat(result.code()).isEqualTo(1);
         assertThat(result.text()).contains("STEP anchors FAIL InvalidLockAnchor").doesNotContain("STEP frb ");
         assertThat(Files.readAllLines(rig.log)).hasSize(1);
+        assertThat(calls.get()).isZero();
     }
 
     @Test void m55AnEntryAppendedAfterTheNoteFailsExactHead() throws Exception {
         Rig rig = new Rig(true);
+        var calls = rig.countOpens();
         writeEntry(rig.log, IntegritySupport.detachedHash(rig.lock), ArmKeySeal.load(rig.seal).armKeySha256());
 
         Result result = rig.go("run");
@@ -212,6 +599,7 @@ class FrbRunOperatorKeyedTest {
         assertThat(result.text()).contains("STEP anchors FAIL InvalidFrbRun "
                 + FrbRunOperator.Reason.EXACT_HEAD.text()).doesNotContain("STEP frb ");
         assertThat(Files.readAllLines(rig.log)).hasSize(1);
+        assertThat(calls.get()).isZero();
     }
 
     @Test void aPreviouslyAnchoredEntryForTheWrongSealIsRefusedBeforeAnotherOpen() throws Exception {
@@ -460,5 +848,202 @@ class FrbRunOperatorKeyedTest {
         entry.putArray("lockSha256s").add(lockHash);
         entry.put("armKeySha256", keyHash);
         Files.writeString(log, IntegritySupport.JSON.writeValueAsString(entry) + "\n");
+    }
+
+    @FunctionalInterface private interface AfterPrepare { void change() throws Exception; }
+
+    private Result runWithAfterPrepareChange(Rig rig, AfterPrepare change) {
+        rig.properties.put("mode", "run");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        PrintStream out = new PrintStream(bytes, true, StandardCharsets.UTF_8) {
+            @Override public void println(String line) {
+                super.println(line);
+                if (line.equals("STEP outputs-absent PASS")) {
+                    try { change.change(); }
+                    catch (Exception exception) { throw new IllegalStateException(exception); }
+                }
+            }
+        };
+        int code = FrbRunOperator.execute(rig.properties, out, rig.env);
+        return new Result(code, bytes.toString(StandardCharsets.UTF_8));
+    }
+
+    private static void replaceEntryField(Path log, String field, String value) throws Exception {
+        ObjectNode entry = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(log));
+        entry.put(field, value);
+        Files.writeString(log, entry + "\n");
+    }
+
+    private static void assertOpenedInvalidResult(Result result, Path root) {
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP open FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.OPEN_RESULT.text(), "keys were opened; the access log records it")
+                .doesNotContain("STEP frb ", root.toString());
+    }
+
+    @Test void k1ReportCreatedAfterPrepareFailsAtPreOpen() throws Exception {
+        Rig rig = new Rig(true);
+        var calls = rig.countOpens();
+        Result result = runWithAfterPrepareChange(rig, () -> Files.writeString(rig.manifest.report(), "late"));
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP outputs-absent PASS", "STEP pre-open FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.OUTPUT_EXISTS.text()).doesNotContain("STEP open ", temp.toString());
+        assertThat(calls.get()).isZero();
+    }
+
+    @Test void k2AuditDirectoryCreatedAfterPrepareFailsAtPreOpen() throws Exception {
+        Rig rig = new Rig(true);
+        var calls = rig.countOpens();
+        Result result = runWithAfterPrepareChange(rig, () -> Files.createDirectories(rig.manifest.auditDirectory()));
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP outputs-absent PASS", "STEP pre-open FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.OUTPUT_EXISTS.text()).doesNotContain("STEP open ", temp.toString());
+        assertThat(calls.get()).isZero();
+    }
+
+    @Test void k7LogGrownAfterPrepareFailsAtPreOpen() throws Exception {
+        Rig rig = new Rig(true);
+        var calls = rig.countOpens();
+        Result result = runWithAfterPrepareChange(rig, () -> writeEntry(rig.log,
+                IntegritySupport.detachedHash(rig.lock), ArmKeySeal.load(rig.seal).armKeySha256()));
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP outputs-absent PASS", "STEP pre-open FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.EXACT_HEAD.text()).doesNotContain("STEP open ", temp.toString());
+        assertThat(calls.get()).isZero();
+    }
+
+    @Test void k9TwoValidAppendsAreAnOpenedButInvalidResult() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    try {
+                        ObjectNode first = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(request.accessLog()));
+                        ArmKeyAccess.append(request.accessLog(), first);
+                    } catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+                    return opened;
+                });
+        Result result = rig.go("run");
+        assertOpenedInvalidResult(result, temp);
+        assertThat(ArmKeyAccess.validateAccessLog(rig.log)).hasSize(2);
+    }
+
+    @Test void k11WrongLockHashIsAnOpenedButInvalidResult() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    try {
+                        ObjectNode entry = (ObjectNode) IntegritySupport.JSON.readTree(Files.readString(request.accessLog()));
+                        entry.putArray("lockSha256s").add("b".repeat(64));
+                        Files.writeString(request.accessLog(), entry + "\n");
+                    } catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+                    return opened;
+                });
+        Result result = rig.go("run");
+        assertOpenedInvalidResult(result, temp);
+        assertThat(ArmKeyAccess.validateAccessLog(rig.log)).hasSize(1);
+    }
+
+    @Test void k12WrongOpenedAtIsAnOpenedButInvalidResult() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    try { replaceEntryField(request.accessLog(), "openedAtUtc", ArmKeyGateFixtures.OPENED); }
+                    catch (Exception exception) { throw new IllegalStateException(exception); }
+                    return opened;
+                });
+        Result result = rig.go("run");
+        assertOpenedInvalidResult(result, temp);
+    }
+
+    @Test void k13NullOpenedKeyAfterAppendIsAnInvalidResult() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    FrbRunOperatorTest.realOpen(request, instant);
+                    return null;
+                });
+        Result result = rig.go("run");
+        assertOpenedInvalidResult(result, temp);
+    }
+
+    @Test void k5KeyedCrossCheckRejectsAnExtraProvenanceFact() throws Exception {
+        Rig rig = mixedRig();
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                sources -> { calls.incrementAndGet(); return FrbOperator.run(sources); },
+                (run, frb) -> {
+                    FrbProvenance.Verified real = FrbProvenance.verify(run, frb);
+                    Map<String, String> hashes = new TreeMap<>(real.hashes());
+                    hashes.put("zeroPair[CLASS_A:EXTRA].exclusions", "a".repeat(64));
+                    return new FrbProvenance.Verified(real.record(), real.minimumPrimaryOpen(), hashes,
+                            real.zeroPairs(), real.decisions());
+                }, FrbRunOperatorTest::realOpen);
+        Result result = rig.go("run");
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP cross-check FAIL InvalidFrbRun "
+                + FrbRunOperator.Reason.CROSS_ZERO_PAIR_EXTRA.text(), "keys were opened; the access log records it")
+                .doesNotContain("STEP frb ", "decision ", temp.toString());
+        assertThat(calls.get()).isZero();
+    }
+
+    @Test void k6FailedKeyedOutcomeIsReportedAsFailure() throws Exception {
+        Rig rig = mixedRig();
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                sources -> {
+                    FrbOperator.Outcome real = FrbOperator.run(sources);
+                    return new FrbOperator.Outcome(real.completedSteps(), FrbOperator.Step.SWITCH_CHECK,
+                            "SyntheticFailure: synthetic", real.assembled(), real.built(),
+                            real.classifications(), real.decisions(), null);
+                }, rig.env.provenance(), FrbRunOperatorTest::realOpen);
+        Result result = rig.go("run");
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP frb FAIL OutcomeFailure SWITCH_CHECK SyntheticFailure",
+                "keys were opened; the access log records it", "RESULT FAIL")
+                .doesNotContain("STEP outcome-bound ", "decision ", "RESULT PASS", temp.toString());
+    }
+
+    @Test void k3RewrittenNotedHistoryIsCaughtAfterOpen() throws Exception {
+        Rig rig = new Rig(true);
+        writeEntry(rig.log, IntegritySupport.detachedHash(rig.lock), ArmKeySeal.load(rig.seal).armKeySha256());
+        rig.writeNote(LockAnchors.headOf(rig.log), List.of(LockAnchors.anchorOf(rig.lock, rig.seal)));
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    try {
+                        List<String> lines = Files.readAllLines(request.accessLog());
+                        ObjectNode first = (ObjectNode) IntegritySupport.JSON.readTree(lines.getFirst());
+                        first.put("openedAtUtc", "2026-11-16T00:03:00Z");
+                        ObjectNode second = (ObjectNode) IntegritySupport.JSON.readTree(lines.getLast());
+                        second.put("prevSha256", FreezeRecord.sha256(first.toString().getBytes(StandardCharsets.UTF_8)));
+                        Files.writeString(request.accessLog(), first + "\n" + second + "\n");
+                    } catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+                    return opened;
+                });
+        Result result = rig.go("run");
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP open PASS", "STEP anchors-after FAIL InvalidLockAnchor",
+                "keys were opened; the access log records it").doesNotContain("STEP audits ", temp.toString());
+    }
+
+    @Test void k4SealChangedOnDiskAfterOpenIsCaughtByAnchorCheck() throws Exception {
+        Rig rig = new Rig(true);
+        rig.env = new FrbRunOperator.Environment(rig.env.repoRoot(), CLOCK, true, rig.env.freezeCheck(),
+                rig.env.operator(), rig.env.provenance(), (request, instant) -> {
+                    ArmKeyAccess.OpenedKey opened = FrbRunOperatorTest.realOpen(request, instant);
+                    try {
+                        String altered = Files.readString(request.seal()) + " ";
+                        Files.writeString(request.seal(), altered);
+                        Files.writeString(IntegritySupport.detached(request.seal()),
+                                FreezeRecord.sha256(request.seal()) + "\n");
+                    } catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+                    return opened;
+                });
+        Result result = rig.go("run");
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP open PASS", "STEP anchors-after FAIL InvalidLockAnchor",
+                "keys were opened; the access log records it").doesNotContain("STEP audits ", temp.toString());
     }
 }

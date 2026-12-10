@@ -26,13 +26,9 @@ import java.util.TreeSet;
 import java.util.function.Function;
 
 /**
- * The key-free part of the FRB run driver (brief 5r-3b, part 1). It composes the merged verified steps and
- * opens NO key: this class holds no key opener, never reads a key and never calls the logged key gate. Modes (the
- * property prefix is {@link #PREFIX}): check, heads and cost-report are key-free; run completes ONLY a whole run
- * (every export a verified zero-pair declaration, decided by {@code FrbProvenance.keyless}, never by a manifest
- * flag). A keyed or mixed shape passes the same key-free phase and is then refused with a fixed message: its open
- * phase and post-open sequence belong to the keyed driver (5r-3b-2), which is NOT built. Until that driver lands
- * the skip-by-declaration path stays open end to end.
+ * The FRB run driver. The keyed operator driver composes the verified steps and opens keys only after every
+ * key-free precondition passes. The three preparatory modes never open a key. A whole run opens none; its shape
+ * is decided by {@code FrbProvenance.keyless}, never by a manifest flag.
  *
  * <p>The key-free phase refuses, before any file is written: the freeze guard, the freeze inventory, the budget
  * checks, the export-set and role rules (d), every lock binding and the time rule, the anchors and the exact
@@ -46,12 +42,18 @@ import java.util.function.Function;
  *
  * <p>KNOWN LIMITS. (1) A false zero-pair declaration in a MIXED run is detected authoritatively only after the
  * other keys are opened (the re-selection needs the assembled bundle): a false declaration costs a re-open, the
- * safe direction. Here only the key-free pre-checks run. (2) No operator path produces reserve exports yet
+ * safe direction. (2) No operator path produces reserve exports yet
  * (the export operator refuses a reserve export), so a run with a DRAWN reserve cannot be completed through
  * operators; the drawn-reserve zero-pair level is owed by 5h-3b-1b. (3) The anchor notes, the heads file, the cost
  * report digest and the manifest digest are owner-supplied and recorded outside the repository; code cannot prove
  * when they were noted. (4) The freeze guard dirty-tree check is the real git check only in the production
  * environment; tests reach the head rule through the head-injecting overload and cannot reach the dirty tree.
+ * (5) Only the opt-in FrbRunOperatorTest is this driver's key-opening operator entry point; an open on another
+ * path is undetectable here. The manifest
+ * and its paths are owner-supplied; a key in a non-key slot could be read by a digest check, while key slots are
+ * checked only for existence in the key-free phase. Sol is not supported. Decisions are advice for the owner.
+ * Re-running requires a new manifest, new notes at grown log heads and new output paths; it re-opens each key.
+ * Concurrent JVMs are not serialized by this driver.
  */
 final class FrbRunOperator {
     static final String PREFIX = "llm.benchmark.frbrun.";
@@ -118,7 +120,8 @@ final class FrbRunOperator {
         CROSS_MANIFESTS("The manifest role digests differ or the role set is not exactly five"),
         OUTCOME("FRB outcome not trustworthy"),
         EXISTING_LOG("An existing access-log entry cannot satisfy the current provenance"),
-        VERIFICATION_BINDING("The class-B verification differs from its primary export");
+        VERIFICATION_BINDING("The class-B verification differs from its primary export"),
+        OPEN_RESULT("The logged open differs from the sealed request");
 
         private final String text;
         Reason(String text) { this.text = text; }
@@ -152,24 +155,41 @@ final class FrbRunOperator {
         FrbProvenance.Verified verify(ResultsPipeline.FrbRunInput run, ResultsPipeline.FrbInput frb);
     }
 
+    @FunctionalInterface
+    interface KeyOpener {
+        ArmKeyAccess.OpenedKey openKey(OpenRequest request, String openedAtUtc);
+    }
+
     static final FreezeCheck REAL_FREEZE_CHECK = (freeze, repoRoot, arm, pinned, manifests, workflows) ->
             FreezeGuard.verify(freeze, repoRoot, arm, pinned, manifests, workflows);
     static final ProvenanceCheck REAL_PROVENANCE = FrbProvenance::verify;
+    static final KeyOpener REFUSING_OPENER = (request, openedAtUtc) -> {
+        throw new InvalidFrbRun(Reason.KEYED_OWED);
+    };
 
     /**
      * The environment. {@code synthetic} reaches FrbRunInput.synthetic and is NEVER a manifest field: production
      * uses {@link #real}, which passes false and the real freeze guard; a logic test passes true.
      */
     record Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
-            OperatorRun operator, ProvenanceCheck provenance) {
+            OperatorRun operator, ProvenanceCheck provenance, KeyOpener opener) {
+        Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
+                OperatorRun operator, ProvenanceCheck provenance) {
+            this(repoRoot, clock, synthetic, freezeCheck, operator, provenance, REFUSING_OPENER);
+        }
         Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
                 OperatorRun operator) {
-            this(repoRoot, clock, synthetic, freezeCheck, operator, REAL_PROVENANCE);
+            this(repoRoot, clock, synthetic, freezeCheck, operator, REAL_PROVENANCE, REFUSING_OPENER);
         }
     }
 
     static Environment real(Path repoRoot, Clock clock) {
-        return new Environment(repoRoot, clock, false, REAL_FREEZE_CHECK, FrbOperator::run, REAL_PROVENANCE);
+        return real(repoRoot, clock, REFUSING_OPENER);
+    }
+
+    static Environment real(Path repoRoot, Clock clock, KeyOpener opener) {
+        return new Environment(repoRoot, clock, false, REAL_FREEZE_CHECK, FrbOperator::run, REAL_PROVENANCE,
+                opener);
     }
 
     // ------------------------------------------------------------------ driver surface
@@ -194,15 +214,17 @@ final class FrbRunOperator {
                 case MODE_CHECK -> check(manifest, env, session);
                 case MODE_HEADS -> heads(manifest, env, session);
                 case MODE_COST_REPORT -> costReport(manifest, env, session);
-                default -> runWhole(manifest, env, session);
+                default -> run(manifest, env, session);
             }
             out.println(RESULT + "PASS");
             return 0;
         } catch (Stop stop) {
+            if (session.keysOpened) out.println("keys were opened; the access log records it");
             out.println(RESULT + "FAIL");
             return 1;
         } catch (RuntimeException exception) {
             out.println(STEP + "mode FAIL " + describe(exception));
+            if (session.keysOpened) out.println("keys were opened; the access log records it");
             out.println(RESULT + "FAIL");
             return 1;
         }
@@ -229,6 +251,7 @@ final class FrbRunOperator {
 
     private static final class Session {
         private final PrintStream out;
+        private boolean keysOpened;
         Session(PrintStream out) { this.out = out; }
 
         <T> T step(String name, Check<T> check) {
@@ -287,13 +310,11 @@ final class FrbRunOperator {
         session.line("Review it, record any approval, note the fresh heads, then record the digest in the manifest.");
     }
 
-    private static void runWhole(FrbRunManifest.Manifest manifest, Environment env, Session session) {
+    private static void run(FrbRunManifest.Manifest manifest, Environment env, Session session) {
         Prepared prepared = prepare(manifest, env, session);
-        session.step("shape", () -> {
-            requireKeyless(prepared.provenance());
-            return null;
-        });
-        runKeyless(prepared, env, session);
+        session.step("shape", () -> null);
+        if (prepared.keyless()) runKeyless(prepared, env, session);
+        else runKeyed(prepared, env, session);
     }
 
     /** The whole-run decision, by FrbProvenance.keyless only (never a manifest flag): anything else is owed. */
@@ -481,6 +502,161 @@ final class FrbRunOperator {
         ClassBSources classBSources = new ClassBSources(m.freeze(), m.parameters(), m.mapping(),
                 m.candidate().receipt(), p.manifests(), null, Map.of(), null, null, null, classB);
         return new FrbBundleAssembler.Sources(List.of(), classBSources, zeroPairs);
+    }
+
+    private static void runKeyed(Prepared p, Environment env, Session session) {
+        FrbRunManifest.Manifest m = p.manifest();
+        session.step("pre-open", () -> {
+            FreezeInventory.requireFreezeUnchanged(m.freeze(), p.inventory().freezeSha256());
+            for (var note : p.notes().entrySet()) requireExactHead(note.getKey(), LockAnchors.parse(note.getValue()));
+            requireAbsent(m.report());
+            requireAbsent(m.auditDirectory());
+            return null;
+        });
+        Map<Path, ArmKeyAccess.OpenedKey> opened = session.step("open", () -> openAll(p, env, session));
+        session.step("anchors-after", () -> {
+            for (var note : p.notes().entrySet()) {
+                LockAnchors.Noted noted = LockAnchors.parse(note.getValue());
+                LockAnchors.verifyAfterOpen(noted, note.getKey());
+                Map<Path, Path> locks = new HashMap<>();
+                p.plan().requests().stream().filter(request -> request.accessLog().equals(note.getKey()))
+                        .forEach(request -> request.bindings().forEach(binding ->
+                                locks.put(binding.lockFile(), binding.sealFile())));
+                LockAnchors.verifyLocksOnDisk(noted, locks);
+            }
+            return null;
+        });
+        Map<String, EvaluationAudits.ExportMaterial> material = new TreeMap<>();
+        EvaluationAudits.Summary summary = session.step("audits", () -> {
+            List<EvaluationAudits.ExportAudit> audits = new ArrayList<>();
+            for (FrbRunManifest.Primary item : m.primaries())
+                addAudit(audits, material, item.seal(), item.packetDirectory(), opened.get(item.accessLog()));
+            for (FrbRunManifest.Reserve item : m.reserveExports())
+                addAudit(audits, material, item.seal(), item.packetDirectory(), opened.get(item.accessLog()));
+            return EvaluationAudits.run(audits, p.sealedIds(), p.declarations(), p.reserveRecord(), p.inventory(),
+                    m.freeze(), p.manifests(), m.auditDirectory(), ALPHA, env.repoRoot());
+        });
+        EvaluationAudits.Verified verified = session.step("verify-summary", () -> EvaluationAudits.verifySummary(
+                m.auditDirectory().resolve(EvaluationAudits.SUMMARY_FILE), summary.sha256(), p.inventory(),
+                p.sealedIds(), p.declarations(), p.reserveRecord(), m.freeze(), p.manifests(), material, env.repoRoot()));
+        BundleBuilt built = session.step("assemble", () -> {
+            FrbBundleAssembler.Sources sources = keyedBundleSources(p, opened);
+            return new BundleBuilt(sources, FrbBundleAssembler.assemble(sources));
+        });
+        FrbBundleAssembler.Sources bundleSources = built.sources();
+        FrbBundleAssembler.Assembled assembled = built.assembled();
+        ResultsPipeline.FrbInput frb = new ResultsPipeline.FrbInput(assembled.bundle(), p.reserveRecord(),
+                p.verification(), p.provenance());
+        FrbProvenance.Verified provenance = session.step("provenance", () -> env.provenance().verify(p.run(), frb));
+        session.step("cross-check", () -> {
+            crossCheck(verified, provenance, p.run(), frb, p.inventory(), m.inventorySha256(), p.manifests());
+            return null;
+        });
+        session.step("freeze-unchanged-before", () -> {
+            FreezeInventory.requireFreezeUnchanged(m.freeze(), p.inventory().freezeSha256());
+            return null;
+        });
+        FrbOperator.Outcome outcome = session.step("frb", () -> {
+            FrbOperator.Sources sources = new FrbOperator.Sources(bundleSources, p.run(), frb, p.notes(), p.ledgers(),
+                    p.freshHeads(), p.owner(), p.costLedgers(), p.costApproval());
+            FrbOperator.Outcome result = env.operator().run(sources);
+            if (result.failedStep() != null) throw new OutcomeFailure(result);
+            return result;
+        });
+        session.step("outcome-bound", () -> {
+            if (!outcome.assembled().bundle().equals(assembled.bundle())
+                    || !outcome.assembled().digests().equals(assembled.digests()))
+                throw new InvalidFrbRun(Reason.OUTCOME);
+            return null;
+        });
+        session.step("freeze-unchanged-after", () -> {
+            FreezeInventory.requireFreezeUnchanged(m.freeze(), p.inventory().freezeSha256());
+            return null;
+        });
+        print(session, outcome, verified.summarySha256());
+    }
+
+    private static void addAudit(List<EvaluationAudits.ExportAudit> audits,
+            Map<String, EvaluationAudits.ExportMaterial> material, Path seal, Path packets,
+            ArmKeyAccess.OpenedKey opened) {
+        String id = ArmKeySeal.load(seal).placementExportId();
+        audits.add(new EvaluationAudits.ExportAudit(id, packets, seal, opened));
+        material.put(id, new EvaluationAudits.ExportMaterial(packets, seal));
+    }
+
+    private record BundleBuilt(FrbBundleAssembler.Sources sources, FrbBundleAssembler.Assembled assembled) {}
+
+    private static Map<Path, ArmKeyAccess.OpenedKey> openAll(Prepared p, Environment env, Session session)
+            throws IOException {
+        Map<Path, ArmKeyAccess.OpenedKey> result = new HashMap<>();
+        for (OpenRequest request : p.plan().requests()) {
+            LockAnchors.LogHead before = LockAnchors.headOf(request.accessLog());
+            if (!before.equals(LockAnchors.parse(p.notes().get(request.accessLog())).head()))
+                throw new InvalidFrbRun(Reason.EXACT_HEAD);
+            ArmKeyAccess.OpenedKey opened = null;
+            RuntimeException failure = null;
+            try { opened = env.opener().openKey(request, p.plan().openedAtUtc()); }
+            catch (RuntimeException exception) { failure = exception; }
+            LockAnchors.LogHead after = LockAnchors.headOf(request.accessLog());
+            if (after.entries() > before.entries()) session.keysOpened = true;
+            if (failure != null) throw failure;
+            if (after.entries() != before.entries() + 1) throw new InvalidFrbRun(Reason.OPEN_RESULT);
+            List<ArmKeyAccess.AccessEntry> entries = ArmKeyAccess.validateAccessLog(request.accessLog());
+            ArmKeyAccess.AccessEntry entry = entries.getLast();
+            List<String> lockHashes = new ArrayList<>();
+            for (ArmKeyAccess.LockBinding binding : request.bindings())
+                lockHashes.add(IntegritySupport.detachedHash(binding.lockFile()));
+            if (!entry.armKeySha256().equals(ArmKeySeal.load(request.seal()).armKeySha256())
+                    || !entry.openedAtUtc().equals(p.plan().openedAtUtc())
+                    || !entry.purpose().equals(PURPOSE)
+                    || !entry.requiredKinds().equals(request.kinds().stream().sorted().toList())
+                    || !entry.lockSha256s().equals(lockHashes)
+                    || opened == null || opened.placement() == null
+                    || !opened.placement().exportId().equals(ArmKeySeal.load(request.seal()).placementExportId()))
+                throw new InvalidFrbRun(Reason.OPEN_RESULT);
+            result.put(request.accessLog(), opened);
+        }
+        return result;
+    }
+
+    private static FrbBundleAssembler.Sources keyedBundleSources(Prepared p,
+            Map<Path, ArmKeyAccess.OpenedKey> opened) {
+        FrbRunManifest.Manifest m = p.manifest();
+        List<ClassASources> classA = new ArrayList<>();
+        ClassBExport classB = null;
+        Path classBSeal = null;
+        Path classBLock = null;
+        for (FrbRunManifest.Primary item : m.primaries()) {
+            ArmKeyAccess.OpenedKey key = opened.get(item.accessLog());
+            if (CLASS_B_PRIMARY.equals(item.role())) {
+                classB = new ClassBExport(item.packetDirectory(), item.classB().scores(),
+                        scorers(item.classB().scorers()), key, item.exclusionsFile(),
+                        item.expectedExclusionsSha256());
+                classBSeal = item.seal();
+                classBLock = item.lock();
+            } else {
+                FrbRunManifest.ClassAFiles files = item.classA();
+                ClassAExport export = new ClassAExport(item.packetDirectory(), files.pScores(), files.sScores(),
+                        files.hScores(), key, item.seal(), item.lock(), item.exclusionsFile(),
+                        item.expectedExclusionsSha256());
+                classA.add(new ClassASources(m.freeze(), m.parameters(), m.mapping(), p.manifests(), export,
+                        files.drawLog(), files.seedRegistry()));
+            }
+        }
+        Map<String, ClassBExport> reserves = new TreeMap<>();
+        for (FrbRunManifest.Reserve item : m.reserveExports()) reserves.put(item.workflow(),
+                new ClassBExport(item.packetDirectory(), item.scores(), scorers(item.scorers()),
+                        opened.get(item.accessLog()), item.exclusionsFile(), item.expectedExclusionsSha256()));
+        List<ZeroPairSources> zeroPairs = new ArrayList<>();
+        ZeroPairExports.Declaration classBZero = null;
+        for (ZeroPairExports.Declaration declaration : p.declarations()) {
+            if (CLASS_B_PRIMARY.equals(declaration.exportId())) classBZero = declaration;
+            else zeroPairs.add(new ZeroPairSources(m.freeze(), m.parameters(), m.mapping(), p.manifests(), declaration));
+        }
+        ClassBSources classBSources = new ClassBSources(m.freeze(), m.parameters(), m.mapping(),
+                m.candidate().receipt(), p.manifests(), classB, reserves, p.reserveRecord(), classBSeal,
+                classBLock, classBZero);
+        return new FrbBundleAssembler.Sources(classA, classBSources, zeroPairs);
     }
 
     // ------------------------------------------------------------------ manifest to the composed inputs
