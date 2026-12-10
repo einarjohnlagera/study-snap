@@ -298,10 +298,12 @@ class EventCountsTest {
     }
 
     /** Modelled on FailureEvidenceReceiptTest.onlyThreeHarnessSitesReadTheOutcomeEvidence. AX-4a pins the
-     * single in-memory carry; AX-4b adds Stage1Receipt (fromRun) and RecheckRunner (Repeat) here. */
+     * single in-memory carry; AX-4b added Stage1Receipt (fromRun) and RecheckRunner (Repeat) here. */
     @Test void onlyTheStageRunnerReadsTheOutcomeCounts() throws Exception {
         Map<String, Reader> allowed = Map.of(
-                "StageRunner.java", new Reader(1, "Carries adapter counts into the in-memory outcome"));
+                "StageRunner.java", new Reader(1, "Carries adapter counts into the in-memory outcome"),
+                "Stage1Receipt.java", new Reader(1, "Persists stage outcome counts in its private receipt (fromRun)"),
+                "RecheckRunner.java", new Reader(1, "Persists repeat outcome counts in its private receipt (Repeat)"));
         int inspected = 0;
         try (var files = Files.list(directory())) {
             for (Path file : files.filter(path -> path.toString().endsWith(".java")

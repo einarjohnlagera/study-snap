@@ -33,11 +33,20 @@ record RecheckReceipt(String head, String freezeSha256, String arm, String model
                   String deliveredOutputSha256, String deliveredOutputsFileSha256,
                   boolean providerRejected,
                   @JsonInclude(JsonInclude.Include.NON_NULL) List<RejectedCall> rejectedCalls,
-                  @JsonInclude(JsonInclude.Include.NON_NULL) String failureEvidence) {
+                  @JsonInclude(JsonInclude.Include.NON_NULL) String failureEvidence,
+                  @JsonInclude(JsonInclude.Include.NON_NULL) EventCounts eventCounts) {
         Repeat {
             Stage1Receipt.validateFailureEvidence(
                     finalFailureClass == null ? CaseArmOutcome.State.COMPLETE : CaseArmOutcome.State.FAILED,
                     finalFailureClass, failureEvidence);
+        }
+        /** AX-4b: the pre-counts form; a repeat built here records no counts (absent = not recorded). */
+        Repeat(int recheckIndex, String finalFailureClass,
+               RouteVerdictCalculator.Evidence evidence, String protocolDeviation,
+               String deliveredOutputSha256, String deliveredOutputsFileSha256,
+               boolean providerRejected, List<RejectedCall> rejectedCalls, String failureEvidence) {
+            this(recheckIndex, finalFailureClass, evidence, protocolDeviation, deliveredOutputSha256,
+                    deliveredOutputsFileSha256, providerRejected, rejectedCalls, failureEvidence, null);
         }
         Repeat(int recheckIndex, String finalFailureClass,
                RouteVerdictCalculator.Evidence evidence, String protocolDeviation,

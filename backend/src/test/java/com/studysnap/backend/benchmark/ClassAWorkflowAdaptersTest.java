@@ -1414,4 +1414,237 @@ class ClassAWorkflowAdaptersTest {
         assertThat(summaries.get(0)).isEqualTo(summaries.get(1));
         assertThat(deliveredFiles.get(0)).isEqualTo(deliveredFiles.get(1));
     }
+
+    // ---- AX-4b: the counts persisted in the Stage 1 row and in each recheck repeat ----
+    private static final String COUNTS_FAKE_KEY = "fake-offline-key";
+    private static final String COUNTS_ARM = "LUNA";
+    private static final String COUNTS_HASH = "c".repeat(64);
+    private static final String COUNTS_HEAD = "d".repeat(40);
+    private static final String COUNTS_KEY_NAME = "eventCounts";
+    private static final String COUNTS_RECEIPT = "receipt.json";
+
+    /** Builds the Stage 1 receipt from a real run, writes it and reads it back through the strict reader. */
+    private static Stage1Receipt persistedReceipt(StageRunner.RunSummary run, List<AbstractClassAAdapter> adapters,
+            Path directory) throws Exception {
+        Map<String, String> workflows = new java.util.LinkedHashMap<>();
+        Map<String, String> hashes = new java.util.LinkedHashMap<>();
+        for (AbstractClassAAdapter adapter : adapters) {
+            workflows.put(adapter.id(), adapter.item.workflow().name());
+            hashes.put(adapter.id(), "row-" + adapter.id());
+        }
+        Stage1Receipt receipt = Stage1Receipt.fromRun(FreezeGuard.dryEvidence(null, COUNTS_HASH, COUNTS_HEAD),
+                COUNTS_ARM, MODEL, StageCapLedger.Stage.STAGE_1, java.time.Instant.EPOCH, "case-set", hashes,
+                workflows, run);
+        Path file = directory.resolve(COUNTS_RECEIPT);
+        receipt.write(file);
+        Stage1Receipt read = Stage1Receipt.read(file);
+        assertThat(read).isEqualTo(receipt);
+        return read;
+    }
+
+    private Stage1Receipt.CaseRow persistedRow(AbstractClassAAdapter adapter, StubFactory transport, String model,
+            Path directory) throws Exception {
+        StageRunner.RunSummary run = runCases(List.of(adapter), transport, model, directory);
+        Stage1Receipt.CaseRow row = persistedReceipt(run, List.of(adapter), directory).cases().getFirst();
+        CaseArmOutcome outcome = run.outcomes().getFirst();
+        assertThat(row.state()).isEqualTo(outcome.state());
+        assertThat(row.eventCounts()).as("persisted counts of %s", outcome.caseArmId()).isEqualTo(outcome.eventCounts());
+        return row;
+    }
+
+    /** Re-reads a persisted row as an outcome whose attempts are the row's own persisted call signals, so
+     * the AX-4a assertion also checks the persisted counts against the persisted cretry and wrapper groups. */
+    private static CaseArmOutcome asOutcome(Stage1Receipt.CaseRow row) {
+        List<AttemptOutcome> attempts = row.llmCalls().stream().map(call -> new AttemptOutcome(call.groupId(),
+                call.attempt(), AttemptOutcome.Kind.OK, false, BigDecimal.ZERO, BigDecimal.ZERO)).toList();
+        return new CaseArmOutcome(row.id(), attempts, row.firstAttemptClean(), row.finalSuccess(), false,
+                row.failureClass(), row.state(), row.conservativeUsd(), row.billedUsd(), null, null,
+                row.eventCounts());
+    }
+
+    private static void assertPersistedCounts(Stage1Receipt.CaseRow row, Integer validator, Integer provider,
+            Integer consistency, Integer wrapper, Integer omissions, Integer shortDelivery, String... reasons) {
+        assertThat(row.state()).isNotEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+        assertEventCounts(asOutcome(row), validator, provider, consistency, wrapper, omissions, shortDelivery,
+                reasons);
+    }
+
+    /** Stage 1 column, COMPLETE and FAILED, for every sequential adapter: the persisted row carries the
+     * outcome's own counts and they survive the strict write and read. */
+    @Test void eventCountsPersistInTheStage1RowForEverySequentialAdapter() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : COUNTS_SEQUENTIAL) {
+            Stage1Receipt.CaseRow recovered = persistedRow(adapter(caseFor(workflow, 1)), consistency(1, false),
+                    MODEL, tempDir.resolve("persist-recovered-" + workflow));
+            assertThat(recovered.state()).as(workflow.name()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+            assertPersistedCounts(recovered, 1, 0, 1, 0, 0, 0);
+            Stage1Receipt.CaseRow omitted = persistedRow(adapter(caseFor(workflow, 1)), consistency(1, true),
+                    MODEL, tempDir.resolve("persist-omitted-" + workflow));
+            assertThat(omitted.state()).as(workflow.name()).isEqualTo(CaseArmOutcome.State.FAILED);
+            if (workflow == ClassACaseManifest.Workflow.INTERVIEW_PRACTICE)
+                assertPersistedCounts(omitted, 2, 0, 1, 0, 1, null, COUNTS_THREW);
+            else assertPersistedCounts(omitted, 2, 0, 1, 0, 1, 1);
+        }
+    }
+
+    /** Two cases in one run keep their own rows; arm B never rewrites arm A's receipt; the wrapper and
+     * consistency retries stay separate; the thrown, harness and INCONCLUSIVE paths persist as unavailable
+     * or not recorded, never as zero. */
+    @Test void eventCountsPersistPerRowPerArmAndAsUnavailableOnTheUnavailablePaths() throws Exception {
+        AbstractClassAAdapter first = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        AbstractClassAAdapter second = adapter(caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1));
+        Path both = tempDir.resolve("persist-two");
+        StageRunner.RunSummary run = runCases(List.of(first, second), inconsistentFirstCallOnly(), MODEL, both);
+        List<Stage1Receipt.CaseRow> rows = persistedReceipt(run, List.of(first, second), both).cases();
+        assertPersistedCounts(rows.get(0), 1, 0, 1, 0, 0, 0);
+        assertPersistedCounts(rows.get(1), 0, 0, 0, 0, 0, 0);
+
+        AbstractClassAAdapter teacher = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        Path armA = tempDir.resolve("persist-arm-a");
+        assertPersistedCounts(persistedRow(teacher, consistency(1, true), MODEL, armA), 2, 0, 1, 0, 1, 1);
+        byte[] armABytes = java.nio.file.Files.readAllBytes(armA.resolve(COUNTS_RECEIPT));
+        assertPersistedCounts(persistedRow(teacher, new StubFactory(false), COUNTS_ARM_B_MODEL,
+                tempDir.resolve("persist-arm-b")), 0, 0, 0, 0, 0, 0);
+        assertThat(java.nio.file.Files.readAllBytes(armA.resolve(COUNTS_RECEIPT))).isEqualTo(armABytes);
+
+        assertPersistedCounts(persistedRow(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new ConsistencyStubFactory(1, false, 200, 200, false, true), MODEL,
+                tempDir.resolve("persist-wrapper")), 1, 0, 1, 1, 0, 0);
+
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1);
+        AbstractClassAAdapter thrown = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                throw new SyntheticWiringFailure();
+            }
+        };
+        Path thrownDir = tempDir.resolve("persist-thrown");
+        assertPersistedCounts(persistedRow(thrown, new StubFactory(false), MODEL, thrownDir),
+                0, 0, 0, 0, 0, null, COUNTS_THREW);
+        assertThat(java.nio.file.Files.readString(thrownDir.resolve(COUNTS_RECEIPT)))
+                .contains("\"shortDelivery\":null", COUNTS_THREW);
+
+        ClassACaseManifest.Case noteItem = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter harnessFailure = new AbstractClassAAdapter(noteItem, noteItem.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(MALFORMED_LOG);
+                return List.of();
+            }
+        };
+        assertThat(persistedRow(harnessFailure, new StubFactory(false), MODEL,
+                tempDir.resolve("persist-harness")).eventCounts()).isEqualTo(EventCounts.harnessFailure());
+
+        Path blankDir = tempDir.resolve("persist-blank");
+        Stage1Receipt.CaseRow blank = persistedRow(adapter(caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1)),
+                new StubFactory(false) {
+                    @Override String valid(JsonNode body) { return BLANK_BODY; }
+                }, MODEL, blankDir);
+        assertThat(blank.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+        assertThat(blank.eventCounts()).isNull();
+        assertThat(java.nio.file.Files.readString(blankDir.resolve(COUNTS_RECEIPT))).doesNotContain(COUNTS_KEY_NAME);
+    }
+
+    /** A manifest 400 persists as one provider rejection: Teacher propagates it (short delivery
+     * unavailable, never 0 or 10), Note swallows it (5 of 5 short). */
+    @Test void eventCountsPersistAProviderRejectionForThrownAndSwallowedWorkflows() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            Stage1Receipt.CaseRow row = persistedRow(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override int status() { return 400; }
+                @Override String valid(JsonNode body) { return ERROR_ENVELOPE; }
+            }, MODEL, tempDir.resolve("persist-rejection-" + workflow));
+            assertThat(row.state()).as(workflow.name()).isEqualTo(CaseArmOutcome.State.FAILED);
+            assertThat(row.llmCalls()).extracting(Stage1Receipt.Signal::httpStatus).containsExactly(400);
+            if (workflow == ClassACaseManifest.Workflow.TEACHER_QUIZ)
+                assertPersistedCounts(row, 0, 1, 0, 0, 0, null, COUNTS_THREW);
+            else assertPersistedCounts(row, 0, 1, 0, 0, 0, 5);
+        }
+    }
+
+    /** The persisted receipt differs from a counts-free run's receipt only by the eventCounts keys. */
+    @Test void eventCountsChangeNoOtherPersistedReceiptByte() throws Exception {
+        List<JsonNode> trees = new ArrayList<>();
+        for (boolean strip : List.of(false, true)) {
+            AbstractClassAAdapter teacher = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+            AbstractClassAAdapter note = adapter(caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1));
+            List<StageRunner.CaseCall> cases = strip
+                    ? List.of(strippedOfCounts(teacher), strippedOfCounts(note)) : List.of(teacher, note);
+            Path output = tempDir.resolve(strip ? "receipt-stripped" : "receipt-populated");
+            StageRunner.RunSummary run = runCases(cases, inconsistentFirstCallOnly(), MODEL, output);
+            persistedReceipt(run, List.of(teacher, note), output);
+            String text = java.nio.file.Files.readString(output.resolve(COUNTS_RECEIPT));
+            assertThat(text.split("\"" + COUNTS_KEY_NAME + "\"", -1)).hasSize(strip ? 1 : 3);
+            ObjectNode tree = (ObjectNode) json.readTree(text);
+            tree.remove("endedAt");
+            for (JsonNode row : tree.path("cases")) ((ObjectNode) row).remove(COUNTS_KEY_NAME);
+            trees.add(tree);
+        }
+        assertThat(trees.get(0)).isEqualTo(trees.get(1));
+    }
+
+    private StubFactory consistencyByOrdinal(Set<Integer> badMain, Set<Integer> badRetry) {
+        return new StubFactory(false) {
+            @Override String valid(JsonNode body) throws IOException {
+                String response = super.valid(body);
+                boolean retry = body.path("text").path("format").path("name").asText().endsWith(CONSISTENCY_SUFFIX);
+                if (!(retry ? badRetry : badMain).contains(forwarded.size())) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                ObjectNode question = (ObjectNode) payload.path(QUESTIONS).get(0);
+                question.putArray("choices").add("12 cm").add("15 cm").add("18 cm").add("21 cm");
+                question.put("answer", "A");
+                question.put("explanation", "The length is 15 cm.");
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        };
+    }
+
+    /** Recheck column: a real Teacher adapter through RecheckRunner.runOffline. The original omits a
+     * replacement (2,0,1,0,1,1); repeat 1 recovers one (1,0,1,0,0,0); repeat 2 is clean (zeros). Each
+     * repeat carries its own invocation's counts, never the original's and never a sum, and the
+     * original receipt is not rewritten. */
+    @Test void eventCountsPersistPerRecheckRepeatAndNeverIntoTheOriginal() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1);
+        AbstractClassAAdapter original = adapter(item);
+        FreezeRecord record = new FreezeRecord(COUNTS_HEAD, COUNTS_HASH, COUNTS_HASH, Map.of(), Map.of(),
+                Map.of(COUNTS_ARM, new FreezeRecord.Arm(MODEL, List.of(item.workflow().name()))),
+                Map.of(item.workflow().name(), MODEL), java.time.LocalDate.of(2026, 12, 9), Set.of(SCHEMA_OR_PARSE));
+        FreezeGuard.Verified freeze = FreezeGuard.dryEvidence(record, COUNTS_HASH, COUNTS_HEAD);
+        StubFactory transport = consistencyByOrdinal(Set.of(1, 3), Set.of(2));
+        Map<StageCapLedger.Stage, BigDecimal> caps = Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN);
+        StageCapLedger ledger = new StageCapLedger(caps);
+        java.util.function.Function<Path, StageRunner.RunInput> input = output -> new StageRunner.RunInput(MODEL,
+                COUNTS_FAKE_KEY, StageCapLedger.Stage.STAGE_1, caps,
+                Map.of(original.cellId(), new ForecastReservation(1_000, 1_000, PRICE, PRICE, PRICE)),
+                PRICE, PRICE, null, output);
+        Path originalDir = tempDir.resolve("recheck-original");
+        StageRunner.RunSummary run = StageRunner.run(input.apply(originalDir), transport, List.of(original), ledger);
+        String rowHash = "row-" + item.caseId();
+        DeliveredOutputs.Written written = DeliveredOutputs.write(originalDir.resolve("delivered-outputs.jsonl"),
+                COUNTS_ARM, 0, run.outcomes(), Map.of(item.caseId(), item.workflow().name()),
+                Map.of(item.caseId(), rowHash), run.deliveredByCase());
+        Stage1Receipt receipt = Stage1Receipt.fromRun(freeze, COUNTS_ARM, MODEL, StageCapLedger.Stage.STAGE_1,
+                java.time.Instant.EPOCH, "case-set", Map.of(item.caseId(), rowHash),
+                Map.of(item.caseId(), item.workflow().name()), run, written);
+        Path receiptFile = originalDir.resolve(COUNTS_RECEIPT);
+        receipt.write(receiptFile);
+        byte[] originalBytes = java.nio.file.Files.readAllBytes(receiptFile);
+        Stage1Receipt.CaseRow originalRow = receipt.cases().getFirst();
+        assertThat(originalRow.failureClass()).isEqualTo(SCHEMA_OR_PARSE);
+        assertPersistedCounts(originalRow, 2, 0, 1, 0, 1, 1);
+
+        Path outputRoot = tempDir.resolve("recheck-repeats");
+        RecheckReceipt rechecks = RecheckRunner.runOffline(input.apply(tempDir.resolve("recheck-unused")),
+                () -> List.of(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1))),
+                Map.of(item.caseId(), rowHash), Stage1Receipt.read(receiptFile), written.path(), ledger,
+                Map.of(item.caseId(), BigDecimal.ONE), outputRoot, transport, freeze);
+        List<RecheckReceipt.Repeat> repeats = rechecks.cases().getFirst().repeats();
+        assertThat(repeats).extracting(RecheckReceipt.Repeat::protocolDeviation).containsOnlyNulls();
+        assertThat(repeats).extracting(RecheckReceipt.Repeat::finalFailureClass).containsOnlyNulls();
+        assertThat(repeats.get(0).eventCounts()).isEqualTo(new EventCounts(1, 0, 1, 0, 0, 0, null, List.of(COUNTS_DEDUP)));
+        assertThat(repeats.get(1).eventCounts()).isEqualTo(new EventCounts(0, 0, 0, 0, 0, 0, null, List.of(COUNTS_DEDUP)));
+        assertThat(transport.forwarded).hasSize(5);
+        assertThat(RecheckReceipt.read(outputRoot.resolve("recheck-receipt.json"))).isEqualTo(rechecks);
+        assertThat(java.nio.file.Files.readAllBytes(receiptFile)).isEqualTo(originalBytes);
+        assertThat(receipt.cases().getFirst().eventCounts()).isEqualTo(originalRow.eventCounts());
+    }
 }
