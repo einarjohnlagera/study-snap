@@ -1116,4 +1116,302 @@ class ClassAWorkflowAdaptersTest {
                 List.of(AttemptOutcome.Kind.OK, AttemptOutcome.Kind.OK), List.of(1, 1));
         assertThat(adapter.requestCountsMatch(List.of(receipt, receipt), result)).isFalse();
     }
+
+    // ---- AX-4a: reporting-only event counts carried on the in-memory outcome ----
+    private static final String COUNTS_DEDUP = "deduplication:NOT_OBSERVABLE";
+    private static final String COUNTS_THREW = "shortDelivery:WORKFLOW_THREW";
+    private static final String COUNTS_ARM_B_MODEL = "gpt-6.1-sol";
+    private static final List<ClassACaseManifest.Workflow> COUNTS_SEQUENTIAL = List.of(
+            ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE,
+            ClassACaseManifest.Workflow.PLAN_ADAPTIVE, ClassACaseManifest.Workflow.INTERVIEW_PRACTICE,
+            ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT);
+
+    /** Asserts every count (validator, provider, consistency, wrapper, omissions, shortDelivery), the
+     * fixed deduplication reason, and that the counts agree with the outcome's own aligned groups. */
+    private static void assertEventCounts(CaseArmOutcome outcome, Integer validator, Integer provider,
+            Integer consistency, Integer wrapper, Integer omissions, Integer shortDelivery, String... reasons) {
+        EventCounts counts = outcome.eventCounts();
+        assertThat(counts).as("counts on %s", outcome).isNotNull();
+        assertThat(java.util.Arrays.asList(counts.validatorRejections(), counts.providerRejections(),
+                counts.consistencyRetries(), counts.wrapperRetries(), counts.omissions(),
+                counts.shortDelivery(), counts.deduplication())).as("counts on %s", outcome.caseArmId())
+                .containsExactly(validator, provider, consistency, wrapper, omissions, shortDelivery, null);
+        List<String> expected = new ArrayList<>(List.of(reasons));
+        expected.add(COUNTS_DEDUP);
+        assertThat(counts.unavailable()).containsExactlyElementsOf(expected.stream().sorted().toList());
+        if (counts.consistencyRetries() != null) {
+            assertThat(counts.consistencyRetries()).as("cretry groups").isEqualTo((int) outcome.attempts().stream()
+                    .filter(attempt -> attempt.generationId().contains("-cretry-")).count());
+            assertThat(counts.wrapperRetries()).as("wrapper attempts").isEqualTo((int) outcome.attempts().stream()
+                    .filter(attempt -> !attempt.generationId().contains("-cretry-") && attempt.attempt() >= 2)
+                    .count());
+        }
+    }
+
+    private StageRunner.RunSummary runCases(List<StageRunner.CaseCall> cases, StubFactory transport,
+            String model, Path output) throws Exception {
+        Map<String, ForecastReservation> forecasts = new java.util.LinkedHashMap<>();
+        for (StageRunner.CaseCall item : cases)
+            forecasts.put(item.cellId(), new ForecastReservation(1_000, 1_000, PRICE, PRICE, PRICE));
+        StageRunner.RunInput input = new StageRunner.RunInput(model, KEY, StageCapLedger.Stage.STAGE_1,
+                Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN), forecasts, PRICE, PRICE, null, output);
+        return StageRunner.run(input, transport, cases);
+    }
+
+    private static StageRunner.CaseCall strippedOfCounts(AbstractClassAAdapter adapter) {
+        return new StageRunner.CaseCall() {
+            @Override public String id() { return adapter.id(); }
+            @Override public String cellId() { return adapter.cellId(); }
+            @Override public String generationId() { return adapter.generationId(); }
+            @Override public StageRunner.CallResult execute(org.springframework.web.client.RestClient client,
+                    com.studysnap.backend.config.StudySnapProperties properties, ArmAssertingInterceptor path) {
+                return adapter.execute(client, properties, path).withEventCounts(null);
+            }
+            @Override public Object deliveredContent() { return adapter.deliveredContent(); }
+        };
+    }
+
+    private StubFactory inconsistentFirstCallOnly() {
+        return new StubFactory(false) {
+            @Override String valid(JsonNode body) throws IOException {
+                String response = super.valid(body);
+                if (forwarded.size() != 1) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                ObjectNode question = (ObjectNode) payload.path(QUESTIONS).get(0);
+                question.putArray("choices").add("12 cm").add("15 cm").add("18 cm").add("21 cm");
+                question.put("answer", "A");
+                question.put("explanation", "The length is 15 cm.");
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        };
+    }
+
+    @Test void eventCountsCleanAndParseRetriedCasesAreObservedZerosExceptTheWrapperRetry() throws Exception {
+        assertEventCounts(run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new StubFactory(false)), 0, 0, 0, 0, 0, 0);
+        CaseArmOutcome parse = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)), new StubFactory(true));
+        assertThat(parse.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertEventCounts(parse, 0, 0, 0, 1, 0, 0);
+    }
+
+    /** Every sequential class-A adapter reaches the consistency path; a recovered replacement is one
+     * validator rejection and one consistency retry on a COMPLETE row. */
+    @Test void eventCountsRecoveredRetryForEverySequentialAdapter() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : COUNTS_SEQUENTIAL) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), consistency(1, false));
+            assertThat(outcome.state()).as(workflow.name()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+            assertEventCounts(outcome, 1, 0, 1, 0, 0, 0);
+        }
+    }
+
+    /** An omitted replacement is TWO validator rejections (the retrying line and the rejected
+     * replacement's questionHash line) and one omission; a "retrying lines only" rule gives 1.
+     * Interview throws on the omission, so its short delivery is unavailable, never 0 or 5. */
+    @Test void eventCountsOmissionForEverySequentialAdapter() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : COUNTS_SEQUENTIAL) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), consistency(1, true));
+            assertThat(outcome.state()).as(workflow.name()).isEqualTo(CaseArmOutcome.State.FAILED);
+            if (workflow == ClassACaseManifest.Workflow.INTERVIEW_PRACTICE)
+                assertEventCounts(outcome, 2, 0, 1, 0, 1, null, COUNTS_THREW);
+            else assertEventCounts(outcome, 2, 0, 1, 0, 1, 1);
+        }
+    }
+
+    /** A failed replacement call is a reason-form omission, not a second rejection; a 400/422
+     * replacement is also a provider rejection. */
+    @Test void eventCountsReplacementTransportFailuresAreReasonFormOmissions() throws Exception {
+        CaseArmOutcome failed = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new ConsistencyStubFactory(1, false, 503, 200, false, false));
+        assertEventCounts(failed, 1, 0, 1, 0, 1, 1);
+        for (int status : List.of(400, 422)) {
+            CaseArmOutcome rejected = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                    new ConsistencyStubFactory(1, false, status, 200, false, false));
+            assertEventCounts(rejected, 1, 1, 1, 0, 1, 1);
+        }
+        CaseArmOutcome timeout = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new ConsistencyStubFactory(1, false, 200, 200, true, false));
+        assertEventCounts(timeout, 1, 0, 1, 0, 1, 1);
+    }
+
+    /** A manifest 400: Teacher propagates (short delivery unavailable), Note swallows (5 of 5 short). */
+    @Test void eventCountsProviderRejectionWithThrownAndSwallowedWorkflows() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override int status() { return 400; }
+                @Override String valid(JsonNode body) { return ERROR_ENVELOPE; }
+            });
+            if (workflow == ClassACaseManifest.Workflow.TEACHER_QUIZ)
+                assertEventCounts(outcome, 0, 1, 0, 0, 0, null, COUNTS_THREW);
+            else assertEventCounts(outcome, 0, 1, 0, 0, 0, 5);
+        }
+    }
+
+    /** A cretry inherits its parent's logged attempt 2 and is not a wrapper retry (wrong rule: 2). */
+    @Test void eventCountsWrapperAttemptTwoReplacementIsOneOfEach() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1)),
+                new ConsistencyStubFactory(1, false, 200, 200, false, true));
+        assertThat(outcome.attempts()).extracting(AttemptOutcome::attempt).containsExactly(1, 2, 2);
+        assertEventCounts(outcome, 1, 0, 1, 1, 0, 0);
+    }
+
+    @Test void eventCountsThrownWorkflowHasNoShortDelivery() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                throw new SyntheticWiringFailure();
+            }
+        };
+        CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertEventCounts(outcome, 0, 0, 0, 0, 0, null, COUNTS_THREW);
+    }
+
+    /** AX-4a fix round, complement to FanOutClassAAdaptersTest's NO_RECEIPTS test: a production
+     * throw before any provider call (the teacher asks for a note that is no longer theirs, and
+     * GeneratedQuizService throws NoteNotFoundException at its ownership lookup) is UNKNOWN rule=ZERO,
+     * NOT NO_RECEIPTS, because the classifier gives NO_RECEIPTS only when nothing was thrown. It
+     * takes the adapter's classified branch and still carries counts, with short delivery
+     * unavailable because the workflow threw. */
+    @Test void eventCountsProductionThrowBeforeAnyCallIsUnknownZeroWithCounts() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                return harness.service(com.studysnap.backend.service.GeneratedQuizService.class).generate(
+                        java.util.UUID.nameUUIDFromBytes((item.caseId() + ":removed-note")
+                                .getBytes(StandardCharsets.UTF_8)).toString(),
+                        harness.userId, item.requestedQuestionCount(), item.noteLevel().name()).questions();
+            }
+        };
+        StubFactory transport = new StubFactory(false);
+        CaseArmOutcome outcome = run(adapter, transport);
+        assertThat(transport.forwarded).isEmpty();
+        assertThat(outcome.attempts()).isEmpty();
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertThat(outcome.failureClass()).isEqualTo(UNKNOWN);
+        assertThat(outcome.failureEvidence()).contains("thrown=NoteNotFoundException", "terminals=none",
+                "rule=ZERO");
+        assertEventCounts(outcome, 0, 0, 0, 0, 0, null, COUNTS_THREW);
+    }
+
+    @Test void eventCountsHarnessFailureIsUnavailableNotZero() throws Exception {
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(MALFORMED_LOG);
+                return List.of();
+            }
+        };
+        CaseArmOutcome outcome = run(adapter, new StubFactory(false));
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertThat(outcome.eventCounts()).isEqualTo(EventCounts.harnessFailure());
+    }
+
+    /** INCONCLUSIVE rows carry no counts: the stopped-ledger blank body (the adapter attached counts
+     * and classify drops them), the non-quiescent batch and the signal mismatch. */
+    @Test void eventCountsAreDroppedForInconclusiveRows() throws Exception {
+        for (ClassACaseManifest.Workflow workflow : List.of(
+                ClassACaseManifest.Workflow.TEACHER_QUIZ, ClassACaseManifest.Workflow.NOTE_ADAPTIVE)) {
+            CaseArmOutcome blank = run(adapter(caseFor(workflow, 1)), new StubFactory(false) {
+                @Override String valid(JsonNode body) { return BLANK_BODY; }
+            });
+            assertThat(blank.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+            assertThat(blank.eventCounts()).isNull();
+        }
+        ClassACaseManifest.Case item = caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1);
+        AbstractClassAAdapter mismatch = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                LoggerFactory.getLogger(OpenAiLlmStudyPackService.class).info(
+                        "action=llm_call operation=note_lib_adaptive_quiz route=INTERACTIVE_QUIZ "
+                                + "model=gpt-6-luna attempt=1 outcome=SUCCESS");
+                return List.of();
+            }
+        };
+        CaseArmOutcome signal = run(mismatch, new StubFactory(false));
+        assertThat(signal.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+        assertThat(signal.eventCounts()).isNull();
+        CountDownLatch hold = new CountDownLatch(1);
+        AbstractClassAAdapter late = new AbstractClassAAdapter(item, item.workflow()) {
+            @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                harness.installBatchExecutor(1);
+                harness.batchExecutor().execute(() -> {
+                    try { hold.await(); }
+                    catch (InterruptedException exception) { Thread.currentThread().interrupt(); }
+                });
+                return List.of();
+            }
+            @Override protected Duration quiescenceBound() { return Duration.ofMillis(100); }
+        };
+        try {
+            CaseArmOutcome quiet = run(late, new StubFactory(false));
+            assertThat(quiet.state()).isEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+            assertThat(quiet.eventCounts()).isNull();
+        } finally {
+            hold.countDown();
+        }
+    }
+
+    /** Two cases in one run: only the first has a replacement; the second never inherits it. */
+    @Test void eventCountsTwoCasesInOneRunStayIsolated() throws Exception {
+        AbstractClassAAdapter first = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        AbstractClassAAdapter second = adapter(caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1));
+        List<CaseArmOutcome> outcomes = runCases(List.of(first, second), inconsistentFirstCallOnly(), MODEL,
+                tempDir.resolve("two-cases")).outcomes();
+        assertThat(outcomes).extracting(CaseArmOutcome::state)
+                .containsExactly(CaseArmOutcome.State.COMPLETE, CaseArmOutcome.State.COMPLETE);
+        assertEventCounts(outcomes.get(0), 1, 0, 1, 0, 0, 0);
+        assertEventCounts(outcomes.get(1), 0, 0, 0, 0, 0, 0);
+    }
+
+    /** The same adapter instance runs arm A then arm B: each invocation counts only its own events,
+     * and a thrown arm-B invocation never reuses arm A's delivered list for short delivery. */
+    @Test void eventCountsArmBInvocationCountsOnlyItsOwnEvents() throws Exception {
+        AbstractClassAAdapter teacher = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+        CaseArmOutcome armA = runCases(List.of(teacher), consistency(1, true), MODEL,
+                tempDir.resolve("arm-a")).outcomes().getFirst();
+        assertEventCounts(armA, 2, 0, 1, 0, 1, 1);
+        CaseArmOutcome armB = runCases(List.of(teacher), new StubFactory(false), COUNTS_ARM_B_MODEL,
+                tempDir.resolve("arm-b")).outcomes().getFirst();
+        assertEventCounts(armB, 0, 0, 0, 0, 0, 0);
+        AbstractClassAAdapter interview = adapter(caseFor(ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, 1));
+        CaseArmOutcome cleanA = runCases(List.of(interview), new StubFactory(false), MODEL,
+                tempDir.resolve("interview-a")).outcomes().getFirst();
+        assertEventCounts(cleanA, 0, 0, 0, 0, 0, 0);
+        CaseArmOutcome thrownB = runCases(List.of(interview), consistency(1, true), COUNTS_ARM_B_MODEL,
+                tempDir.resolve("interview-b")).outcomes().getFirst();
+        assertEventCounts(thrownB, 2, 0, 1, 0, 1, null, COUNTS_THREW);
+    }
+
+    /** Counts change no outcome component, no summary.json byte and no delivered-output byte. */
+    @Test void eventCountsChangeNoOutcomeSummaryOrDeliveredOutputBytes() throws Exception {
+        List<List<CaseArmOutcome>> runs = new ArrayList<>();
+        List<byte[]> summaries = new ArrayList<>();
+        List<byte[]> deliveredFiles = new ArrayList<>();
+        for (boolean strip : List.of(false, true)) {
+            AbstractClassAAdapter teacher = adapter(caseFor(ClassACaseManifest.Workflow.TEACHER_QUIZ, 1));
+            AbstractClassAAdapter note = adapter(caseFor(ClassACaseManifest.Workflow.NOTE_ADAPTIVE, 1));
+            List<StageRunner.CaseCall> cases = strip
+                    ? List.of(strippedOfCounts(teacher), strippedOfCounts(note)) : List.of(teacher, note);
+            Path output = tempDir.resolve(strip ? "stripped" : "populated");
+            StageRunner.RunSummary summary = runCases(cases, inconsistentFirstCallOnly(), MODEL, output);
+            runs.add(summary.outcomes());
+            summaries.add(java.nio.file.Files.readAllBytes(output.resolve("summary.json")));
+            DeliveredOutputs.write(output.resolve("delivered-outputs.jsonl"), "LUNA", 0, summary.outcomes(),
+                    Map.of(teacher.id(), "TEACHER_QUIZ", note.id(), "NOTE_ADAPTIVE"),
+                    Map.of(teacher.id(), "row-a", note.id(), "row-b"), summary.deliveredByCase());
+            deliveredFiles.add(java.nio.file.Files.readAllBytes(output.resolve("delivered-outputs.jsonl")));
+        }
+        assertThat(runs.get(0)).allSatisfy(outcome -> assertThat(outcome.eventCounts()).isNotNull());
+        assertThat(runs.get(1)).allSatisfy(outcome -> assertThat(outcome.eventCounts()).isNull());
+        assertThat(runs.get(0)).hasSameSizeAs(runs.get(1));
+        for (int index = 0; index < runs.get(0).size(); index++)
+            for (java.lang.reflect.RecordComponent component : CaseArmOutcome.class.getRecordComponents())
+                if (!"eventCounts".equals(component.getName()))
+                    assertThat(component.getAccessor().invoke(runs.get(0).get(index))).as(component.getName())
+                            .isEqualTo(component.getAccessor().invoke(runs.get(1).get(index)));
+        assertThat(summaries.get(0)).isEqualTo(summaries.get(1));
+        assertThat(deliveredFiles.get(0)).isEqualTo(deliveredFiles.get(1));
+    }
 }

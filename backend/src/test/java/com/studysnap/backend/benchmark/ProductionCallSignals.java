@@ -54,6 +54,14 @@ final class ProductionCallSignals implements AutoCloseable {
         return List.copyOf(result);
     }
 
+    /** AX-4a: the formatted message of every event this per-call appender captured (worker threads
+     * included), in capture order, each exactly once. A snapshot; null messages are kept as null. */
+    List<String> messages() {
+        List<String> result = new ArrayList<>();
+        for (ILoggingEvent event : events) result.add(event.getFormattedMessage());
+        return java.util.Collections.unmodifiableList(result);
+    }
+
     StageRunner.CallResult result(String caseId, boolean delivered, String failureClass,
             List<ArmAssertingInterceptor.CallReceipt> receipts) {
         return result(caseId, delivered, failureClass, receipts, null);

@@ -38,9 +38,11 @@ abstract class AbstractClassAAdapter implements StageRunner.CaseCall {
             harness = new ClassAServiceHarness(item, client, properties);
             int before = path.receipts().size();
             RuntimeException thrown = null;
+            List<QuizItem> returned = null;
             try (ProductionCallSignals production = new ProductionCallSignals()) {
                 try {
                     deliveredQuestions = List.copyOf(invoke(harness));
+                    returned = deliveredQuestions;
                 } catch (RuntimeException exception) {
                     thrown = exception;
                     failureClass = exception.getClass().getSimpleName();
@@ -63,9 +65,13 @@ abstract class AbstractClassAAdapter implements StageRunner.CaseCall {
                         failureClass == null && !deliveredQuestions.isEmpty(), failureClass, receipts);
                 if (result.failureClass() != null && result.failureClass().startsWith("INCONCLUSIVE_"))
                     return result;
+                // AX-4a: counted once, after quiescence, from this call's own appender and receipts.
+                EventCounts counts = EventCounts.observe(production.messages(), receipts,
+                        result.callGroupIds(), result.signalAttempts(), generationId(),
+                        item.requestedQuestionCount(), returned);
                 boolean countsMatch = requestCountsMatch(receipts, result);
                 String structural = structuralFailure(deliveredQuestions, item.requestedQuestionCount());
-                if (thrown == null && countsMatch && structural == null) return result;
+                if (thrown == null && countsMatch && structural == null) return result.withEventCounts(counts);
                 StageRunner.CallResult today = !countsMatch
                         ? production.result(generationId(), false, "INPUT_COUNT_MISMATCH", receipts)
                         : thrown != null ? result
@@ -80,18 +86,19 @@ abstract class AbstractClassAAdapter implements StageRunner.CaseCall {
                     return new StageRunner.CallResult(today.delivered(), today.parseSchemaFailures(),
                             today.failureClass(), today.callGroupIds(), today.parseFailureCallIndices(),
                             today.signalKinds(), today.signalAttempts(), today.deliveredQuestionCount(),
-                            classification.sourceEvidence());
+                            classification.sourceEvidence(), counts);
                 return new StageRunner.CallResult(false, result.parseSchemaFailures(),
                         classification.failureClass(), result.callGroupIds(), result.parseFailureCallIndices(),
                         result.signalKinds(), result.signalAttempts(), classification.deliveredCount(),
-                        classification.sourceEvidence());
+                        classification.sourceEvidence(), counts);
             }
         } catch (RuntimeException harnessFailure) {
             if (NON_QUIESCENT.equals(failureClass))
                 return new StageRunner.CallResult(false, java.util.Set.of(), NON_QUIESCENT);
             return new StageRunner.CallResult(false, java.util.Set.of(), "UNKNOWN", List.of(),
                     java.util.Set.of(), List.of(), List.of(), null,
-                    "thrown=" + harnessFailure.getClass().getSimpleName() + ";rule=HARNESS");
+                    "thrown=" + harnessFailure.getClass().getSimpleName() + ";rule=HARNESS",
+                    EventCounts.harnessFailure());
         }
     }
 

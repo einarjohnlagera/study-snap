@@ -50,7 +50,20 @@ final class StageRunner {
     record CallResult(boolean delivered, Set<AttemptRef> parseSchemaFailures, String failureClass,
                       List<String> callGroupIds, Set<Integer> parseFailureCallIndices,
                       List<AttemptOutcome.Kind> signalKinds, List<Integer> signalAttempts,
-                      Integer deliveredQuestionCount, String failureEvidence) {
+                      Integer deliveredQuestionCount, String failureEvidence, EventCounts eventCounts) {
+        CallResult(boolean delivered, Set<AttemptRef> parseSchemaFailures, String failureClass,
+                   List<String> callGroupIds, Set<Integer> parseFailureCallIndices,
+                   List<AttemptOutcome.Kind> signalKinds, List<Integer> signalAttempts,
+                   Integer deliveredQuestionCount, String failureEvidence) {
+            this(delivered, parseSchemaFailures, failureClass, callGroupIds, parseFailureCallIndices,
+                    signalKinds, signalAttempts, deliveredQuestionCount, failureEvidence, null);
+        }
+        /** AX-4a: the same result carrying reporting-only counts; every other component is unchanged. */
+        CallResult withEventCounts(EventCounts counts) {
+            return new CallResult(delivered, parseSchemaFailures, failureClass, callGroupIds,
+                    parseFailureCallIndices, signalKinds, signalAttempts, deliveredQuestionCount,
+                    failureEvidence, counts);
+        }
         CallResult(boolean delivered, Set<AttemptRef> parseSchemaFailures, String failureClass,
                    List<String> callGroupIds, Set<Integer> parseFailureCallIndices,
                    List<AttemptOutcome.Kind> signalKinds, List<Integer> signalAttempts,
@@ -264,7 +277,8 @@ final class StageRunner {
             outcomes.add(CaseArmOutcome.classify(item.id(), attempts,
                     result != null && result.delivered(), stoppedBeforeCompletion, failureClass,
                     result == null ? null : result.deliveredQuestionCount(),
-                    result == null ? null : result.failureEvidence()));
+                    result == null ? null : result.failureEvidence(),
+                    result == null ? null : result.eventCounts()));
             if (result != null && result.delivered() && !stoppedBeforeCompletion
                     && item.deliveredContent() != null)
                 deliveredByCase.put(item.id(), item.deliveredContent());

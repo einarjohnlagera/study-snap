@@ -12,12 +12,21 @@ import java.util.Map;
  * and stopRunOnly cannot throw. Stopped cases retain the adapter's failure class.
  * Verified consistency replacements use distinct call groups. A recovered replacement
  * is a first-attempt failure and final success; its retry group does not make retried true.
+ * AX-4a: reporting-only event counts ride along for COMPLETE and FAILED rows and are dropped for
+ * INCONCLUSIVE ones; no state, class or flag here depends on them.
  */
 record CaseArmOutcome(String caseArmId, List<AttemptOutcome> attempts, boolean firstAttemptClean,
                       boolean finalSuccess, boolean retried, String failureClass, State state,
                       BigDecimal conservativeUsd, BigDecimal billedUsd, Integer deliveredQuestionCount,
-                      String failureEvidence) {
+                      String failureEvidence, EventCounts eventCounts) {
     enum State { COMPLETE, FAILED, INCONCLUSIVE }
+    CaseArmOutcome(String caseArmId, List<AttemptOutcome> attempts, boolean firstAttemptClean,
+                   boolean finalSuccess, boolean retried, String failureClass, State state,
+                   BigDecimal conservativeUsd, BigDecimal billedUsd, Integer deliveredQuestionCount,
+                   String failureEvidence) {
+        this(caseArmId, attempts, firstAttemptClean, finalSuccess, retried, failureClass, state,
+                conservativeUsd, billedUsd, deliveredQuestionCount, failureEvidence, null);
+    }
     CaseArmOutcome(String caseArmId, List<AttemptOutcome> attempts, boolean firstAttemptClean,
                    boolean finalSuccess, boolean retried, String failureClass, State state,
                    BigDecimal conservativeUsd, BigDecimal billedUsd, Integer deliveredQuestionCount) {
@@ -42,6 +51,12 @@ record CaseArmOutcome(String caseArmId, List<AttemptOutcome> attempts, boolean f
     static CaseArmOutcome classify(String id, List<AttemptOutcome> attempts, boolean delivered,
                                    boolean stopped, String failureClass, Integer deliveredQuestionCount,
                                    String failureEvidence) {
+        return classify(id, attempts, delivered, stopped, failureClass, deliveredQuestionCount,
+                failureEvidence, null);
+    }
+    static CaseArmOutcome classify(String id, List<AttemptOutcome> attempts, boolean delivered,
+                                   boolean stopped, String failureClass, Integer deliveredQuestionCount,
+                                   String failureEvidence, EventCounts eventCounts) {
         Map<String, List<AttemptOutcome>> groups = new LinkedHashMap<>();
         for (AttemptOutcome attempt : attempts)
             groups.computeIfAbsent(attempt.generationId(), ignored -> new java.util.ArrayList<>()).add(attempt);
@@ -58,6 +73,7 @@ record CaseArmOutcome(String caseArmId, List<AttemptOutcome> attempts, boolean f
                         ? failureClass == null ? "INCONCLUSIVE" : failureClass : failureClass,
                 state, conservative, billed,
                 state == State.FAILED && "SHORT_DELIVERY".equals(failureClass)
-                        ? deliveredQuestionCount : null, failureEvidence);
+                        ? deliveredQuestionCount : null, failureEvidence,
+                state == State.INCONCLUSIVE ? null : eventCounts);
     }
 }
