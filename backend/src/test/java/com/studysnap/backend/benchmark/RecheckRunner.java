@@ -168,7 +168,7 @@ final class RecheckRunner {
                         repeats.add(new RecheckReceipt.Repeat(recheckIndex, outcome.failureClass(), evidence,
                                 deviation, delivered.lineSha256().get(item.caseId()), delivered.fileSha256(),
                                 !rejectedCalls.isEmpty(), rejectedCalls.isEmpty() ? null : rejectedCalls,
-                                outcome.failureEvidence()));
+                                outcome.failureEvidence(), outcome.eventCounts()));
                     }
                 } finally {
                     if (!budget.closed()) budget.abandon();

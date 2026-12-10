@@ -850,6 +850,96 @@ class FanOutClassAAdaptersTest {
         }
     }
 
+    // ---- AX-4b: the counts persisted in the Stage 1 row ----
+    private static final String COUNTS_RECEIPT = "receipt.json";
+    private static final String COUNTS_CRETRY = "-cretry-";
+
+    private StubFactory inconsistentWhere(java.util.function.IntPredicate batches, boolean retryBad,
+            java.util.function.IntPredicate attempts) {
+        return new StubFactory(Set.of(), Set.of()) {
+            @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                return batches.test(batch) && (retry ? retryBad : attempts.test(attempt)) ? 1 : 0;
+            }
+        };
+    }
+
+    /** Runs one fan-out case, persists its Stage 1 receipt through the strict write and read, and checks
+     * the persisted counts against the outcome's and against the row's own persisted groups. */
+    private Stage1Receipt.CaseRow persisted(AbstractClassAAdapter adapter, StubFactory transport, String name,
+            int validator, int provider, int consistency, int wrapper, int omissions, int shortDelivery)
+            throws Exception {
+        Path directory = tempDir.resolve(name);
+        StageRunner.RunInput input = new StageRunner.RunInput(MODEL, KEY, StageCapLedger.Stage.STAGE_1,
+                Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN),
+                Map.of(adapter.cellId(), new ForecastReservation(5_000, 5_000, PRICE, PRICE, PRICE)),
+                PRICE, PRICE, null, directory);
+        StageRunner.RunSummary run = StageRunner.run(input, transport, List.of(adapter));
+        CaseArmOutcome outcome = run.outcomes().getFirst();
+        assertEventCounts(outcome, validator, provider, consistency, wrapper, omissions, shortDelivery);
+        Stage1Receipt receipt = Stage1Receipt.fromRun(FreezeGuard.dryEvidence(null, "freeze", "head"), "LUNA",
+                MODEL, StageCapLedger.Stage.STAGE_1, java.time.Instant.EPOCH, "case-set",
+                Map.of(adapter.id(), "row-" + name), Map.of(adapter.id(), adapter.item.workflow().name()), run);
+        receipt.write(directory.resolve(COUNTS_RECEIPT));
+        Stage1Receipt.CaseRow row = Stage1Receipt.read(directory.resolve(COUNTS_RECEIPT)).cases().getFirst();
+        assertThat(row).as(name).isEqualTo(receipt.cases().getFirst());
+        assertThat(row.state()).as(name).isEqualTo(outcome.state());
+        assertThat(row.eventCounts()).as(name).isNotNull().isEqualTo(outcome.eventCounts());
+        assertThat(row.eventCounts().consistencyRetries()).as(name).isEqualTo((int) row.llmCalls().stream()
+                .filter(call -> call.groupId().contains(COUNTS_CRETRY)).count());
+        assertThat(row.eventCounts().wrapperRetries()).as(name).isEqualTo((int) row.llmCalls().stream()
+                .filter(call -> !call.groupId().contains(COUNTS_CRETRY) && call.attempt() >= 2).count());
+        return row;
+    }
+
+    /** Stage 1 column for Long direct, Long pool and Board pool: recovered (COMPLETE), omitted (FAILED or
+     * absorbed on a COMPLETE row), the wrapper attempt with its own cretry, and two parallel workers. */
+    @Test void eventCountsPersistInTheStage1RowForTheFanOutAdapters() throws Exception {
+        for (var subgroup : List.of(ClassACaseManifest.Subgroup.DIRECT, ClassACaseManifest.Subgroup.LONG_EXAM_POOL)) {
+            Stage1Receipt.CaseRow recovered = persisted(adapter(caseFor(subgroup, 1), 2),
+                    inconsistentWhere(batch -> batch == 1, false, attempt -> attempt == 1),
+                    "recovered-" + subgroup, 1, 0, 1, 0, 0, 0);
+            assertThat(recovered.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        }
+        Stage1Receipt.CaseRow poolOmitted = persisted(adapter(caseFor(ClassACaseManifest.Subgroup.LONG_EXAM_POOL, 1), 1),
+                inconsistentWhere(batch -> batch == 1, true, attempt -> attempt == 1), "pool-omitted", 2, 0, 1, 0, 1, 0);
+        assertThat(poolOmitted.state()).isNotEqualTo(CaseArmOutcome.State.INCONCLUSIVE);
+        Stage1Receipt.CaseRow boardRecovered = persisted(adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 2),
+                boardPoolConsistency(false), "board-recovered", 1, 0, 1, 0, 0, 0);
+        assertThat(boardRecovered.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        Stage1Receipt.CaseRow boardOmitted = persisted(adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 2),
+                boardPoolConsistency(true), "board-omitted", 2, 0, 1, 0, 1, 24);
+        assertThat(boardOmitted.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        Stage1Receipt.CaseRow absorbed = persisted(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 && attempt == 1 && !retry ? 1 : 0;
+                    }
+                    @Override int status(int batch, int attempt) { return batch == 1 && attempt == 2 ? 503 : 200; }
+                }, "absorbed", 1, 0, 1, 0, 1, 0);
+        assertThat(absorbed.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        Stage1Receipt.CaseRow six = persisted(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 ? retry ? 1 : attempt == 1 ? 6 : 0 : 0;
+                    }
+                }, "six-omissions", 12, 0, 6, 0, 6, 1);
+        assertThat(six.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        persisted(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 && !retry && (attempt == 1 || attempt == 3) ? 1 : 0;
+                    }
+                    @Override boolean blankExplanation(int batch, int attempt) { return batch == 1 && attempt == 1; }
+                }, "wrapper-and-cretry", 2, 0, 2, 1, 0, 0);
+        for (int round = 0; round < 3; round++)
+            persisted(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 2),
+                    new StubFactory(Set.of(1), Set.of()) {
+                        @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                            return batch == 2 && attempt == 1 && !retry ? 1 : 0;
+                        }
+                    }, "two-workers-" + round, 1, 0, 1, 1, 0, 0);
+    }
+
     private CaseArmOutcome run(AbstractClassAAdapter adapter, StubFactory transport) throws Exception {
         StageRunner.RunInput input = new StageRunner.RunInput(MODEL, KEY, StageCapLedger.Stage.STAGE_1,
                 Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN),

@@ -66,7 +66,8 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                    List<Signal> llmCalls, List<String> attempt1BodyHashes,
                    String deliveredOutputSha256,
                    @JsonInclude(JsonInclude.Include.NON_NULL) Integer deliveredQuestionCount,
-                   @JsonInclude(JsonInclude.Include.NON_NULL) String failureEvidence) {
+                   @JsonInclude(JsonInclude.Include.NON_NULL) String failureEvidence,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) EventCounts eventCounts) {
         static final class InvalidDeliveryCount extends RuntimeException {
             InvalidDeliveryCount(String message) { super(message); }
         }
@@ -75,6 +76,16 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                     || state != CaseArmOutcome.State.FAILED || !"SHORT_DELIVERY".equals(failureClass)))
                 throw new InvalidDeliveryCount("Count requires a failed short delivery");
             validateFailureEvidence(state, failureClass, failureEvidence);
+        }
+        /** AX-4b: the pre-counts form; a row built here records no counts (absent = not recorded). */
+        CaseRow(String id, String workflow, String manifestRowSha256,
+                CaseArmOutcome.State state, boolean firstAttemptClean, boolean finalSuccess,
+                String failureClass, BigDecimal conservativeUsd, BigDecimal billedUsd,
+                List<Signal> llmCalls, List<String> attempt1BodyHashes, String deliveredOutputSha256,
+                Integer deliveredQuestionCount, String failureEvidence) {
+            this(id, workflow, manifestRowSha256, state, firstAttemptClean, finalSuccess,
+                    failureClass, conservativeUsd, billedUsd, llmCalls, attempt1BodyHashes,
+                    deliveredOutputSha256, deliveredQuestionCount, failureEvidence, null);
         }
         CaseRow(String id, String workflow, String manifestRowSha256,
                 CaseArmOutcome.State state, boolean firstAttemptClean, boolean finalSuccess,
@@ -149,7 +160,7 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                     outcome.finalSuccess(), outcome.failureClass(), outcome.conservativeUsd(),
                     outcome.billedUsd(), List.copyOf(signals), bodyHashes,
                     delivered.lineSha256().get(outcome.caseArmId()), outcome.deliveredQuestionCount(),
-                    outcome.failureEvidence()));
+                    outcome.failureEvidence(), outcome.eventCounts()));
         }
         return new Stage1Receipt(freeze.head(), freeze.sha256(), arm, model, stage, started,
                 Instant.now(), run.ledger().recordCount(), run.ledger().unreconciled(),
