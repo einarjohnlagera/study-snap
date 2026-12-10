@@ -116,7 +116,9 @@ final class FrbRunOperator {
         CROSS_PARAMETERS("The parameters digest differs"),
         CROSS_INVENTORY("The inventory digest differs"),
         CROSS_MANIFESTS("The manifest role digests differ or the role set is not exactly five"),
-        OUTCOME("FRB outcome not trustworthy");
+        OUTCOME("FRB outcome not trustworthy"),
+        EXISTING_LOG("An existing access-log entry cannot satisfy the current provenance"),
+        VERIFICATION_BINDING("The class-B verification differs from its primary export");
 
         private final String text;
         Reason(String text) { this.text = text; }
@@ -145,18 +147,29 @@ final class FrbRunOperator {
         FrbOperator.Outcome run(FrbOperator.Sources sources);
     }
 
+    @FunctionalInterface
+    interface ProvenanceCheck {
+        FrbProvenance.Verified verify(ResultsPipeline.FrbRunInput run, ResultsPipeline.FrbInput frb);
+    }
+
     static final FreezeCheck REAL_FREEZE_CHECK = (freeze, repoRoot, arm, pinned, manifests, workflows) ->
             FreezeGuard.verify(freeze, repoRoot, arm, pinned, manifests, workflows);
+    static final ProvenanceCheck REAL_PROVENANCE = FrbProvenance::verify;
 
     /**
      * The environment. {@code synthetic} reaches FrbRunInput.synthetic and is NEVER a manifest field: production
      * uses {@link #real}, which passes false and the real freeze guard; a logic test passes true.
      */
     record Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
-            OperatorRun operator) {}
+            OperatorRun operator, ProvenanceCheck provenance) {
+        Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
+                OperatorRun operator) {
+            this(repoRoot, clock, synthetic, freezeCheck, operator, REAL_PROVENANCE);
+        }
+    }
 
     static Environment real(Path repoRoot, Clock clock) {
-        return new Environment(repoRoot, clock, false, REAL_FREEZE_CHECK, FrbOperator::run);
+        return new Environment(repoRoot, clock, false, REAL_FREEZE_CHECK, FrbOperator::run, REAL_PROVENANCE);
     }
 
     // ------------------------------------------------------------------ driver surface
@@ -336,9 +349,14 @@ final class FrbRunOperator {
         Instant instant = env.clock().instant();
         session.step("locks", () -> {
             requireLocks(m, instant);
+            requireProvenancePreconditions(m, provenance, exportSet.drawn());
             return null;
         });
-        Map<Path, String> notes = session.step("anchors", () -> requireAnchors(m, exportSet.drawn()));
+        Map<Path, String> notes = session.step("anchors", () -> {
+            Map<Path, String> result = requireAnchors(m, exportSet.drawn());
+            requireExistingLogs(provenance, m.reserveRecord());
+            return result;
+        });
         RouteClassificationInputs.RouteLedgers ledgers = session.step("ledgers", () -> {
             Map<String, FindingsLedger> built = buildLedgers(m, env);
             Map<String, FindingsLedger.ExternalHeads> noted = parseHeads(readDigested(m.notedHeads(),
@@ -354,7 +372,11 @@ final class FrbRunOperator {
                 throw new InvalidFrbRun(Reason.COST_REPORT);
             return new ProductionSwitchEligibility.CostApprovalInput(m.costReport(), m.costReportSha256());
         });
-        OpenPlan plan = session.step("open-plan", () -> openPlan(provenance, keys(m), instant));
+        OpenPlan plan = session.step("open-plan", () -> {
+            OpenPlan derived = openPlan(provenance, keys(m), instant, exportSet.drawn());
+            for (OpenRequest request : derived.requests()) requireOpenable(request, derived.openedAtUtc());
+            return derived;
+        });
         session.step("outputs-absent", () -> {
             requireAbsent(m.report());
             requireAbsent(m.auditDirectory());
@@ -383,7 +405,7 @@ final class FrbRunOperator {
         FrbBundleAssembler.Assembled assembled = session.step("assemble",
                 () -> FrbBundleAssembler.assemble(bundleSources));
         ResultsPipeline.FrbInput frb = new ResultsPipeline.FrbInput(assembled.bundle(), null, null, p.provenance());
-        FrbProvenance.Verified provenance = session.step("provenance", () -> FrbProvenance.verify(p.run(), frb));
+        FrbProvenance.Verified provenance = session.step("provenance", () -> env.provenance().verify(p.run(), frb));
         session.step("cross-check", () -> {
             crossCheck(verified, provenance, p.run(), frb, p.inventory(), m.inventorySha256(), p.manifests());
             return null;
@@ -660,6 +682,126 @@ final class FrbRunOperator {
         }
     }
 
+    /** Provenance rules that can be decided from sealed files without a bundle or key bytes. */
+    static void requireProvenancePreconditions(FrbRunManifest.Manifest m,
+            ResultsPipeline.ProvenanceLogs logs, Set<String> drawn) throws IOException {
+        boolean zeroClassB = logs.zeroPairs().stream().anyMatch(item -> CLASS_B_PRIMARY.equals(item.exportId()));
+        Set<String> classBWorkflows = FrozenGateParameters.load(m.parameters()).frbClassBWorkflows;
+        FrbRunManifest.Primary classB = null;
+        for (FrbRunManifest.Primary primary : m.primaries()) {
+            if (CLASS_B_PRIMARY.equals(primary.role())) classB = primary;
+            else {
+                if (primary.exclusionsFile() == null || primary.expectedExclusionsSha256() == null
+                        || !primary.expectedExclusionsSha256().equals(FreezeRecord.sha256(primary.exclusionsFile())))
+                    throw new InvalidFrbRun(Reason.BINDING);
+                if (zeroClassB && LockRecord.load(primary.lock()).workflows().stream()
+                        .anyMatch(classBWorkflows::contains)) throw new InvalidFrbRun(Reason.BINDING);
+            }
+        }
+        if (zeroClassB) {
+            if (!drawn.equals(logs.reserves().keySet())) throw new InvalidFrbRun(Reason.DRAWN_SET);
+            return;
+        }
+        FrbRunManifest.Verification verification = m.verification();
+        if (classB == null || classB.classB() == null || verification == null
+                || !verification.packetDirectory().equals(classB.packetDirectory())
+                || !verification.seal().equals(classB.seal())
+                || !verification.scores().equals(classB.classB().scores())
+                || !verification.scorers().equals(classB.classB().scorers()))
+            throw new InvalidFrbRun(Reason.VERIFICATION_BINDING);
+        Instant created = IntegritySupport.utc(ReserveDecisionRecord.load(m.reserveRecord()).createdAtUtc());
+        for (FrbRunManifest.Reserve reserve : m.reserveExports()) {
+            for (Path lockFile : List.of(reserve.lockForPrimaryOpening(), reserve.lockForReserveOpening()))
+                if (!created.isBefore(IntegritySupport.utc(LockRecord.load(lockFile).lockedAtUtc())))
+                    throw new InvalidFrbRun(Reason.TIME);
+        }
+        if (!drawn.equals(logs.reserves().keySet())) throw new InvalidFrbRun(Reason.DRAWN_SET);
+    }
+
+    /** Mirror the logged gate's lock and sidecar existence rules without reading or hashing the key. */
+    static void requireOpenable(OpenRequest request, String openedAtUtc) throws IOException {
+        ArmKeySeal.Seal seal = ArmKeySeal.load(request.seal());
+        Instant opened = IntegritySupport.utc(openedAtUtc);
+        if (request.bindings() == null || request.kinds() == null || request.kinds().isEmpty()
+                || !request.kinds().contains(LockRecord.Kind.PRIMARY)
+                || request.purpose() == null || request.purpose().isBlank()
+                || opened.isBefore(IntegritySupport.utc(seal.sealedAtUtc())))
+            throw new InvalidFrbRun(Reason.BINDING);
+        String openedSealHash = IntegritySupport.detachedHash(request.seal());
+        Set<LockRecord.Kind> present = new HashSet<>();
+        boolean primaryCovered = false;
+        for (ArmKeyAccess.LockBinding binding : request.bindings()) {
+            if (binding == null) throw new InvalidFrbRun(Reason.BINDING);
+            LockRecord lock = LockRecord.load(binding.lockFile());
+            ArmKeySeal.Seal bound = ArmKeySeal.load(binding.sealFile());
+            String boundHash = IntegritySupport.detachedHash(binding.sealFile());
+            IntegritySupport.detachedHash(binding.lockFile());
+            List<LockRecord.PacketDigest> packets = bound.packetFiles().stream()
+                    .map(packet -> new LockRecord.PacketDigest(packet.name(), packet.sha256())).toList();
+            if (!boundHash.equals(lock.sealSha256()) || !bound.armKeySha256().equals(lock.armKeySha256())
+                    || !packets.equals(lock.packetFiles()) || !bound.workflowStems().containsAll(lock.workflows()))
+                throw new InvalidFrbRun(Reason.BINDING);
+            LockRecord.verifyFindingsUnchanged(lock, binding.findingsDirectory());
+            if (!IntegritySupport.utc(lock.lockedAtUtc()).isBefore(opened))
+                throw new InvalidFrbRun(Reason.TIME);
+            present.add(lock.kind());
+            if (lock.kind() == LockRecord.Kind.RESERVE
+                    && (boundHash.equals(openedSealHash) || !lock.workflows().containsAll(bound.workflowStems())))
+                throw new InvalidFrbRun(Reason.BINDING);
+            if (lock.kind() == LockRecord.Kind.PRIMARY && boundHash.equals(openedSealHash)
+                    && lock.workflows().containsAll(seal.workflowStems())) primaryCovered = true;
+        }
+        if (!present.containsAll(request.kinds()) || !primaryCovered)
+            throw new InvalidFrbRun(Reason.BINDING);
+        if (Files.exists(PlacementSidecar.beside(request.key()), LinkOption.NOFOLLOW_LINKS)
+                != (seal.placementSidecarSha256() != null))
+            throw new InvalidFrbRun(Reason.BINDING);
+    }
+
+    /** Existing entries must already be capable of passing the later provenance check. */
+    static void requireExistingLogs(ResultsPipeline.ProvenanceLogs logs, Path recordFile) throws IOException {
+        List<ArmKeyAccess.AccessEntry> primaryEntries = new ArrayList<>();
+        for (ResultsPipeline.PrimaryExport primary : logs.primaries()) {
+            ArmKeySeal.Seal seal = ArmKeySeal.load(primary.sealFile());
+            LockRecord lock = LockRecord.load(primary.lockFile());
+            String primaryHash = IntegritySupport.detachedHash(primary.lockFile());
+            for (ArmKeyAccess.AccessEntry entry : entries(primary.accessLog())) {
+                if (!entry.armKeySha256().equals(seal.armKeySha256())
+                        || !entry.requiredKinds().contains(LockRecord.Kind.PRIMARY)
+                        || !entry.lockSha256s().contains(primaryHash)
+                        || !IntegritySupport.utc(lock.lockedAtUtc()).isBefore(IntegritySupport.utc(entry.openedAtUtc())))
+                    throw new InvalidFrbRun(Reason.EXISTING_LOG);
+                primaryEntries.add(entry);
+            }
+        }
+        if (recordFile != null) {
+            Instant created = IntegritySupport.utc(ReserveDecisionRecord.load(recordFile).createdAtUtc());
+            for (ArmKeyAccess.AccessEntry entry : primaryEntries)
+                if (!created.isBefore(IntegritySupport.utc(entry.openedAtUtc())))
+                    throw new InvalidFrbRun(Reason.EXISTING_LOG);
+        }
+        for (ResultsPipeline.ReserveExport reserve : logs.reserves().values()) {
+            String forPrimary = IntegritySupport.detachedHash(reserve.lockForPrimaryOpening());
+            String forReserve = IntegritySupport.detachedHash(reserve.lockForReserveOpening());
+            ArmKeySeal.Seal seal = ArmKeySeal.load(reserve.sealFile());
+            LockRecord lock = LockRecord.load(reserve.lockForReserveOpening());
+            for (ArmKeyAccess.AccessEntry entry : primaryEntries)
+                if (!entry.requiredKinds().contains(LockRecord.Kind.RESERVE)
+                        || !entry.lockSha256s().contains(forPrimary))
+                    throw new InvalidFrbRun(Reason.EXISTING_LOG);
+            for (ArmKeyAccess.AccessEntry entry : entries(reserve.reserveKeyAccessLog()))
+                if (!entry.armKeySha256().equals(seal.armKeySha256())
+                        || !entry.requiredKinds().contains(LockRecord.Kind.PRIMARY)
+                        || !entry.lockSha256s().contains(forReserve)
+                        || !IntegritySupport.utc(lock.lockedAtUtc()).isBefore(IntegritySupport.utc(entry.openedAtUtc())))
+                    throw new InvalidFrbRun(Reason.EXISTING_LOG);
+        }
+    }
+
+    private static List<ArmKeyAccess.AccessEntry> entries(Path log) {
+        return Files.exists(log) ? ArmKeyAccess.validateAccessLog(log) : List.of();
+    }
+
     /** The one time rule: a lock or seal time equal to the run instant is refused, like a later one. */
     static void requireStrictlyBefore(Instant at, Instant instant) {
         if (at == null || instant == null || !at.isBefore(instant)) throw new InvalidFrbRun(Reason.TIME);
@@ -736,7 +878,15 @@ final class FrbRunOperator {
      */
     static OpenPlan openPlan(ResultsPipeline.ProvenanceLogs provenance, Map<Path, Path> keyByAccessLog,
             Instant instant) {
+        return openPlan(provenance, keyByAccessLog, instant,
+                provenance == null || provenance.reserves() == null ? null : provenance.reserves().keySet());
+    }
+
+    static OpenPlan openPlan(ResultsPipeline.ProvenanceLogs provenance, Map<Path, Path> keyByAccessLog,
+            Instant instant, Set<String> drawn) {
         if (provenance == null || keyByAccessLog == null || instant == null) throw new InvalidFrbRun(Reason.OPEN_PLAN);
+        if (drawn == null || !drawn.equals(provenance.reserves().keySet()))
+            throw new InvalidFrbRun(Reason.DRAWN_SET);
         List<ResultsPipeline.ReserveExport> reserves = new ArrayList<>(provenance.reserves().values());
         reserves.sort(Comparator.comparing(ResultsPipeline.ReserveExport::workflow));
         Set<LockRecord.Kind> primaryKinds = reserves.isEmpty()
