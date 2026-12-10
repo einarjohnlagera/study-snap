@@ -75,6 +75,65 @@ final class FrbRunFixtures {
         return new Whole(built, exports, inventory, FreezeRecord.sha256(inventory), exportsDirectory);
     }
 
+    /** Freeze, receipts and inventory for a mixed fixture; no key or exporter is touched here. */
+    record MixedBase(WholeRunZeroPairFixtures.Built built, Path inventory, String inventorySha256,
+            Path exportsDirectory) {}
+
+    static MixedBase mixedBase(Path temp) throws Exception {
+        return mixedBase(temp, false);
+    }
+
+    static MixedBase mixedBase(Path temp, boolean keyedClassB) throws Exception {
+        WholeRunZeroPairFixtures.Plan plan = (workflow, fresh, index) -> TIP.equals(workflow) && !keyedClassB
+                ? (fresh ? WholeRunZeroPairFixtures.Kind.FAILED : WholeRunZeroPairFixtures.Kind.GOOD)
+                : WholeRunZeroPairFixtures.Kind.GOOD;
+        WholeRunZeroPairFixtures.Built built = WholeRunZeroPairFixtures.build(temp,
+                new WholeRunZeroPairFixtures.Sizes(10, 10, 10), true, true, plan);
+        ObjectNode gates = (ObjectNode) JSON.readTree(built.run.parameters().toFile());
+        ((ObjectNode) gates.path("workflows").path(WholeRunZeroPairFixtures.TEACHER))
+                .put("route", WholeRunZeroPairFixtures.ROUTE);
+        ((ObjectNode) gates.path("workflows").path(TIP)).put("route", WholeRunZeroPairFixtures.SECOND_ROUTE);
+        ((ObjectNode) gates.path("routes").path(WholeRunZeroPairFixtures.ROUTE))
+                .set("workflows", JSON.valueToTree(List.of(WholeRunZeroPairFixtures.NOTE,
+                        WholeRunZeroPairFixtures.TEACHER)));
+        ((ObjectNode) gates.path("routes").path(WholeRunZeroPairFixtures.SECOND_ROUTE))
+                .set("workflows", JSON.valueToTree(List.of(TIP)));
+        Files.write(built.run.parameters(), JSON.writeValueAsBytes(gates));
+        Files.writeString(IntegritySupport.detached(built.run.parameters()), FreezeRecord.sha256(built.run.parameters()));
+        Path repoParameters = built.run.repoRoot().resolve(
+                "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json");
+        Files.write(repoParameters, Files.readAllBytes(built.run.parameters()));
+        Path freezeFile = built.run.freeze();
+        FreezeRecord old = FreezeRecord.load(freezeFile);
+        Map<String, FreezeRecord.Arm> arms = new LinkedHashMap<>(old.arms());
+        List<String> miniWorkflows = new ArrayList<>(old.arms().get("BASELINE_MINI").workflows());
+        miniWorkflows.add(WholeRunZeroPairFixtures.TEACHER);
+        List<String> paidWorkflows = new ArrayList<>(old.arms().get("BASELINE_41").workflows());
+        paidWorkflows.remove(WholeRunZeroPairFixtures.TEACHER);
+        arms.put("BASELINE_MINI", new FreezeRecord.Arm(old.arms().get("BASELINE_MINI").model(), miniWorkflows));
+        arms.put("BASELINE_41", new FreezeRecord.Arm(old.arms().get("BASELINE_41").model(), paidWorkflows));
+        Map<String, String> commitments = new LinkedHashMap<>(old.placementCommitments());
+        commitments.put(RESERVE_ID, new PlacementSecret(new byte[32]).commitment());
+        commitments.remove(built.paidId);
+        FreezeRecord updated = new FreezeRecord(old.gitCommit(), old.preregistrationSha256(),
+                FreezeRecord.sha256(built.run.parameters()),
+                old.manifests(), old.prompts(), arms, old.baselineModelsByRoute(), old.ownerApprovalDate(),
+                old.recheckEligibleFailureClasses(), old.evidenceMappingSha256(), old.compatibilitySuites(),
+                old.costForecastUsdPerDeliveredCase(), commitments);
+        Files.write(freezeFile, JSON.writeValueAsBytes(updated));
+        Files.writeString(IntegritySupport.detached(freezeFile), FreezeRecord.sha256(freezeFile));
+        String freezeHash = FreezeRecord.sha256(freezeFile);
+        rehomeMixed(built.run.baselineMini(), built.run.baseline41(), freezeHash);
+        restamp(built.run.candidate(), freezeHash);
+        Path out = Files.createDirectories(built.root.resolve("exports"));
+        List<String> ids = new ArrayList<>(List.of(built.miniId,
+                WholeRunZeroPairFixtures.CLASS_B_ID, RESERVE_ID));
+        Collections.sort(ids);
+        Path inventory = built.root.resolve("inventory.json");
+        Files.writeString(inventory, FreezeInventory.render(new FreezeInventory.Inventory(1, ids)));
+        return new MixedBase(built, inventory, FreezeRecord.sha256(inventory), out);
+    }
+
     private static void rehome(ResultsPipeline.ArmFiles mini, ResultsPipeline.ArmFiles paid, String freezeHash)
             throws IOException {
         Stage1Receipt miniReceipt = Stage1Receipt.read(mini.receipt());
@@ -108,6 +167,43 @@ final class FrbRunFixtures {
         String newline = "\n";
         Files.writeString(mini.delivered(), String.join(newline, miniLines) + newline);
         Files.writeString(paid.delivered(), String.join(newline, paidKept) + newline);
+        stamp(miniReceipt, freezeHash, miniRows, mini);
+        stamp(paidReceipt, freezeHash, paidRows, paid);
+    }
+
+    private static void rehomeMixed(ResultsPipeline.ArmFiles mini, ResultsPipeline.ArmFiles paid, String freezeHash)
+            throws IOException {
+        Stage1Receipt miniReceipt = Stage1Receipt.read(mini.receipt());
+        Stage1Receipt paidReceipt = Stage1Receipt.read(paid.receipt());
+        List<String> miniLines = new ArrayList<>(Files.readAllLines(mini.delivered(), StandardCharsets.UTF_8));
+        List<String> paidKept = new ArrayList<>();
+        List<Stage1Receipt.CaseRow> miniRows = new ArrayList<>(miniReceipt.cases());
+        List<Stage1Receipt.CaseRow> paidRows = new ArrayList<>();
+        Map<String, String> moved = new LinkedHashMap<>();
+        java.util.Set<String> workflows = java.util.Set.of(WholeRunZeroPairFixtures.TEACHER);
+        for (String line : Files.readAllLines(paid.delivered(), StandardCharsets.UTF_8)) {
+            ObjectNode node = (ObjectNode) JSON.readTree(line);
+            if (!workflows.contains(node.path("workflow").asText())) {
+                paidKept.add(line);
+                continue;
+            }
+            node.put("arm", miniReceipt.arm());
+            String rewritten = JSON.writeValueAsString(node);
+            miniLines.add(rewritten);
+            moved.put(node.path("caseId").asText(), FreezeRecord.sha256(rewritten.getBytes(StandardCharsets.UTF_8)));
+        }
+        for (Stage1Receipt.CaseRow row : paidReceipt.cases()) {
+            if (!workflows.contains(row.workflow())) {
+                paidRows.add(row);
+                continue;
+            }
+            miniRows.add(new Stage1Receipt.CaseRow(row.id(), row.workflow(), row.manifestRowSha256(), row.state(),
+                    row.firstAttemptClean(), row.finalSuccess(), row.failureClass(), row.conservativeUsd(),
+                    row.billedUsd(), row.llmCalls(), row.attempt1BodyHashes(), moved.get(row.id()),
+                    row.deliveredQuestionCount(), null));
+        }
+        Files.writeString(mini.delivered(), String.join("\n", miniLines) + "\n");
+        Files.writeString(paid.delivered(), String.join("\n", paidKept) + "\n");
         stamp(miniReceipt, freezeHash, miniRows, mini);
         stamp(paidReceipt, freezeHash, paidRows, paid);
     }

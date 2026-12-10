@@ -85,6 +85,7 @@ class ArmKeyReaderGuardTest {
             "ArmKeyReaderGuardTest.java", "The scanner's synthetic pattern strings are not an operator entry point");
     private static final Set<String> KNOWN_OPERATOR_TESTS = Set.of("QualityEvaluationTest.java",
             "QualityGateG5Test.java", "StageRunnerFreezeEntryTest.java", "ArmSealOperatorTest.java");
+    private static final Set<String> NEW_OPERATOR_TESTS = Set.of("FrbRunOperatorTest.java");
     private static final Map<String, Entry> ALLOWLIST = allowlist();
 
     private record Count(int value, String meaning) {}
@@ -105,6 +106,8 @@ class ArmKeyReaderGuardTest {
                 Map.of("RAW_KEY_READ", key(1))));
         rows.put("ArmSealOperatorTest.java", entry("KEYED_OPERATOR", "Opt-in owner seal hashes named key bytes once",
                 WRITER_RETIRE, Map.of("SEAL_KEY", key(1))));
+        rows.put("FrbRunOperatorTest.java", entry("KEYED_OPERATOR", "Retain while FrbRunOperatorTest is the keyed driver",
+                "Retain while FrbRunOperatorTest is the keyed driver", Map.of("ARM_KEY_OPEN", key(1))));
         rows.put("ArmKeyGateFixtures.java", entry("TEST_FIXTURE", "Builds locked test openings and id-only scoring", FIXTURE_RETIRE,
                 Map.of("CLASS_A_LOAD", key(1), "SEAL_KEY", key(1))));
         rows.put("BlindExport.java", entry("V0176_EVALUATION_TOOLING", "Names the earlier blind-key output", TOOL_RETIRE,
@@ -211,6 +214,8 @@ class ArmKeyReaderGuardTest {
             }
             String source = Files.readString(file);
             if (KNOWN_OPERATOR_TESTS.contains(name) && !operatorEntryPoint(source))
+                fail("Operator entry point escaped arm-key scan: " + name);
+            if (NEW_OPERATOR_TESTS.contains(name) && !operatorEntryPoint(source))
                 fail("Operator entry point escaped arm-key scan: " + name);
             if (name.endsWith("Test.java") && !operatorEntryPoint(source)) continue;
             Map<String, Integer> counts = scan(source);
