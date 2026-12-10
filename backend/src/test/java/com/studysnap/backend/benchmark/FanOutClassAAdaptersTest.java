@@ -648,6 +648,208 @@ class FanOutClassAAdaptersTest {
         }
     }
 
+    // ---- AX-4a: reporting-only event counts carried on the in-memory outcome ----
+    private static final String COUNTS_DEDUP = "deduplication:NOT_OBSERVABLE";
+
+    /** Asserts every count (validator, provider, consistency, wrapper, omissions, shortDelivery), the
+     * fixed deduplication reason, and that the counts agree with the outcome's own aligned groups. */
+    private static void assertEventCounts(CaseArmOutcome outcome, Integer validator, Integer provider,
+            Integer consistency, Integer wrapper, Integer omissions, Integer shortDelivery) {
+        EventCounts counts = outcome.eventCounts();
+        assertThat(counts).as("counts on %s", outcome).isNotNull();
+        assertThat(java.util.Arrays.asList(counts.validatorRejections(), counts.providerRejections(),
+                counts.consistencyRetries(), counts.wrapperRetries(), counts.omissions(),
+                counts.shortDelivery(), counts.deduplication())).as("counts on %s", outcome.caseArmId())
+                .containsExactly(validator, provider, consistency, wrapper, omissions, shortDelivery, null);
+        assertThat(counts.unavailable()).containsExactly(COUNTS_DEDUP);
+        assertThat(counts.consistencyRetries()).as("cretry groups").isEqualTo((int) outcome.attempts().stream()
+                .filter(attempt -> attempt.generationId().contains("-cretry-")).count());
+        assertThat(counts.wrapperRetries()).as("wrapper attempts").isEqualTo((int) outcome.attempts().stream()
+                .filter(attempt -> !attempt.generationId().contains("-cretry-") && attempt.attempt() >= 2).count());
+    }
+
+    private StubFactory boardPoolConsistency(boolean omit) {
+        return new StubFactory(Set.of(), Set.of()) {
+            @Override String valid(JsonNode body, int call) throws IOException {
+                String response = super.valid(body, call);
+                String name = body.path("text").path("format").path("name").asText();
+                int count = body.path("text").path("format").path("schema")
+                        .path("properties").path(QUESTIONS).path("minItems").asInt();
+                if (count != 12 && !(omit && name.endsWith(CONSISTENCY_SUFFIX))) return response;
+                if (count == 12 && call != 1) return response;
+                ObjectNode envelope = (ObjectNode) json.readTree(response);
+                ObjectNode payload = (ObjectNode) json.readTree(envelope.path(OUTPUT_TEXT).asText());
+                ObjectNode question = (ObjectNode) payload.path(QUESTIONS).get(0);
+                question.putArray("choices").add("12 cm").add("15 cm").add("18 cm").add("21 cm");
+                question.put("answer", "A");
+                question.put("explanation", "The length is 15 cm.");
+                envelope.put(OUTPUT_TEXT, json.writeValueAsString(payload));
+                return json.writeValueAsString(envelope);
+            }
+        };
+    }
+
+    @Test void eventCountsCleanFanOutAdaptersAreObservedZeros() throws Exception {
+        for (var subgroup : ClassACaseManifest.Subgroup.values())
+            assertEventCounts(run(adapter(caseFor(subgroup, 1), 2), new StubFactory(Set.of(), Set.of())),
+                    0, 0, 0, 0, 0, 0);
+    }
+
+    @Test void eventCountsRecoveredRetryForLongDirectAndPool() throws Exception {
+        for (var subgroup : List.of(ClassACaseManifest.Subgroup.DIRECT, ClassACaseManifest.Subgroup.LONG_EXAM_POOL)) {
+            CaseArmOutcome outcome = run(adapter(caseFor(subgroup, 1), 2), new StubFactory(Set.of(), Set.of()) {
+                @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                    return batch == 1 && attempt == 1 && !retry ? 1 : 0;
+                }
+            });
+            assertThat(outcome.state()).as(subgroup.name()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+            assertEventCounts(outcome, 1, 0, 1, 0, 0, 0);
+        }
+    }
+
+    /** Long pool: the rejected replacement is omitted (two rejections, one omission). */
+    @Test void eventCountsLongPoolOmittedReplacement() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Subgroup.LONG_EXAM_POOL, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 && (retry || attempt == 1) ? 1 : 0;
+                    }
+                });
+        assertEventCounts(outcome, 2, 0, 1, 0, 1, 0);
+    }
+
+    @Test void eventCountsBoardPoolRecoveredAndOmittedReplacement() throws Exception {
+        CaseArmOutcome recovered = run(adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 2),
+                boardPoolConsistency(false));
+        assertThat(recovered.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertEventCounts(recovered, 1, 0, 1, 0, 0, 0);
+        CaseArmOutcome omitted = run(adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 2),
+                boardPoolConsistency(true));
+        assertThat(omitted.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertEventCounts(omitted, 2, 0, 1, 0, 1, 24);
+    }
+
+    /** FanOut COMPLETE row with an absorbed omission (the replacement 503 is a reason-form omission,
+     * not a second rejection): the row is COMPLETE and still records the omission. */
+    @Test void eventCountsAbsorbedOmissionOnACompleteRow() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 && attempt == 1 && !retry ? 1 : 0;
+                    }
+                    @Override int status(int batch, int attempt) { return batch == 1 && attempt == 2 ? 503 : 200; }
+                });
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertEventCounts(outcome, 1, 0, 1, 0, 1, 0);
+    }
+
+    /** The wrapper's attempt two has its own consistency retry: one wrapper retry, two cretries (a
+     * rule counting the attempt-2 cretry as a wrapper retry gives 2). */
+    @Test void eventCountsWrapperAttemptTwoWithItsOwnConsistencyRetry() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 && !retry && (attempt == 1 || attempt == 3) ? 1 : 0;
+                    }
+                    @Override boolean blankExplanation(int batch, int attempt) { return batch == 1 && attempt == 1; }
+                });
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+        assertEventCounts(outcome, 2, 0, 2, 1, 0, 0);
+    }
+
+    @Test void eventCountsSixOmissionsLeaveLongDirectShortByOne() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                        return batch == 1 ? retry ? 1 : attempt == 1 ? 6 : 0 : 0;
+                    }
+                });
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertEventCounts(outcome, 12, 0, 6, 0, 6, 1);
+    }
+
+    /** Two workers log on their own threads into the same per-call appender: every worker event is
+     * counted exactly once (a wrapper retry in batch one, a replacement in batch two). */
+    @Test void eventCountsParallelWorkerEventsAreCountedOnce() throws Exception {
+        for (int round = 0; round < 3; round++) {
+            CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Subgroup.DIRECT, 1), 2),
+                    new StubFactory(Set.of(1), Set.of()) {
+                        @Override int inconsistentItems(int batch, int attempt, boolean retry) {
+                            return batch == 2 && attempt == 1 && !retry ? 1 : 0;
+                        }
+                    });
+            assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.COMPLETE);
+            assertEventCounts(outcome, 1, 0, 1, 1, 0, 0);
+        }
+    }
+
+    @Test void eventCountsBoardPoolProviderRejection() throws Exception {
+        CaseArmOutcome outcome = run(adapter(caseFor(ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, 1), 1),
+                new StubFactory(Set.of(), Set.of()) {
+                    @Override int status(int batch, int attempt) { return attempt == 1 ? 400 : 200; }
+                    @Override String valid(JsonNode body, int call) throws IOException {
+                        return call == 1 ? ERROR_ENVELOPE : super.valid(body, call);
+                    }
+                });
+        assertThat(outcome.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertEventCounts(outcome, 0, 1, 0, 0, 0, 24);
+    }
+
+    /** AX-4a fix round: the adapter's NO_RECEIPTS branch (AbstractClassAAdapter, the branch that
+     * returns {@code today} with {@code classification.sourceEvidence()}). The classifier gives
+     * NO_RECEIPTS only for zero receipts AND no throw (ClassAFailureClassifier, receipts.isEmpty()),
+     * so a workflow that THROWS before any call is UNKNOWN rule=ZERO on the other branch; this branch
+     * needs a workflow that RETURNS with no provider call. Production path: a second pool dispatch
+     * reaches a pool it already generated, and ExamQuestionPoolService.generatePoolAsync returns at
+     * its READY guard before any call. The READY pool carries the fields production writes at READY
+     * that the guard and the adapter read (status, questions, size; served keys reset); learnerLevel
+     * and refreshedAt are not set because nothing here reads them. A missing pack is NOT used: the pool's
+     * study_pack_id has ON DELETE CASCADE (V58), so "pool present, pack gone" is unreachable.
+     * Wrong rule (counts dropped on this branch): eventCounts null on a FAILED row. */
+    @Test void eventCountsNoReceiptsReadyPoolRedispatchIsObservedZeros() throws Exception {
+        for (var subgroup : List.of(ClassACaseManifest.Subgroup.LONG_EXAM_POOL,
+                ClassACaseManifest.Subgroup.BOARD_EXAM_POOL)) {
+            ClassACaseManifest.Case item = caseFor(subgroup, 1);
+            String mode = subgroup == ClassACaseManifest.Subgroup.LONG_EXAM_POOL
+                    ? com.studysnap.backend.service.ExamQuestionPoolService.MODE_LONG_EXAM
+                    : com.studysnap.backend.service.ExamQuestionPoolService.MODE_BOARD_EXAM;
+            List<String> statuses = new ArrayList<>();
+            AbstractClassAAdapter adapter = new AbstractClassAAdapter(item, item.workflow()) {
+                @Override protected List<com.studysnap.backend.dto.QuizItem> invoke(ClassAServiceHarness harness) {
+                    if (subgroup == ClassACaseManifest.Subgroup.LONG_EXAM_POOL) harness.installBatchExecutor(2);
+                    java.util.UUID poolId = harness.preparePool(mode);
+                    var pool = harness.mocked(ExamQuestionPoolRepository.class).findByIdForUpdate(poolId)
+                            .orElseThrow();
+                    List<com.studysnap.backend.dto.QuizItem> generated = new ArrayList<>();
+                    for (int index = 0; index < item.requestedQuestionCount(); index++)
+                        generated.add(new com.studysnap.backend.dto.QuizItem(
+                                "Previously generated question " + index + "?",
+                                List.of("Correct", "Wrong B", "Wrong C", "Wrong D"), 0, MEMBRANE,
+                                "Correct is supported by the synthetic note."));
+                    pool.setQuestions(List.copyOf(generated));
+                    pool.setPoolSize(generated.size());
+                    pool.setGenerationStatus("READY");
+                    pool.setServedQuestionKeys(List.of());
+                    harness.service(com.studysnap.backend.service.ExamQuestionPoolService.class)
+                            .generatePoolAsync(poolId);
+                    statuses.add(pool.getGenerationStatus());
+                    return harness.persistedPoolQuestions(poolId);
+                }
+            };
+            StubFactory transport = new StubFactory(Set.of(), Set.of());
+            CaseArmOutcome outcome = run(adapter, transport);
+            assertThat(statuses).as(subgroup.name()).containsExactly("READY");
+            assertThat(transport.forwarded).as(subgroup.name()).isEmpty();
+            assertThat(adapter.signals()).as(subgroup.name()).isEmpty();
+            assertThat(outcome.attempts()).as(subgroup.name()).isEmpty();
+            assertThat(adapter.deliveredQuestions()).as(subgroup.name()).hasSize(item.requestedQuestionCount());
+            assertFailure(outcome, INPUT_COUNT_MISMATCH, "thrown=none", "terminals=none", "rule=ZERO",
+                    "delivered=" + item.requestedQuestionCount() + "/" + item.requestedQuestionCount());
+            assertThat(outcome.failureEvidence()).as(subgroup.name()).doesNotContain("retries=");
+            assertEventCounts(outcome, 0, 0, 0, 0, 0, 0);
+        }
+    }
+
     private CaseArmOutcome run(AbstractClassAAdapter adapter, StubFactory transport) throws Exception {
         StageRunner.RunInput input = new StageRunner.RunInput(MODEL, KEY, StageCapLedger.Stage.STAGE_1,
                 Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN),
