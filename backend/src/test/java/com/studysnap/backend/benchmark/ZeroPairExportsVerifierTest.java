@@ -13,7 +13,12 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** ENG-25c-1a: the key-free verifier re-selects over the run's own arm files and refuses a stale or forged file. */
+/**
+ * ENG-25c-1a: the key-free verifier re-selects over the run's own arm files and refuses a stale or forged file.
+ * D = S_r disjoint-union Z_r: receipts, bundle parts and verdicts use D; provenance reserves, locks,
+ * anchors, ledgers, opens, R28 and audits use S_r. Z_r requires sealed CLASS_B_PRIMARY; a zero-pair
+ * primary refuses every reserve declaration.
+ */
 class ZeroPairExportsVerifierTest {
     private static final String PAIRED = "usable output on both arms";
     private static final String HASH_DIFFERS = "hash differs";
@@ -121,16 +126,14 @@ class ZeroPairExportsVerifierTest {
         }
     }
 
-    @Test void classBReserveIdIsRefusedWithTheFixedNotSupportedMessage() throws Exception {
-        // ENG-25c-2a: CLASS_B_PRIMARY is now supported (ZeroPairClassBExportTest, ZeroPairClassBProvenanceTest);
-        // only the reserve id keeps the fixed refusal.
+    @Test void classBReserveIdIsRefusedWhenWorkflowIsNotDrawn() throws Exception {
         Ready ready = ready(2);
         for (String id : List.of("CLASS_B_RESERVE:STUDY_TIP")) {
             var declaration = new ZeroPairExports.Declaration(id, ready.exported().exclusions(),
                     ready.exported().exclusionsSha256());
             assertThatThrownBy(() -> ZeroPairExports.verify(ready.built().run, declaration, ready.bundle(), Set.of()))
                     .as(id).isInstanceOf(ZeroPairExports.InvalidZeroPair.class)
-                    .hasMessage(ZeroPairExports.NOT_SUPPORTED);
+                    .hasMessage("Zero-pair reserve workflow is not drawn: STUDY_TIP");
         }
     }
 

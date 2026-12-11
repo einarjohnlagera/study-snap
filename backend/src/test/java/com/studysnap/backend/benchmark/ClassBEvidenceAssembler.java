@@ -21,7 +21,12 @@ import java.util.stream.Stream;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
-/** File-backed class-B half of the FRB evidence assembly. */
+/**
+ * File-backed class-B half of the FRB evidence assembly.
+ * D = S_r disjoint-union Z_r: receipts, bundle parts and verdicts use D; provenance reserves,
+ * locks, anchors, ledgers, opens, R28 and audits use S_r. Z_r requires a sealed CLASS_B_PRIMARY;
+ * a zero-pair primary refuses every reserve declaration.
+ */
 final class ClassBEvidenceAssembler {
     private static final String PRIMARY_MANIFEST = "classB.primary";
     private static final String RESERVE_MANIFEST = "classB.reserve";
@@ -30,6 +35,57 @@ final class ClassBEvidenceAssembler {
     private static final String MINI = "BASELINE_MINI";
 
     private ClassBEvidenceAssembler() {}
+
+    /**
+     * D = S_r disjoint-union Z_r. Receipts, bundle parts and verdicts use D; provenance reserves, locks, anchors,
+     * ledgers, opens, R28 and audits use S_r. Z_r requires a sealed CLASS_B_PRIMARY, and a zero-pair primary
+     * refuses every reserve declaration. This key-free part reads its pinned scope and only hashes the exclusions.
+     */
+    static FrbEvidenceBundle.ReservePart zeroPairReservePart(ZeroPairSources source) {
+        if (source == null || source.declaration() == null || source.freezeFile() == null
+                || source.parametersFile() == null || source.mappingFile() == null || source.manifests() == null)
+            throw new InvalidClassBAssembly("Complete zero-pair reserve sources required");
+        String id = source.declaration().exportId();
+        if (id == null || !id.startsWith("CLASS_B_RESERVE:"))
+            throw new InvalidClassBAssembly("Zero-pair reserve export id is invalid");
+        String workflow = id.substring("CLASS_B_RESERVE:".length());
+        try {
+            SourceDigests.Builder digests = new SourceDigests.Builder();
+            FreezeRecord freeze = digests.file("freeze", source.freezeFile(),
+                    () -> FreezeRecord.load(source.freezeFile()));
+            FrozenGateParameters parameters = digests.file("parameters", source.parametersFile(),
+                    () -> FrozenGateParameters.load(source.parametersFile()));
+            EvidenceMapping mapping = digests.file("mapping", source.mappingFile(),
+                    () -> EvidenceMapping.load(source.mappingFile()));
+            if (!parameters.frbEnabled || !parameters.sha256.equals(freeze.parametersSha256())
+                    || !mapping.sha256.equals(freeze.evidenceMappingSha256()))
+                throw new InvalidClassBAssembly("Class-B freeze parameter or mapping SHA-256 differs");
+            if (!parameters.frbClassBWorkflows.contains(workflow)
+                    || freeze.placementCommitments() == null || !freeze.placementCommitments().containsKey(id))
+                throw new InvalidClassBAssembly("Zero-pair reserve export id is not committed in the freeze");
+            Map<String, Set<String>> rows = manifest(source.manifests(), RESERVE_MANIFEST, freeze, digests);
+            Set<String> scope = rows.getOrDefault(workflow, Set.of());
+            if (scope.isEmpty()) throw new InvalidClassBAssembly("Zero-pair reserve has no frozen cases");
+            ZeroPairExports.Declaration declaration = source.declaration();
+            if (declaration.exclusionsFile() == null || declaration.expectedExclusionsSha256() == null)
+                throw new InvalidClassBAssembly("Complete zero-pair reserve declaration required");
+            digests.file(ClassAEvidenceAssembler.zeroPairExclusionsRole(id), declaration.exclusionsFile(), () -> {
+                if (!declaration.expectedExclusionsSha256().equals(FreezeRecord.sha256(declaration.exclusionsFile())))
+                    throw new InvalidClassBAssembly("Zero-pair exclusions hash differs from the declared digest");
+                return null;
+            });
+            Map<String, Integer> widths = new java.util.LinkedHashMap<>();
+            Map<String, String> reasons = new java.util.LinkedHashMap<>();
+            for (String caseId : new java.util.TreeSet<>(scope)) {
+                widths.put(caseId, 1);
+                reasons.put(caseId, PlacementSidecar.MISSING_ARM_OUTPUT);
+            }
+            return new FrbEvidenceBundle.ReservePart(workflow,
+                    new AdjudicatedLoaded(Map.of(), widths.keySet(), widths, reasons), Set.copyOf(scope));
+        } catch (IOException exception) {
+            throw new InvalidClassBAssembly("Cannot read class-B assembly source", exception);
+        }
+    }
 
     static ClassBAssembly assemble(ClassBSources sources) {
         if (sources == null) throw new InvalidClassBAssembly("Class-B sources required");

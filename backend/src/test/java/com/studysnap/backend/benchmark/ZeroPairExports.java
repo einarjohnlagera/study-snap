@@ -27,6 +27,9 @@ import java.util.regex.Pattern;
  * accepted only if that selection yields zero paired cases and exactly the file's rows. No arm key,
  * placement secret or sidecar content is read; only the existence of the artifacts a sealed export would
  * have left is tested.
+ * D = S_r disjoint-union Z_r: drawn reserve workflows have either a sealed export or one zero-pair declaration.
+ * Receipts, bundle parts and verdicts use D; provenance reserves, locks, anchors, ledgers, opens, R28 and audits
+ * use S_r. Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  */
 final class ZeroPairExports {
     static final class InvalidZeroPair extends RuntimeException {
@@ -46,6 +49,7 @@ final class ZeroPairExports {
     private static final String PAID = "BASELINE_41";
     private static final Pattern CLASS_A_ID = Pattern.compile("CLASS_A:([A-Z0-9_]+)-([A-Z0-9_]+)");
     private static final String SEPARATOR = "\u0000";
+    private static final String RESERVE_MANIFEST = "classB.reserve";
     private ZeroPairExports() {}
 
     static Verified verify(ResultsPipeline.FrbRunInput run, Declaration declaration, FrbEvidenceBundle bundle,
@@ -56,7 +60,11 @@ final class ZeroPairExports {
             throw invalid("Incomplete zero-pair declaration");
         String id = declaration.exportId();
         if (CLASS_B_PRIMARY.equals(id)) return verifyClassBPrimary(run, declaration, bundle, sealedExportIds);
-        if (id.startsWith(CLASS_B_RESERVE_PREFIX)) throw invalid(NOT_SUPPORTED);
+        if (id.startsWith(CLASS_B_RESERVE_PREFIX)) {
+            Verified verified = verifyReserveKeyFree(run, declaration, bundle.reserveDrawnByWorkflow(), sealedExportIds);
+            requireBundleScope(bundle.evidence(), verified.scopeIds(), verified.reasons());
+            return verified;
+        }
         Matcher matcher = CLASS_A_ID.matcher(id);
         if (!matcher.matches()) throw invalid("Zero-pair export id is not a class-A export id");
         String left = matcher.group(1);
@@ -82,6 +90,99 @@ final class ZeroPairExports {
             return verified;
         } catch (IOException exception) {
             throw new InvalidZeroPair("Zero-pair evidence cannot be read", exception);
+        }
+    }
+
+    /** Re-selects the drawn reserve from its own receipts before any key opening; the file is only hashed. */
+    static Verified verifyReserveKeyFree(ResultsPipeline.FrbRunInput run, Declaration declaration,
+            Map<String, Boolean> drawnByWorkflow, Set<String> sealedIds) {
+        if (run == null || declaration == null || drawnByWorkflow == null || sealedIds == null
+                || declaration.exportId() == null || declaration.exclusionsFile() == null
+                || declaration.expectedExclusionsSha256() == null)
+            throw invalid("Incomplete zero-pair declaration");
+        String id = declaration.exportId();
+        if (!id.startsWith(CLASS_B_RESERVE_PREFIX))
+            throw invalid("Zero-pair reserve id is invalid");
+        String workflow = id.substring(CLASS_B_RESERVE_PREFIX.length());
+        FrozenGateParameters parameters = FrozenGateParameters.load(run.parameters());
+        try { ClassBCaseManifest.Workflow.valueOf(workflow); }
+        catch (IllegalArgumentException exception) { throw invalid("Zero-pair reserve id is invalid"); }
+        if (!parameters.frbClassBWorkflows.contains(workflow))
+            throw invalid("Zero-pair reserve workflow is absent from FRB parameters");
+        if (!Boolean.TRUE.equals(drawnByWorkflow.get(workflow)))
+            throw invalid("Zero-pair reserve workflow is not drawn: " + workflow);
+        try {
+            FreezeRecord freeze = FreezeRecord.load(run.freeze());
+            if (freeze.placementCommitments() == null || !freeze.placementCommitments().containsKey(id))
+                throw invalid("Zero-pair export id is not committed in the freeze");
+            if (sealedIds.contains(id)) throw invalid("Zero-pair export id is also a sealed export");
+            if (!IntegritySupport.digest(declaration.expectedExclusionsSha256())
+                    || !declaration.expectedExclusionsSha256().equals(FreezeRecord.sha256(declaration.exclusionsFile())))
+                throw invalid("Zero-pair exclusions hash differs from the declared digest");
+            requireNoSealedArtifacts(declaration.exclusionsFile());
+            ResultsPipeline.ReserveArms arms = run.reserves() == null ? null : run.reserves().get(workflow);
+            if (arms == null || arms.baseline() == null || arms.candidate() == null)
+                throw invalid("Zero-pair reserve receipt inputs are missing: " + workflow);
+            Stage1Receipt baseline = Stage1Receipt.read(arms.baseline().receipt());
+            Stage1Receipt candidate = Stage1Receipt.read(arms.candidate().receipt());
+            Stage1Receipt primaryCandidate = Stage1Receipt.read(run.candidate().receipt());
+            String freezeSha = FreezeRecord.sha256(run.freeze());
+            if (!freezeSha.equals(baseline.freezeSha256()) || !freezeSha.equals(candidate.freezeSha256())
+                    || !primaryCandidate.caseSetSha256().equals(baseline.caseSetSha256())
+                    || !primaryCandidate.caseSetSha256().equals(candidate.caseSetSha256()))
+                throw invalid("Zero-pair reserve receipt freeze or case set differs: " + workflow);
+            String mappedBaseline = OperationalCostReview.usesPaidBaseline(freeze, workflow) ? PAID : MINI;
+            if (!mappedBaseline.equals(baseline.arm()) || !primaryCandidate.arm().equals(candidate.arm()))
+                throw invalid("Zero-pair reserve receipt arm differs from mapped arms: " + workflow);
+            Path manifest = run.manifests().get(RESERVE_MANIFEST);
+            if (manifest == null) throw invalid("Zero-pair reserve lacks the class-B reserve manifest");
+            ClassBBlindPacketExport.Selection selection;
+            try {
+                selection = ClassBBlindPacketExport.selectReserve(ClassBBlindPacketExport.indexSources(List.of(
+                        source(arms.baseline(), baseline), source(arms.candidate(), candidate))),
+                        Map.of(mappedBaseline, ClassBScoreAggregator.Arm.BASELINE,
+                                candidate.arm(), ClassBScoreAggregator.Arm.CANDIDATE), freeze, manifest, workflow);
+            } catch (RuntimeException exception) {
+                throw new InvalidZeroPair("Zero-pair reserve re-selection refused: "
+                        + exception.getClass().getSimpleName(), exception);
+            }
+            if (!selection.paired().isEmpty())
+                throw invalid("Zero-pair reserve has a fixture with a usable output on both arms");
+            Set<String> scope = new TreeSet<>();
+            selection.fixtures().forEach(row -> scope.add(row.fixtureId()));
+            if (!scope.equals(selection.excludedArms().keySet()))
+                throw invalid("Zero-pair reserve does not exclude every frozen case");
+            Set<String> frozenIds = new TreeSet<>();
+            ResultsPipeline.loadReserveCases(run.manifests(), freeze).forEach((caseId, row) -> {
+                if (workflow.equals(row.workflow())) frozenIds.add(caseId);
+            });
+            if (!scope.equals(frozenIds))
+                throw invalid("Zero-pair reserve scope differs from frozen reserve cases");
+            String rendered = FreezeRecord.sha256(ClassBBlindPacketExport.exclusionsBody(selection.excludedArms())
+                    .getBytes(StandardCharsets.UTF_8));
+            if (!rendered.equals(declaration.expectedExclusionsSha256()))
+                throw invalid("Zero-pair reserve exclusions differ from the re-selected scope and arms");
+            SortedMap<String, String> reasons = new TreeMap<>();
+            scope.forEach(caseId -> reasons.put(caseId, PlacementSidecar.MISSING_ARM_OUTPUT));
+            return new Verified(id, new TreeSet<>(scope), reasons, declaration.expectedExclusionsSha256());
+        } catch (IOException exception) {
+            throw new InvalidZeroPair("Zero-pair evidence cannot be read", exception);
+        }
+    }
+
+    private static void requireBundleScope(AdjudicatedLoaded evidence, Set<String> scope,
+            Map<String, String> reasons) {
+        Set<String> factCases = new HashSet<>();
+        for (String identity : evidence.byCaseArm().keySet())
+            factCases.add(identity.substring(0, Math.max(0, identity.indexOf(SEPARATOR))));
+        for (String caseId : scope) {
+            if (factCases.contains(caseId)) throw invalid("Zero-pair scope case has a scored fact");
+            if (!evidence.excludedCaseIds().contains(caseId))
+                throw invalid("Zero-pair scope case is omitted from the bundle's excluded cases");
+            if (!Objects.equals(evidence.excludedReasons().get(caseId), reasons.get(caseId)))
+                throw invalid("Zero-pair scope case reason differs in the bundle");
+            if (!Objects.equals(evidence.requestedQuestionsByCaseId().get(caseId), 1))
+                throw invalid("Zero-pair scope case width differs in the bundle");
         }
     }
 
