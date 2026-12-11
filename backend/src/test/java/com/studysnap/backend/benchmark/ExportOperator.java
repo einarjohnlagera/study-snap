@@ -26,8 +26,9 @@ import java.util.stream.Stream;
  * Properties under export.operator.: common repo, mode, freeze, freezeSha256, exportId, secret,
  * packets, armKey, confirm; class-a adds manifest, receipt.N, delivered.N; class-b-primary adds
  * manifest, receipt.N, delivered.N, armLabel.&lt;receiptArm&gt;. Each indexed arm may also add both
- * recheck.N and recheckDir.N. Indices start at 1 without gaps. class-b-reserve is refused until
- * a scoped reserve exporter exists. No property supplies outputs or a placement choice.
+ * recheck.N and recheckDir.N. Indices start at 1 without gaps. class-b-reserve adds
+ * reserveDecisionRecord, parameters, mapping, primaryPackets, primarySeal, primaryScores,
+ * primaryLock, and scorer.&lt;id&gt;=HUMAN|MODEL. No property supplies outputs or a placement choice.
  */
 final class ExportOperator {
     static final class InvalidExportOperation extends RuntimeException {
@@ -39,12 +40,13 @@ final class ExportOperator {
     private static final String RESERVE = "class-b-reserve";
     private static final String B_ID = "CLASS_B_PRIMARY";
     private static final String REFUSED = "export refused";
-    private static final String NO_RESERVE = "CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE";
     private static final String FAILURE = "do not reuse the packet directory or key path after failure";
     private static final String LEAK = "private leak report exists beside the key";
     private static final String NEXT = "seal the key and packets next";
     private static final String ZERO_PAIR_NEXT = "no key, packets, seal, lock, scores or decision exist for this "
             + "export; record the digest and declare the export id at the evaluation run";
+    private static final String RESERVE_ZERO_PAIR_NEXT = "RESERVE_ZERO_PAIR_NOT_ACCEPTED_DOWNSTREAM: "
+            + "record the digest; the FRB run refuses a zero-pair reserve until 5h-3b-1c";
     private static final String EXCLUSIONS = ".exclusions.jsonl";
     private ExportOperator() {}
 
@@ -53,8 +55,7 @@ final class ExportOperator {
         String step = Set.of(A, B, RESERVE).contains(mode) ? mode : "export";
         boolean called = false;
         try {
-            if (RESERVE.equals(mode)) throw new InvalidExportOperation(NO_RESERVE);
-            if (!Set.of(A, B).contains(mode)) throw new InvalidExportOperation(REFUSED);
+            if (!Set.of(A, B, RESERVE).contains(mode)) throw new InvalidExportOperation(REFUSED);
             Path repo = path(properties, "repo", null);
             Path freezeFile = path(properties, "freeze", repo);
             Path manifest = path(properties, "manifest", repo);
@@ -68,6 +69,10 @@ final class ExportOperator {
             if (!exportId.replace(':', '-').equals(required(properties, "confirm")))
                 throw new InvalidExportOperation(REFUSED);
             if (B.equals(mode) && !B_ID.equals(exportId)) throw new InvalidExportOperation(REFUSED);
+            if (RESERVE.equals(mode) && (!exportId.matches("CLASS_B_RESERVE:[A-Z_]+")
+                    || !ClassBCaseManifest.Workflow.valueOf(exportId.substring("CLASS_B_RESERVE:".length()))
+                            .name().equals(exportId.substring("CLASS_B_RESERVE:".length()))))
+                throw new InvalidExportOperation(REFUSED);
             if (A.equals(mode) && !exportId.matches("CLASS_A:[A-Z0-9_]+-[A-Z0-9_]+"))
                 throw new InvalidExportOperation(REFUSED);
             if (Files.exists(packets, LinkOption.NOFOLLOW_LINKS)) {
@@ -99,19 +104,47 @@ final class ExportOperator {
                     try { labels.put(arm, ClassBScoreAggregator.Arm.valueOf(label)); }
                     catch (IllegalArgumentException exception) { throw new InvalidExportOperation(REFUSED); }
                 }
-                called = true;
-                var result = ClassBBlindPacketExport.exportScoped(sources, labels,
-                        packets, armKey, freezeFile, manifest, secret);
-                if (result.export().manifest().isEmpty())
-                    out.println(step + " ZERO_PAIR excluded=" + result.excludedArmsByCaseId().size()
-                            + " exclusionsSha256=" + result.exclusionsSha256() + " " + ZERO_PAIR_NEXT);
-                else out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
-                        + result.excludedArmsByCaseId().size() + " pairsByWorkflow="
-                        + pairsByWorkflow(result.export()) + " exclusionsSha256="
-                        + result.exclusionsSha256() + " " + NEXT);
+                if (RESERVE.equals(mode)) {
+                    if (sources.size() != 2) throw new InvalidExportOperation(REFUSED);
+                    String workflow = exportId.substring("CLASS_B_RESERVE:".length());
+                    FreezeRecord freeze = FreezeRecord.load(freezeFile);
+                    if (!freeze.placementCommitments().containsKey(exportId))
+                        throw new InvalidExportOperation(REFUSED);
+                    Path parametersFile = path(properties, "parameters", repo);
+                    FrozenGateParameters parameters = FrozenGateParameters.load(parametersFile);
+                    if (!parameters.frbEnabled || !parameters.sha256.equals(freeze.parametersSha256()))
+                        throw new InvalidExportOperation(REFUSED);
+                    Path record = path(properties, "reserveDecisionRecord", repo);
+                    Stage1RunPlan.verifyFrbReserveTrigger(new Stage1RunPlan.ReserveTrigger(record,
+                            path(properties, "primaryPackets", repo), path(properties, "primarySeal", repo),
+                            path(properties, "primaryScores", repo), scorers(properties),
+                            path(properties, "primaryLock", repo), path(properties, "mapping", repo)),
+                            freeze, parameters, workflow);
+                    called = true;
+                    var result = ClassBBlindPacketExport.exportScopedReserve(sources, labels,
+                            packets, armKey, freezeFile, manifest, secret, workflow, record);
+                    if (result.export().manifest().isEmpty())
+                        out.println(step + " ZERO_PAIR excluded=" + result.excludedArmsByCaseId().size()
+                                + " exclusionsSha256=" + result.exclusionsSha256() + " " + RESERVE_ZERO_PAIR_NEXT);
+                    else out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
+                            + result.excludedArmsByCaseId().size() + " pairs="
+                            + result.export().manifest().size() / 2 + " exclusionsSha256="
+                            + result.exclusionsSha256() + " " + NEXT);
+                } else {
+                    called = true;
+                    var result = ClassBBlindPacketExport.exportScoped(sources, labels,
+                            packets, armKey, freezeFile, manifest, secret);
+                    if (result.export().manifest().isEmpty())
+                        out.println(step + " ZERO_PAIR excluded=" + result.excludedArmsByCaseId().size()
+                                + " exclusionsSha256=" + result.exclusionsSha256() + " " + ZERO_PAIR_NEXT);
+                    else out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
+                            + result.excludedArmsByCaseId().size() + " pairsByWorkflow="
+                            + pairsByWorkflow(result.export()) + " exclusionsSha256="
+                            + result.exclusionsSha256() + " " + NEXT);
+                }
             }
         } catch (Exception failure) {
-            String fixed = RESERVE.equals(mode) ? NO_RESERVE : REFUSED;
+            String fixed = REFUSED;
             boolean leak = failure instanceof ClassABlindPacketExport.LeakAbort
                     || failure instanceof ClassBBlindPacketExport.LeakAbort;
             out.println(step + " FAIL " + failure.getClass().getSimpleName()
@@ -119,6 +152,22 @@ final class ExportOperator {
                     + " " + fixed + (leak ? " " + LEAK : "") + (called ? " " + FAILURE : ""));
             throw new AssertionError(fixed);
         }
+    }
+
+    private static Map<String, ClassBScoreFiles.ScorerKind> scorers(Map<String, String> properties) {
+        Map<String, ClassBScoreFiles.ScorerKind> result = new HashMap<>();
+        for (var entry : properties.entrySet()) {
+            if (!entry.getKey().startsWith("scorer.")) continue;
+            String id = entry.getKey().substring("scorer.".length());
+            if (!id.matches("(?:HUMAN|MODEL)_[A-Z0-9_]+")) throw new InvalidExportOperation(REFUSED);
+            try {
+                var kind = ClassBScoreFiles.ScorerKind.valueOf(entry.getValue());
+                if (!id.startsWith(kind.name() + "_")) throw new InvalidExportOperation(REFUSED);
+                result.put(id, kind);
+            } catch (IllegalArgumentException exception) { throw new InvalidExportOperation(REFUSED); }
+        }
+        if (result.isEmpty()) throw new InvalidExportOperation(REFUSED);
+        return Map.copyOf(result);
     }
 
     /** Counts only: one paired fixture contributes two blind items; no case identity is printed. */
