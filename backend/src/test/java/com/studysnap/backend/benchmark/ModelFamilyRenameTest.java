@@ -23,8 +23,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ModelFamilyRenameTest {
     private static final String OLD_FIELD = "authoringSource";
     private static final String NEW_FIELD = "authoringFamily";
-    private static final String OLD_OPENAI = "CODEX";
-    private static final String OLD_ANTHROPIC = "CLAUDE_OR_OWNER";
+    static final String OLD_OPENAI = "CODEX";
+    static final String OLD_ANTHROPIC = "CLAUDE_OR_OWNER";
     private static final String OPENAI = "OPENAI";
     private static final String ANTHROPIC = "ANTHROPIC";
     private static final String SOURCE = "The cell membrane surrounds the cell.";
@@ -137,33 +137,46 @@ class ModelFamilyRenameTest {
                 .isInstanceOf(PilotFixtureAssembly.InvalidAssembly.class).hasMessageContaining("mixed authors");
     }
 
-    @Test void exportAndScanKeepTheirDifferentMatchingModes() throws Exception {
-        for (String needle : List.of(OPENAI, ANTHROPIC, OLD_OPENAI, OLD_ANTHROPIC, LOWER_OPENAI,
-                EMBED_PREFIX + OPENAI + EMBED_SUFFIX, EMBED_PREFIX + ANTHROPIC + EMBED_SUFFIX,
-                EMBED_PREFIX + OLD_OPENAI + EMBED_SUFFIX, EMBED_PREFIX + OLD_ANTHROPIC + EMBED_SUFFIX)) {
-            Path fixture = PilotPacketExportTest.fixture(temp.resolve("fixture-" + needle), ALPHA, 1);
-            Files.writeString(fixture, Files.readString(fixture).replace(SOURCE, SOURCE + " " + needle));
-            assertThatThrownBy(() -> PilotPacketExport.export(List.of(fixture), temp.resolve("packets-" + needle),
-                    temp.resolve("key-" + needle + ".jsonl"), PilotPacketExportTest.CANARY, 1L))
-                    .isInstanceOf(PilotFixtureSource.InvalidPilotFixture.class).hasMessageContaining("leaks metadata");
-        }
-        Path lowercase = PilotPacketExportTest.fixture(temp.resolve("fixture-lower"), ALPHA, 1);
-        Files.writeString(lowercase, Files.readString(lowercase).replace(SOURCE, SOURCE + " anthropic"));
-        PilotPacketExport.Export cleanExport = PilotPacketExport.export(List.of(lowercase), temp.resolve("packets-lower"),
-                temp.resolve("key-lower.jsonl"), PilotPacketExportTest.CANARY, 1L);
-        assertThat(Files.readString(cleanExport.packets().getFirst())).contains(LOWER_ANTHROPIC);
-        PilotKey key = PilotKey.load(cleanExport.keyPath());
+    @Test void exportAndScanShareOneAuthorTokenRule() throws Exception {
+        PilotKey key = PilotLeakCheckTest.exportedKey(temp.resolve("scan-key"));
+        Path keyPath = temp.resolve("scan-key").resolve("sealed-key.jsonl");
         Path prompt = temp.resolve("prompt.txt"), packet = temp.resolve("packet.txt"), output = temp.resolve("output.txt");
         Map<PilotLeakCheck.ArtifactClass, List<Path>> artifacts = Map.of(
                 PilotLeakCheck.ArtifactClass.PROMPT, List.of(prompt),
                 PilotLeakCheck.ArtifactClass.PACKET, List.of(packet),
                 PilotLeakCheck.ArtifactClass.OUTPUT, List.of(output));
         Files.writeString(prompt, "clean prompt"); Files.writeString(output, "clean output");
-        for (String needle : List.of(OPENAI, ANTHROPIC, OLD_OPENAI, OLD_ANTHROPIC,
-                LOWER_OPENAI, LOWER_ANTHROPIC, "philanthropic", "xCoDeXy")) {
+        for (String token : List.of(OPENAI, ANTHROPIC, OLD_OPENAI, OLD_ANTHROPIC)) {
+            for (String needle : List.of(token, "AUTHOR_" + token)) {
+                assertThat(exportRefused(needle)).as(needle).isTrue();
+                Files.writeString(packet, needle);
+                assertThat(PilotLeakCheck.scan(artifacts, key, keyPath, Set.of()))
+                        .as(needle).anySatisfy(hit -> assertThat(hit.kind()).isEqualTo("AUTHOR"));
+            }
+        }
+        for (String needle : List.of("philanthropic", "xCoDeXy", EMBED_PREFIX + OPENAI + EMBED_SUFFIX)) {
+            assertThat(exportRefused(needle)).as(needle).isFalse();
             Files.writeString(packet, needle);
-            assertThat(PilotLeakCheck.scan(artifacts, key, cleanExport.keyPath(), Set.of()))
-                    .as(needle).anySatisfy(hit -> assertThat(hit.kind()).isEqualTo("AUTHOR"));
+            assertThat(PilotLeakCheck.scan(artifacts, key, keyPath, Set.of())).as(needle).isEmpty();
+        }
+        for (String needle : List.of(LOWER_OPENAI, LOWER_ANTHROPIC)) {
+            assertThat(exportRefused(needle)).as(needle).isTrue();
+            Files.writeString(packet, needle);
+            assertThat(PilotLeakCheck.scan(artifacts, key, keyPath, Set.of())).as(needle)
+                    .extracting(PilotLeakCheck.Hit::kind).containsExactly("BRAND");
+        }
+    }
+
+    private boolean exportRefused(String needle) throws Exception {
+        Path fixture = PilotPacketExportTest.fixture(temp.resolve("fixture-" + needle), ALPHA, 1);
+        Files.writeString(fixture, Files.readString(fixture).replace(SOURCE, SOURCE + " " + needle));
+        try {
+            PilotPacketExport.export(List.of(fixture), temp.resolve("packets-" + needle),
+                    temp.resolve("export-" + needle + ".jsonl"), PilotPacketExportTest.CANARY, 1L);
+            return false;
+        } catch (PilotFixtureSource.InvalidPilotFixture exception) {
+            assertThat(exception).hasMessageContaining("leaks metadata");
+            return true;
         }
     }
 
@@ -180,7 +193,7 @@ class ModelFamilyRenameTest {
             }
         }
         assertThat(actual).containsExactlyInAnyOrderEntriesOf(Map.of(
-                "PilotPacketExport.java", 2, "PilotLeakCheck.java", 2, "NoArmFieldsTest.java", 1,
+                "PilotLeakCheck.java", 2, "NoArmFieldsTest.java", 1,
                 "PilotLeakCheckTest.java", 1, "ModelFamilyRenameTest.java", 7));
     }
 
@@ -262,7 +275,7 @@ class ModelFamilyRenameTest {
     }
 
     // Copied from ArmKeyReaderGuardTest: comments go, while literals and text blocks remain.
-    private static String stripComments(String source) {
+    static String stripComments(String source) {
         StringBuilder result = new StringBuilder();
         int i = 0;
         int state = 0; // code, line comment, block comment, string, character, text block

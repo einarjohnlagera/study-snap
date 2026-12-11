@@ -14,10 +14,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PilotLeakCheckTest {
     private static final String RATIONALE = "The membrane choice is supported by this source.";
     @TempDir Path temp;
-    private PilotKey key() throws Exception {
-        Path fixture = PilotPacketExportTest.fixture(temp.resolve("fixtures"), "alpha", 1);
+    private PilotKey key() throws Exception { return exportedKey(temp); }
+    /** Real export into {@code dir}; the sealed key lands at {@code dir/sealed-key.jsonl}. */
+    static PilotKey exportedKey(Path dir) throws Exception {
+        Path fixture = PilotPacketExportTest.fixture(dir.resolve("fixtures"), "alpha", 1);
         PilotPacketExport.Export exported = PilotPacketExport.export(List.of(fixture),
-                temp.resolve("packets"), temp.resolve("sealed-key.jsonl"), PilotPacketExportTest.CANARY, 1);
+                dir.resolve("packets"), dir.resolve("sealed-key.jsonl"), PilotPacketExportTest.CANARY, 1);
         return PilotKey.load(exported.keyPath());
     }
     private Map<PilotLeakCheck.ArtifactClass, List<Path>> artifacts() throws Exception {
@@ -56,9 +58,9 @@ class PilotLeakCheckTest {
         hit(PilotLeakCheck.ArtifactClass.PROMPT, temp.resolve("sealed-key.jsonl").toAbsolutePath().toString(), "KEY_PATH");
         hit(PilotLeakCheck.ArtifactClass.PROMPT, "CODEX", "AUTHOR");
         hit(PilotLeakCheck.ArtifactClass.PROMPT, "OPENAI", "AUTHOR");
-        hit(PilotLeakCheck.ArtifactClass.OUTPUT, "token", "STAGE1_LEAK");
-        hit(PilotLeakCheck.ArtifactClass.PACKET, "WRONG_KEY", "PLANTED_TYPE");
-        hit(PilotLeakCheck.ArtifactClass.PROMPT, "planted", "PLANTED_FIELD");
+        hit(PilotLeakCheck.ArtifactClass.OUTPUT, "gpt-4.1", "CONTENT_IDENTITY");
+        hit(PilotLeakCheck.ArtifactClass.PACKET, "MATERIAL_AMBIGUITY_MULTI", "PLANTED_TYPE");
+        hit(PilotLeakCheck.ArtifactClass.PROMPT, "{\"planted\":{}}", "PLANTED_FIELD");
         hit(PilotLeakCheck.ArtifactClass.PROMPT, "sealed-key.jsonl", "KEY_NAME");
     }
     @Test void rationaleAndNormalizedCanaryAreDetected() throws Exception {

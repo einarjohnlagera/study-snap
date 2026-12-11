@@ -119,7 +119,7 @@ class PilotPacketExportTest {
         assertThatThrownBy(() -> export(duplicates, "duplicate", 1))
                 .isInstanceOf(PilotFixtureSource.InvalidPilotFixture.class).hasMessageContaining("Duplicate packet id");
         Path first = files.getFirst();
-        Files.writeString(first, Files.readString(first).replace("What surrounds", "Which token surrounds"));
+        Files.writeString(first, Files.readString(first).replace("What surrounds", "Which gpt-4.1 surrounds"));
         assertThatThrownBy(() -> export(files, "leak", 1))
                 .isInstanceOf(PilotFixtureSource.InvalidPilotFixture.class).hasMessageContaining("alpha");
     }
