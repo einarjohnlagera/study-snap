@@ -83,15 +83,17 @@ class ZeroPairClassBNoReserveTest {
         assertThat(parameters.frbClassBWorkflows).contains(WORKFLOW);
     }
 
-    @Test void theReserveExportModeStillRefusesBecauseNoReserveExporterExists() throws Exception {
+    @Test void theReserveExportModeRefusesWithoutReserveInputsAndWritesNothing() throws Exception {
         var built = ZeroPairClassBFixtures.build(temp, 2, ZeroPairClassBFixtures.FRESH_FAILS);
         Map<String, String> props = built.operatorProperties(built.root.resolve("reserve-out"));
         props.put("mode", "class-b-reserve");
         var bytes = new ByteArrayOutputStream();
         assertThatThrownBy(() -> ExportOperator.run(props, new PrintStream(bytes), Clock.systemUTC()))
                 .isInstanceOf(AssertionError.class);
-        assertThat(bytes.toString(StandardCharsets.UTF_8)).startsWith("class-b-reserve FAIL ")
-                .contains("CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE");
+        assertThat(bytes.toString(StandardCharsets.UTF_8))
+                .startsWith("class-b-reserve FAIL InvalidExportOperation export refused")
+                .doesNotContain("CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE")
+                .doesNotContain(props.get("secret"), props.get("armKey"));
         assertThat(Files.exists(built.root.resolve("reserve-out"))).isFalse();
     }
 }

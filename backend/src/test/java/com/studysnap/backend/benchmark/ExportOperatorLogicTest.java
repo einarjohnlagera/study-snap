@@ -603,17 +603,48 @@ class ExportOperatorLogicTest {
 
     @Test void reserveModeRefusesWithTheFixedMessageAndUnknownModeDoesNot() throws Exception {
         Fixture f = classB(Map.of());
-        Map<String, String> reserve = new HashMap<>(f.props());
-        reserve.put("mode", "class-b-reserve");
-        reserve.put("exportId", "CLASS_B_RESERVE:STUDY_TIP");
-        reserve.put("confirm", "CLASS_B_RESERVE-STUDY_TIP");
-        String output = refused("reserve-full-props", f, reserve, "class-b-reserve", OPERATION,
-                "CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE");
-        assertThat(output).doesNotContain(DO_NOT_REUSE, "export refused");
-        assertNothingWritten(f);
-        String bare = refused("reserve-bare", f, Map.of("mode", "class-b-reserve"), "class-b-reserve", OPERATION,
-                "CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE");
-        assertThat(bare).doesNotContain(DO_NOT_REUSE);
+        Path reserveBase = temp.toRealPath();
+        var reserveFixture = ScopedClassBReserveFixtures.build(
+                Files.createDirectories(reserveBase.resolve("reserve-evidence")), Map.of());
+        var primary = ClassBReserveChainTest.primary(reserveBase.resolve("reserve-primary"), reserveFixture);
+        Path reserveRoot = Files.createDirectories(reserveBase.resolve("reserve-output"));
+        Path secret = reserveRoot.resolve("secret.bin");
+        Files.write(secret, reserveFixture.tipSecret().raw());
+        Map<String, String> reserve = common(repo(), reserveRoot, reserveFixture.freeze(),
+                reserveFixture.reserveManifest(), secret, "class-b-reserve", "CLASS_B_RESERVE:" + TIP);
+        reserve.put("parameters", reserveFixture.parameters().toString());
+        reserve.put("mapping", reserveFixture.mapping().toString());
+        reserve.put("reserveDecisionRecord", primary.decision().toString());
+        reserve.put("primaryPackets", primary.packets().toString());
+        reserve.put("primarySeal", primary.seal().toString());
+        reserve.put("primaryScores", primary.scores().toString());
+        reserve.put("primaryLock", primary.lock().toString());
+        reserve.put("scorer.HUMAN_OWNER", "HUMAN");
+        var reserveSources = reserveFixture.sources().get(TIP);
+        reserve.put("receipt.1", reserveSources.get(MINI).receiptFile().toString());
+        reserve.put("delivered.1", reserveSources.get(MINI).delivered().toString());
+        reserve.put("receipt.2", reserveSources.get(LUNA).receiptFile().toString());
+        reserve.put("delivered.2", reserveSources.get(LUNA).delivered().toString());
+        reserve.put("armLabel." + MINI, "BASELINE");
+        reserve.put("armLabel." + LUNA, "CANDIDATE");
+        ByteArrayOutputStream reserveOutput = new ByteArrayOutputStream();
+        try { ExportOperator.run(reserve, new PrintStream(reserveOutput, true, StandardCharsets.UTF_8), Clock.systemUTC()); }
+        catch (AssertionError error) { throw new AssertionError(reserveOutput.toString(StandardCharsets.UTF_8), error); }
+        assertThat(reserveOutput.toString(StandardCharsets.UTF_8))
+                .contains("class-b-reserve PASS items=", "pairs=", "exclusionsSha256=", "seal the key and packets next")
+                .doesNotContain("FAIL", "CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE");
+        assertThat(Files.isRegularFile(reserveRoot.resolve("arm.jsonl"))).isTrue();
+        Map<String, String> mismatch = new HashMap<>(reserve);
+        mismatch.put("packets", temp.resolve("reserve-confirm-packets").toString());
+        mismatch.put("armKey", temp.resolve("reserve-confirm-key.jsonl").toString());
+        mismatch.put("confirm", "wrong");
+        ByteArrayOutputStream refusal = new ByteArrayOutputStream();
+        assertThatThrownBy(() -> ExportOperator.run(mismatch,
+                new PrintStream(refusal, true, StandardCharsets.UTF_8), Clock.systemUTC()))
+                .isInstanceOf(AssertionError.class);
+        assertThat(refusal.toString(StandardCharsets.UTF_8)).contains("InvalidExportOperation export refused")
+                .doesNotContain(DO_NOT_REUSE);
+        assertThat(Files.exists(temp.resolve("reserve-confirm-key.jsonl"))).isFalse();
         for (String mode : List.of("typo", "", "CLASS-A", "class-a ")) {
             Map<String, String> changed = new HashMap<>(f.props());
             changed.put("mode", mode);
@@ -652,5 +683,9 @@ class ExportOperatorLogicTest {
                 .isFalse();
         assertThat(export).contains("ClassABlindPacketExport.exportScoped(", "ClassBBlindPacketExport.exportScoped(");
         assertThat(Pattern.compile("exportScoped\\(").matcher(export).results().count()).isEqualTo(2);
+        assertThat(Pattern.compile("ClassBBlindPacketExport\\.exportScopedReserve\\(")
+                .matcher(export).results().count()).isEqualTo(1);
+        assertThat(Pattern.compile("Stage1RunPlan\\.verifyFrbReserveTrigger\\(")
+                .matcher(export).results().count()).isEqualTo(1);
     }
 }
