@@ -336,7 +336,7 @@ class PilotFixtureAssemblyTest {
                 packets.resolve("sealed"), SEED, temp.resolve("nested-report.json")))
                 .isInstanceOf(PilotFixtureAssembly.InvalidAssembly.class).hasMessageContaining("separate");
         ObjectNode node = root(setup.dir(), "pilot-01");
-        node.putArray("sourceNoteTexts").add("Synthetic model source");
+        node.putArray("sourceNoteTexts").add("Synthetic gpt-4.1 source");
         save(setup.dir(), "pilot-01", node);
         writeLabels(setup.dir(), setup.labels());
         assertThatThrownBy(() -> assemble(setup, "leak"))

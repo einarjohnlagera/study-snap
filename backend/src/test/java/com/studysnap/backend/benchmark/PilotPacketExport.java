@@ -1,6 +1,7 @@
 package com.studysnap.backend.benchmark;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -45,14 +46,16 @@ final class PilotPacketExport {
                     throw new PilotFixtureSource.InvalidPilotFixture("Duplicate packet id " + fixture.packetId());
                 List<PilotFixtureSource.Item> shuffled = new ArrayList<>(fixture.questions());
                 Collections.shuffle(shuffled, new Random(seed ^ fixture.packetId().hashCode()));
-                List<Map<String, Object>> shown = new ArrayList<>();
+                ArrayNode shown = JSON.createArrayNode();
                 for (PilotFixtureSource.Item item : shuffled) {
                     String id = "pilot-%05d".formatted(++serial);
                     ObjectNode question = item.question().deepCopy();
                     question.remove("sourceStudyPackId");
                     question.put("questionFormat", QualityBlindExport.format(item.question()));
                     question.set("keyedAnswer", JSON.valueToTree(QualityBlindExport.answer(item.question())));
-                    shown.add(Map.of("itemId", id, "question", question));
+                    ObjectNode shownItem = shown.addObject();
+                    shownItem.put("itemId", id);
+                    shownItem.set("question", question);
                     Map<String, Object> keyRow = new LinkedHashMap<>();
                     keyRow.put("id", id);
                     keyRow.put("packetId", fixture.packetId());
@@ -66,11 +69,14 @@ final class PilotPacketExport {
                 Map<String, Object> packet = new LinkedHashMap<>();
                 packet.put("requestedQuestionCount", shown.size());
                 packet.put("sourceNoteTexts", fixture.sourceNoteTexts());
-                packet.put("outputs", List.of(Map.of("placement", "A", "items", shown)));
-                String body = JSON.writeValueAsString(packet) + NEWLINE;
-                if (ClassBBlindPacketExport.LEAK.matcher(body).find()
-                        || body.contains("planted") || body.contains("OPENAI") || body.contains("ANTHROPIC")
-                        || body.contains("CODEX") || body.contains("CLAUDE_OR_OWNER")
+                ObjectNode output = JSON.createObjectNode();
+                output.put("placement", "A");
+                output.set("items", shown);
+                packet.put("outputs", List.of(output));
+                String line = JSON.writeValueAsString(packet);
+                String body = line + NEWLINE;
+                if (!BlindLeakRules.scanPacketLine(line).isEmpty()
+                        || !PilotLeakCheck.bodyRuleHits(body, PilotLeakCheck.ArtifactClass.PACKET).isEmpty()
                         || body.contains(canary) || body.contains(keyAbsolute.toString()))
                     throw new PilotFixtureSource.InvalidPilotFixture("Pilot packet leaks metadata: " + fixture.packetId());
                 packets.put(packetDirectory.resolve(fixture.packetId() + ".jsonl"),
