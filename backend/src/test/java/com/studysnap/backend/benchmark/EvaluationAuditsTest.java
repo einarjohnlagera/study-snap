@@ -37,6 +37,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * finding, binding and timestamps of ArmKeyGateFixtures; the tamper-then-reseal pattern of
  * PlacementSealIntegrationTest. The only key openings and seals in the new code live in this test class.
  * Arm names (BASELINE_MINI, BASELINE_41, LUNA) and the class-B CANDIDATE label are the real grammar.
+ * D = S_r disjoint-union Z_r: receipts, bundle parts and verdicts use D; provenance reserves, locks,
+ * anchors, ledgers, opens, R28 and audits use S_r. Z_r requires sealed CLASS_B_PRIMARY; a zero-pair
+ * primary refuses every reserve declaration.
  */
 class EvaluationAuditsTest {
     private static final String MINI = "BASELINE_MINI";
@@ -633,7 +636,8 @@ class EvaluationAuditsTest {
         Path record = decisions(rig, Set.of(), false);
         ZeroPairExports.Declaration declared = zeroPair(rig, ID_A_PAID);
         refuse(rig, inputs(mini, paid, primary), List.of(declared), record, "both sealed and declared");
-        refuse(rig, inputs(mini, primary), List.of(zeroPair(rig, ID_TIP)), record, "reserve export cannot be declared");
+        refuse(rig, inputs(mini, primary), List.of(zeroPair(rig, ID_TIP)), record,
+                "zero-pair reserve export is not drawn: " + STUDY_TIP);
         ZeroPairExports.Declaration again = zeroPair(rig, ID_A_PAID);
         refuse(rig, inputs(mini, primary), List.of(again, again), record, "incomplete or duplicated");
         refuse(rig, inputs(mini, primary), List.of(zeroPair(rig, "CLASS_A:ZZZZ-LUNA")), record, "non-reserve derived set");

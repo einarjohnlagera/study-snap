@@ -27,6 +27,9 @@ import java.util.TreeMap;
  * outside this binding because the class-B assembler does not digest the latter three.
  * The immutable assembly list also retains each class-A P-score path so the findings-directory
  * check compares the original parent path and the original score bytes.
+ * D = S_r disjoint-union Z_r: drawn reserve workflows have either a sealed export or one zero-pair declaration.
+ * Receipts, bundle parts and verdicts use D; provenance reserves, locks, anchors, ledgers, opens, R28 and audits
+ * use S_r. Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  */
 final class FrbBundleAssembler {
     private static final String FREEZE_ROLE = "freeze";
@@ -56,6 +59,7 @@ final class FrbBundleAssembler {
     private static final String A_RESERVE = "classA.reserve";
     private static final String B_RESERVE = "classB.reserve";
     private static final String B_PRIMARY_ID = "CLASS_B_PRIMARY";
+    private static final String B_RESERVE_ID_PREFIX = "CLASS_B_RESERVE:";
     private static final String MANIFEST = "manifest.";
     private static final String SPOT_PLAN_MANIFEST = "classA.spotCheckPlan";
     private static final String ZERO_PAIR_DECLARATIONS_DIFFER = "Zero-pair declarations differ from assembled parts";
@@ -137,9 +141,29 @@ final class FrbBundleAssembler {
         List<ClassAAssembly> parts = new ArrayList<>();
         for (ClassASources source : sources.classAExports()) parts.add(ClassAEvidenceAssembler.assemble(source));
         List<ZeroPairAssembly> zeroPairs = new ArrayList<>();
-        for (ZeroPairSources source : sources.zeroPairs()) zeroPairs.add(ClassAEvidenceAssembler.assembleZeroPair(source));
+        List<ZeroPairSources> classAZeroSources = new ArrayList<>();
+        List<ZeroPairSources> reserveZeroSources = new ArrayList<>();
+        for (ZeroPairSources source : sources.zeroPairs()) {
+            if (source.declaration() != null && source.declaration().exportId() != null
+                    && source.declaration().exportId().startsWith(B_RESERVE_ID_PREFIX))
+                reserveZeroSources.add(source);
+            else {
+                classAZeroSources.add(source);
+                zeroPairs.add(ClassAEvidenceAssembler.assembleZeroPair(source));
+            }
+        }
+        if (sources.classB().zeroPairOrNull() != null && !reserveZeroSources.isEmpty())
+            throw new InvalidFrbBundle("A reserve zero-pair declaration cannot exist beside a zero-pair class-B primary");
         ClassBAssembly classB = ClassBEvidenceAssembler.assemble(sources.classB());
-        return assembleParts(parts, sources.classAExports(), zeroPairs, sources.zeroPairs(), classB, sources.classB());
+        if (!reserveZeroSources.isEmpty()) {
+            List<FrbEvidenceBundle.ReservePart> reserveParts = new ArrayList<>(classB.reserveParts());
+            for (ZeroPairSources source : reserveZeroSources)
+                reserveParts.add(ClassBEvidenceAssembler.zeroPairReservePart(source));
+            classB = new ClassBAssembly(classB.primary(), List.copyOf(reserveParts), classB.decision(),
+                    classB.classBWorkflowNames(), classB.digests(), classB.decisions());
+        }
+        return assembleParts(parts, sources.classAExports(), zeroPairs, classAZeroSources,
+                classB, sources.classB(), reserveZeroSources);
     }
 
     /**
@@ -165,6 +189,12 @@ final class FrbBundleAssembler {
     static Assembled assembleParts(List<ClassAAssembly> classA, List<ClassASources> classASources,
             List<ZeroPairAssembly> zeroPairs, List<ZeroPairSources> zeroPairSources, ClassBAssembly classB,
             ClassBSources classBSources) {
+        return assembleParts(classA, classASources, zeroPairs, zeroPairSources, classB, classBSources, List.of());
+    }
+
+    private static Assembled assembleParts(List<ClassAAssembly> classA, List<ClassASources> classASources,
+            List<ZeroPairAssembly> zeroPairs, List<ZeroPairSources> zeroPairSources, ClassBAssembly classB,
+            ClassBSources classBSources, List<ZeroPairSources> reserveZeroSources) {
         if (zeroPairs == null || zeroPairs.stream().anyMatch(item -> item == null || item.facts() == null
                 || item.digests() == null || item.findings() == null || item.declaration() == null
                 || item.workflows() == null))
@@ -182,6 +212,8 @@ final class FrbBundleAssembler {
                 || classB.reserveParts() == null || classB.reserveParts().stream().anyMatch(item -> item == null))
             throw new InvalidFrbBundle("Complete assembly parts and sources required");
         boolean zeroClassB = classBSources.zeroPairOrNull() != null;
+        if (zeroClassB && !reserveZeroSources.isEmpty())
+            throw new InvalidFrbBundle("A reserve zero-pair declaration cannot exist beside a zero-pair class-B primary");
         if ((classB.decision() == null) != zeroClassB || classB.decisions() == null
                 || zeroClassB && !classB.reserveParts().isEmpty())
             throw new InvalidFrbBundle("Class-B decisions differ from the zero-pair declaration");
@@ -241,6 +273,15 @@ final class FrbBundleAssembler {
                 if (!part.frozenReserveCaseIds().equals(reserveRows.getOrDefault(part.workflow(), Set.of())))
                     throw new InvalidFrbBundle("Reserve frozen ids differ from manifest: " + part.workflow());
             }
+            Set<String> zeroReserveWorkflows = new HashSet<>();
+            for (ZeroPairSources source : reserveZeroSources) {
+                String id = source.declaration().exportId();
+                String workflow = id.substring(B_RESERVE_ID_PREFIX.length());
+                if (!Boolean.TRUE.equals(drawnByWorkflow.get(workflow))
+                        || !zeroReserveWorkflows.add(workflow)
+                        || classBSources.reservesByWorkflow().containsKey(workflow))
+                    throw new InvalidFrbBundle("Zero-pair reserve is undrawn, duplicated or sealed: " + workflow);
+            }
 
             List<Integer> order = new ArrayList<>();
             for (int i = 0; i < classA.size(); i++) order.add(i);
@@ -253,6 +294,13 @@ final class FrbBundleAssembler {
             Map<String, ExpansionOutcomes.Finding> findings = new LinkedHashMap<>();
             SortedMap<String, String> digests = new TreeMap<>();
             mergeDigests(digests, classB.digests().values(), null, false);
+            for (ZeroPairSources source : reserveZeroSources) {
+                String role = ClassAEvidenceAssembler.zeroPairExclusionsRole(source.declaration().exportId());
+                String digest = FreezeRecord.sha256(source.declaration().exclusionsFile());
+                if (!digest.equals(source.declaration().expectedExclusionsSha256()))
+                    throw new InvalidFrbBundle("Zero-pair exclusions hash differs from the declared digest");
+                digests.put(role, digest);
+            }
             for (int index : order) {
                 ClassAAssembly part = classA.get(index);
                 String id = exportId(part);
@@ -528,6 +576,18 @@ final class FrbBundleAssembler {
                 throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
             hash(assembled, role, have.exclusionsFile());
         }
+        for (FrbEvidenceBundle.ReservePart part : assembled.classB().reserveParts()) {
+            String id = B_RESERVE_ID_PREFIX + part.workflow();
+            String role = ClassAEvidenceAssembler.zeroPairExclusionsRole(id);
+            if (assembled.digests().containsKey(role)) {
+                expectedIds.add(id);
+                ZeroPairExports.Declaration have = declared.get(id);
+                if (have == null || have.exclusionsFile() == null
+                        || !Objects.equals(have.expectedExclusionsSha256(), assembled.digests().get(role)))
+                    throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
+                hash(assembled, role, have.exclusionsFile());
+            }
+        }
         if (!declared.keySet().equals(expectedIds)) throw new InvalidFrbBundle(ZERO_PAIR_DECLARATIONS_DIFFER);
         for (var entry : built.entrySet()) {
             ZeroPairExports.Declaration want = entry.getValue();
@@ -557,13 +617,17 @@ final class FrbBundleAssembler {
         Set<String> drawn = new HashSet<>();
         for (ReserveDecisionRecord.WorkflowDecision decision : assembled.classB().decisions())
             if (decision.reserveDrawn()) drawn.add(decision.workflow());
+        Set<String> sealedDrawn = new HashSet<>(drawn);
+        for (String workflow : drawn)
+            if (assembled.digests().containsKey(ClassAEvidenceAssembler.zeroPairExclusionsRole(
+                    B_RESERVE_ID_PREFIX + workflow))) sealedDrawn.remove(workflow);
         Set<String> supplied = new HashSet<>();
         assembled.classB().reserveParts().forEach(part -> supplied.add(part.workflow()));
         if (!supplied.equals(drawn))
             throw new InvalidFrbBundle("Drawn reserves lack assembled parts");
-        if (!provenance.reserves().keySet().equals(drawn))
+        if (!provenance.reserves().keySet().equals(sealedDrawn))
             throw new InvalidFrbBundle("Reserve exports differ from assembled parts");
-        for (String workflow : drawn) {
+        for (String workflow : sealedDrawn) {
             ResultsPipeline.ReserveExport export = provenance.reserves().get(workflow);
             if (export == null || !workflow.equals(export.workflow()) || export.reservePacketDirectory() == null
                     || export.scoresFile() == null)

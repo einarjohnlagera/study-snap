@@ -18,6 +18,9 @@ import java.util.Set;
  * separate directory and cannot be appended to the primary scores after its lock. This verifies
  * bytes and ordering, not that statuses were computed from those bytes or that a caller-built bundle
  * came from the opened keys. The latter requires a file-backed assembler at the freeze step.
+ * D = S_r disjoint-union Z_r: drawn reserve workflows have either a sealed export or one zero-pair declaration.
+ * Receipts, bundle parts and verdicts use D; provenance reserves, locks, anchors, ledgers, opens, R28 and audits
+ * use S_r. Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  */
 final class FrbProvenance {
     /**
@@ -37,6 +40,7 @@ final class FrbProvenance {
         }
     }
     private static final String CLASS_B_PRIMARY = "CLASS_B_PRIMARY";
+    private static final String CLASS_B_RESERVE_PREFIX = "CLASS_B_RESERVE:";
     private FrbProvenance() {}
 
     /**
@@ -80,6 +84,9 @@ final class FrbProvenance {
         List<ReserveDecisionRecord.WorkflowDecision> decisions;
         Set<String> drawn;
         if (zeroClassB) {
+            if (frb.provenance().zeroPairs().stream().anyMatch(item -> item != null
+                    && item.exportId() != null && item.exportId().startsWith(CLASS_B_RESERVE_PREFIX)))
+                throw invalid("A reserve zero-pair declaration cannot exist beside a zero-pair class-B primary");
             // A zero-pair class-B primary has no seal, lock, scores or record, so the record and the verification
             // must be absent; the declaration itself is verified below, before any relaxation applies.
             if (frb.reserveRecordFile() != null || frb.verification() != null)
@@ -119,7 +126,17 @@ final class FrbProvenance {
         }
         if (!run.reserves().keySet().equals(drawn))
             throw invalid("Reserve receipt inputs differ from drawn workflows: " + drawn);
-        if (!logs.reserves().keySet().equals(drawn))
+        Set<String> zeroReserve = new HashSet<>();
+        if (logs.zeroPairs() != null) for (ZeroPairExports.Declaration declaration : logs.zeroPairs())
+            if (declaration != null && declaration.exportId() != null
+                    && declaration.exportId().startsWith(CLASS_B_RESERVE_PREFIX)) {
+                String workflow = declaration.exportId().substring(CLASS_B_RESERVE_PREFIX.length());
+                if (!zeroReserve.add(workflow) || !drawn.contains(workflow))
+                    throw invalid("Zero-pair reserve declaration is duplicated or undrawn: " + workflow);
+            }
+        Set<String> sealedDrawn = new HashSet<>(drawn);
+        sealedDrawn.removeAll(zeroReserve);
+        if (!logs.reserves().keySet().equals(sealedDrawn))
             throw invalid("Reserve locks or logs differ from drawn workflows: " + drawn);
         ResultsPipeline.verifyFrbBundleCases(run, frb.bundle(), drawn);
 
@@ -200,7 +217,7 @@ final class FrbProvenance {
                 throw invalid("Reserve decision must strictly precede first primary key opening");
         }
 
-        for (String workflow : drawn) {
+        for (String workflow : sealedDrawn) {
             ResultsPipeline.ReserveExport export = logs.reserves().get(workflow);
             if (export == null || !workflow.equals(export.workflow()) || export.sealFile() == null
                     || export.reserveKeyAccessLog() == null || export.lockForPrimaryOpening() == null

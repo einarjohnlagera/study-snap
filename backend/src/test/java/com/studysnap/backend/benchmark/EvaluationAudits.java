@@ -46,6 +46,9 @@ import java.util.regex.Pattern;
  * undetected. (6) The forbidden-word scan of the packets matches whole words, case-sensitively, from
  * the freeze's arm names and arm strings; it is defence in depth, not a proof of blindness. (7) Sol is not
  * part of this evaluation: the inventory refuses a freeze that declares it.
+ * D = S_r disjoint-union Z_r: drawn reserve workflows have either a sealed export or one zero-pair declaration.
+ * Receipts, bundle parts and verdicts use D; provenance reserves, locks, anchors, ledgers, opens, R28 and audits
+ * use S_r. Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  *
  * <p>Retention (owner ruling D3): the placement secret file and the placement sidecar need equivalent
  * confidentiality protection and one retention lifecycle; this class reads neither and enforces nothing.
@@ -209,7 +212,7 @@ final class EvaluationAudits {
             seals.put(export.exportId(), ArmKeySeal.load(export.seal()));
         }
         SortedMap<String, String> zeroPair = requireZeroPair(declarations, byId.keySet(), existingExportIds,
-                seals, inventory);
+                seals, inventory, recordFile);
         Set<String> drawn = new TreeSet<>();
         String recordDigest = requireDecisionRecord(recordFile, zeroPair, byId.keySet(), inventory, drawn);
         Set<String> words = forbiddenWords(freeze);
@@ -271,7 +274,7 @@ final class EvaluationAudits {
     /** Completeness over sealed ids S, declared zero-pair ids Z and the derived sets; see the rule list. */
     private static SortedMap<String, String> requireZeroPair(List<ZeroPairExports.Declaration> declarations,
             Set<String> sealedIds, Set<String> existingExportIds, Map<String, ArmKeySeal.Seal> seals,
-            FreezeInventory.Verified inventory) throws IOException {
+            FreezeInventory.Verified inventory, Path recordFile) throws IOException {
         if (!sealedIds.equals(existingExportIds))
             throw new InvalidEvaluationAudits("The supplied exports differ from the declared existing export ids");
         SortedMap<String, String> zeroPair = new TreeMap<>();
@@ -280,14 +283,22 @@ final class EvaluationAudits {
             if (declaration == null || declaration.exportId() == null || declaration.exclusionsFile() == null
                     || declaration.expectedExclusionsSha256() == null || !declaredIds.add(declaration.exportId()))
                 throw new InvalidEvaluationAudits("Zero-pair declaration is incomplete or duplicated");
-            if (declaration.exportId().startsWith(FreezeInventory.CLASS_B_RESERVE_PREFIX))
-                throw new InvalidEvaluationAudits("A class-B reserve export cannot be declared zero-pair");
             zeroPair.put(declaration.exportId(), declaration.expectedExclusionsSha256());
         }
         Set<String> all = new TreeSet<>(inventory.exportIds());
         Set<String> nonReserve = new TreeSet<>(inventory.nonReserveExportIds());
-        if (!nonReserve.containsAll(declaredIds))
+        Set<String> allowedZero = new TreeSet<>(nonReserve);
+        allowedZero.addAll(inventory.reserveExportIds());
+        if (!allowedZero.containsAll(declaredIds))
             throw new InvalidEvaluationAudits("A zero-pair declaration names an id outside the non-reserve derived set");
+        if (!declaredIds.contains(FreezeInventory.CLASS_B_PRIMARY_ID) && recordFile != null) {
+            Map<String, Boolean> reserveDrawn = ReserveDecisionRecord.load(recordFile).reserveDrawnByWorkflow();
+            for (String id : declaredIds) if (inventory.reserveExportIds().contains(id)) {
+                String workflow = id.substring(FreezeInventory.CLASS_B_RESERVE_PREFIX.length());
+                if (!Boolean.TRUE.equals(reserveDrawn.get(workflow)))
+                    throw new InvalidEvaluationAudits("A zero-pair reserve export is not drawn: " + workflow);
+            }
+        }
         for (String id : declaredIds)
             if (sealedIds.contains(id)) throw new InvalidEvaluationAudits("An export is both sealed and declared zero-pair");
         Set<String> covered = new TreeSet<>(sealedIds);
@@ -325,6 +336,8 @@ final class EvaluationAudits {
             FreezeInventory.Verified inventory, Set<String> drawn) throws IOException {
         Set<String> reserveIds = new TreeSet<>(inventory.reserveExportIds());
         if (zeroPair.containsKey(FreezeInventory.CLASS_B_PRIMARY_ID)) {
+            if (zeroPair.keySet().stream().anyMatch(reserveIds::contains))
+                throw new InvalidEvaluationAudits("A reserve zero-pair declaration cannot exist beside a zero-pair class-B primary");
             if (recordFile != null)
                 throw new InvalidEvaluationAudits("A zero-pair class-B primary leaves no decision record to supply");
             if (sealedIds.stream().anyMatch(reserveIds::contains))
@@ -345,7 +358,13 @@ final class EvaluationAudits {
         });
         Set<String> sealedReserves = new TreeSet<>(sealedIds);
         sealedReserves.retainAll(reserveIds);
-        if (!sealedReserves.equals(drawnIds))
+        Set<String> declaredReserves = new TreeSet<>(zeroPair.keySet());
+        declaredReserves.retainAll(reserveIds);
+        if (!java.util.Collections.disjoint(sealedReserves, declaredReserves))
+            throw new InvalidEvaluationAudits("A reserve export is both sealed and declared zero-pair");
+        Set<String> coveredReserves = new TreeSet<>(sealedReserves);
+        coveredReserves.addAll(declaredReserves);
+        if (!coveredReserves.equals(drawnIds))
             throw new InvalidEvaluationAudits("The sealed reserve exports differ from the drawn reserves");
         return IntegritySupport.detachedHash(recordFile);
     }
@@ -672,7 +691,8 @@ final class EvaluationAudits {
                 throw new InvalidEvaluationAudits("Export material is incomplete: " + id);
             seals.put(id, ArmKeySeal.load(export.seal()));
         }
-        SortedMap<String, String> zeroPair = requireZeroPair(declarations, sealedIds, existingExportIds, seals, inventory);
+        SortedMap<String, String> zeroPair = requireZeroPair(declarations, sealedIds, existingExportIds,
+                seals, inventory, recordFile);
         requireSame("zeroPair", zeroPair, summary.zeroPair());
         Set<String> drawn = new TreeSet<>();
         String recordDigest = requireDecisionRecord(recordFile, zeroPair, sealedIds, inventory, drawn);
