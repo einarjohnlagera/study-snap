@@ -20,6 +20,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Key-free 2a preconditions. Synthetic seals and logs are created here; no key is opened. */
 class FrbRunOperatorKeyedTest {
@@ -53,11 +55,18 @@ class FrbRunOperatorKeyedTest {
         Path seal;
         Path key;
         Path finding;
+        final String corruptFinding;
 
-        Rig(boolean keyed) throws Exception { this(FrbRunFixtures.whole(temp), keyed); }
+        Rig(boolean keyed) throws Exception { this(FrbRunFixtures.whole(temp), keyed, null); }
+        Rig(boolean keyed, String corruptFinding) throws Exception {
+            this(FrbRunFixtures.whole(temp), keyed, corruptFinding);
+        }
 
-        Rig(FrbRunFixtures.Whole prepared, boolean keyed) throws Exception {
+        Rig(FrbRunFixtures.Whole prepared, boolean keyed) throws Exception { this(prepared, keyed, null); }
+
+        Rig(FrbRunFixtures.Whole prepared, boolean keyed, String corruptFinding) throws Exception {
             whole = prepared;
+            this.corruptFinding = corruptFinding;
             root = Files.createDirectories(temp.toRealPath().resolve("owner"));
             manifestFile = root.resolve("manifest.json");
             manifest = FrbRunFixtures.manifest(whole, null, null);
@@ -88,8 +97,34 @@ class FrbRunOperatorKeyedTest {
             ArmKeySeal.Seal sealed = ArmKeySeal.seal(key, files.resolve("packets"), seal,
                     ArmKeyGateFixtures.SEALED, sidecar);
             finding = ArmKeyGateFixtures.findings(files);
+            Path findings = finding.getParent();
+            Path p = Files.writeString(findings.resolve("p.jsonl"), "");
+            Path s = Files.writeString(findings.resolve("s.jsonl"), "");
+            Path draw = findings.resolve("draw.jsonl");
+            Path seed = Files.writeString(findings.resolve("seed.json"),
+                    "{\"seed\":\"synthetic-seed-123456789\",\"streams\":["
+                    + "{\"workflow\":\"NOTE_ADAPTIVE\",\"purpose\":\"SPOT_CHECK\",\"rounds\":1}]}");
+            Files.writeString(IntegritySupport.detached(seed), FreezeRecord.sha256(seed));
+            PairMap pairs = PairMap.fromPackets(files.resolve("packets"));
+            PairSampler.draw(SeedStreamRegistry.load(seed), new DrawLog(draw), pairs, "NOTE_ADAPTIVE",
+                    SeedStreamRegistry.SPOT_CHECK, 1,
+                    pairs.pairs().stream().map(PairMap.Pair::id).toList(), 1, "2026-11-16T00:00:30Z");
+            if (corruptFinding != null) {
+                Path corrupt = switch (corruptFinding) {
+                    case "p" -> p;
+                    case "s" -> s;
+                    case "h" -> finding;
+                    case "draw" -> draw;
+                    case "seed" -> seed;
+                    default -> throw new IllegalArgumentException("Unknown corrupt finding");
+                };
+                Files.writeString(corrupt, "not-json\n");
+                if (corrupt.equals(seed))
+                    Files.writeString(IntegritySupport.detached(seed), FreezeRecord.sha256(seed));
+            }
             lock = files.resolve("primary-lock.json");
-            LockRecord.create(lock, LockRecord.Kind.PRIMARY, sealed.workflowStems(), List.of(finding), sealed,
+            LockRecord.create(lock, LockRecord.Kind.PRIMARY, sealed.workflowStems(),
+                    List.of(finding, p, s, draw, seed), sealed,
                     seal, paths -> {}, ArmKeyGateFixtures.LOCKED);
             log = root.resolve("access.jsonl");
             note = root.resolve("anchor.json");
@@ -97,11 +132,8 @@ class FrbRunOperatorKeyedTest {
             FrbRunManifest.ZeroPair zero = manifest.zeroPairs().getFirst();
             List<FrbRunManifest.ZeroPair> remaining = new ArrayList<>(manifest.zeroPairs());
             remaining.removeFirst();
-            Path p = Files.writeString(files.resolve("p.jsonl"), "");
-            Path s = Files.writeString(files.resolve("s.jsonl"), "");
-            Path h = Files.writeString(files.resolve("h.jsonl"), "");
-            FrbRunManifest.ClassAFiles classA = new FrbRunManifest.ClassAFiles(p, s, h,
-                    files.resolve("draw.json"), files.resolve("seed.json"));
+            FrbRunManifest.ClassAFiles classA = new FrbRunManifest.ClassAFiles(p, s, finding,
+                    draw, seed);
             FrbRunManifest.Stores stores = new FrbRunManifest.Stores(root.resolve("safety"),
                     root.resolve("disputes"), root.resolve("reviews"));
             PostLockContext context = new PostLockContext(lock, finding.getParent(), files.resolve("packets"),
@@ -118,6 +150,11 @@ class FrbRunOperatorKeyedTest {
 
         void writeNote(LockAnchors.LogHead head, List<LockAnchors.Anchor> anchors) throws Exception {
             Files.writeString(note, LockAnchors.render(new LockAnchors.Noted(anchors, head)));
+        }
+
+        List<Path> findings() {
+            FrbRunManifest.ClassAFiles files = manifest.primaries().getFirst().classA();
+            return List.of(finding, files.pScores(), files.sScores(), files.drawLog(), files.seedRegistry());
         }
 
         void publish() throws Exception {
@@ -311,6 +348,126 @@ class FrbRunOperatorKeyedTest {
         rig.manifest = FrbRunFixtures.with(rig.manifest, "reserveRecord", record);
         rig.manifest = FrbRunFixtures.with(rig.manifest, "verification", new FrbRunManifest.Verification(
                 packets, seal, scores, Map.of("HUMAN_OWNER", "HUMAN"), List.of(WholeRunZeroPairFixtures.TIP), lock));
+    }
+
+    @ParameterizedTest(name = "pre-open input {0}")
+    @ValueSource(strings = {"verification-workflows", "class-a-p", "class-a-s", "class-a-h",
+            "class-b-scores", "class-b-exclusions-absent", "class-b-exclusions-malformed",
+            "class-a-draw", "class-a-seed", "owner-dispositions-absent",
+            "owner-dispositions-malformed", "audit-parent", "report-parent",
+            "review-store", "recheck-receipt", "recheck-output"})
+    void invalidManifestInputRefusesWithoutOpeningAKey(String defect) throws Exception {
+        Rig rig = defect.equals("recheck-output") ? new Rig(true) : mixedRig(true);
+        var calls = rig.countOpens();
+        Map<Path, LockAnchors.LogHead> heads = new HashMap<>();
+        for (FrbRunManifest.Primary primary : rig.manifest.primaries())
+            heads.put(primary.accessLog(), LockAnchors.headOf(primary.accessLog()));
+        FrbRunManifest.Primary classA = rig.manifest.primaries().stream()
+                .filter(item -> item.classA() != null).findFirst().orElseThrow();
+        FrbRunManifest.Primary classB = rig.manifest.primaries().stream()
+                .filter(item -> item.classB() != null).findFirst().orElse(null);
+        Path stray = rig.root.resolve("stray.jsonl");
+        if (defect.startsWith("class-a-")) {
+            FrbRunManifest.ClassAFiles files = classA.classA();
+            String field = switch (defect) {
+                case "class-a-p" -> "pScores";
+                case "class-a-s" -> "sScores";
+                case "class-a-h" -> "hScores";
+                case "class-a-draw" -> "drawLog";
+                default -> "seedRegistry";
+            };
+            FrbRunManifest.ClassAFiles bad = FrbRunFixtures.with(files, field, stray);
+            replacePrimary(rig, classA, FrbRunFixtures.with(classA, "classA", bad));
+        } else if (defect.equals("class-b-scores")) {
+            FrbRunManifest.ClassBFiles bad = FrbRunFixtures.with(classB.classB(), "scores", stray);
+            replacePrimary(rig, classB, FrbRunFixtures.with(classB, "classB", bad));
+            FrbRunManifest.Verification verification = rig.manifest.verification();
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "verification",
+                    FrbRunFixtures.with(verification, "scores", stray));
+        } else if (defect.startsWith("class-b-exclusions")) {
+            Path file = defect.endsWith("absent") ? rig.root.resolve("missing-exclusions.jsonl")
+                    : classB.exclusionsFile();
+            if (defect.endsWith("malformed")) Files.writeString(file, "not-json\n");
+            FrbRunManifest.Primary bad = FrbRunFixtures.with(classB, "exclusionsFile", file);
+            bad = FrbRunFixtures.with(bad, "expectedExclusionsSha256",
+                    defect.endsWith("malformed") ? FreezeRecord.sha256(file)
+                            : classB.expectedExclusionsSha256());
+            replacePrimary(rig, classB, bad);
+        } else if (defect.equals("verification-workflows")) {
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "verification", FrbRunFixtures.with(
+                    rig.manifest.verification(), "workflowNames", List.of("ASK_COMPANION")));
+        } else if (defect.startsWith("owner-dispositions")) {
+            Path file = rig.root.resolve("owner-dispositions.json");
+            if (defect.endsWith("malformed")) Files.writeString(file, "not-json");
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "ownerDispositions", file);
+        } else if (defect.equals("audit-parent")) {
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "auditDirectory",
+                    rig.root.resolve("missing-audit-parent/audits"));
+        } else if (defect.equals("report-parent")) {
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "report",
+                    rig.root.resolve("missing-report-parent/report.json"));
+        } else if (defect.equals("review-store")) {
+            FrbRunManifest.Stores stores = FrbRunFixtures.with(classA.stores(), "reviews",
+                    rig.root.resolve("absent-reviews"));
+            replacePrimary(rig, classA, FrbRunFixtures.with(classA, "stores", stores));
+        } else if (defect.equals("recheck-receipt")) {
+            FrbRunManifest.Arm arm = FrbRunFixtures.with(rig.manifest.baselineMini(), "recheckReceipt",
+                    rig.root.resolve("absent-recheck.json"));
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "baselineMini", arm);
+        } else if (defect.equals("recheck-output")) {
+            Stage1Receipt receipt = Stage1Receipt.read(rig.manifest.candidate().receipt());
+            Stage1Receipt.CaseRow failed = receipt.cases().stream()
+                    .filter(row -> row.failureClass() != null).findFirst().orElseThrow();
+            String missingHash = "a".repeat(64);
+            List<RecheckReceipt.Repeat> repeats = List.of(
+                    new RecheckReceipt.Repeat(1, null, RouteVerdictCalculator.Evidence.SCORED,
+                            null, missingHash, missingHash),
+                    new RecheckReceipt.Repeat(2, null, RouteVerdictCalculator.Evidence.SCORED,
+                            null, missingHash, missingHash));
+            RecheckReceipt recheck = new RecheckReceipt(receipt.head(), receipt.freezeSha256(),
+                    receipt.arm(), receipt.model(), FreezeRecord.load(rig.manifest.freeze())
+                    .recheckEligibleFailureClasses(),
+                    List.of(new RecheckReceipt.Case(failed.id(), failed.failureClass(), repeats)),
+                    receipt.caseSetSha256());
+            Path recheckFile = rig.root.resolve("recheck.json");
+            recheck.write(recheckFile);
+            FrbRunManifest.Arm arm = FrbRunFixtures.with(rig.manifest.candidate(), "recheckReceipt",
+                    recheckFile);
+            arm = FrbRunFixtures.with(arm, "recheckDirectory", rig.root.resolve("missing-recheck-outputs"));
+            rig.manifest = FrbRunFixtures.with(rig.manifest, "candidate", arm);
+        }
+        rig.publish();
+
+        Result result = rig.go("run");
+
+        assertThat(result.code()).as(result.text()).isEqualTo(1);
+        String step = defect.equals("verification-workflows") ? "locks"
+                : defect.startsWith("class-") ? "blind-findings"
+                : defect.startsWith("owner-dispositions") ? "owner-dispositions" : "outputs-absent";
+        if (!defect.equals("review-store") && !defect.startsWith("recheck-"))
+            assertThat(result.text()).contains("STEP " + step + " FAIL");
+        assertThat(result.text()).doesNotContain("STEP open PASS", "keys were opened", temp.toString());
+        assertThat(calls.get()).isZero();
+        heads.forEach((log, head) -> assertThat(LockAnchors.headOf(log)).isEqualTo(head));
+    }
+
+    private static void replacePrimary(Rig rig, FrbRunManifest.Primary old,
+            FrbRunManifest.Primary replacement) throws Exception {
+        List<FrbRunManifest.Primary> primaries = new ArrayList<>(rig.manifest.primaries());
+        primaries.set(primaries.indexOf(old), replacement);
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "primaries", primaries);
+    }
+
+    @ParameterizedTest(name = "locked finding content {0}")
+    @ValueSource(strings = {"p", "s", "h", "draw", "seed"})
+    void malformedLockedFindingRefusesBeforeOpening(String finding) throws Exception {
+        Rig rig = new Rig(true, finding);
+        var calls = rig.countOpens();
+        Result result = rig.go("run");
+        assertThat(result.text()).as(result.text()).contains("STEP blind-findings FAIL")
+                .doesNotContain("STEP open PASS", temp.toString());
+        assertThat(calls.get()).isZero();
+        assertThat(rig.log).doesNotExist();
     }
 
     @Test void theMixedRunCompletesAndPrintsTheT1FailureCauseAndDecisions() throws Exception {
@@ -553,7 +710,7 @@ class FrbRunOperatorKeyedTest {
         Files.delete(rig.lock);
         Files.delete(IntegritySupport.detached(rig.lock));
         ArmKeySeal.Seal sealed = ArmKeySeal.load(rig.seal);
-        LockRecord.create(rig.lock, LockRecord.Kind.RESERVE, sealed.workflowStems(), List.of(rig.finding),
+        LockRecord.create(rig.lock, LockRecord.Kind.RESERVE, sealed.workflowStems(), rig.findings(),
                 sealed, rig.seal, paths -> {}, ArmKeyGateFixtures.LOCKED);
 
         rig.assertFailure("locks", "InvalidFrbRun", FrbRunOperator.Reason.BINDING.text());
@@ -565,7 +722,7 @@ class FrbRunOperatorKeyedTest {
         var calls = rig.countOpens();
         Path extra = rig.lock.resolveSibling("extra-lock.json");
         ArmKeySeal.Seal sealed = ArmKeySeal.load(rig.seal);
-        LockRecord.create(extra, LockRecord.Kind.RESERVE, sealed.workflowStems(), List.of(rig.finding),
+        LockRecord.create(extra, LockRecord.Kind.RESERVE, sealed.workflowStems(), rig.findings(),
                 sealed, rig.seal, paths -> {}, ArmKeyGateFixtures.LOCKED);
         rig.writeNote(new LockAnchors.LogHead(0, null), List.of(LockAnchors.anchorOf(rig.lock, rig.seal),
                 LockAnchors.anchorOf(extra, rig.seal)));
@@ -640,7 +797,7 @@ class FrbRunOperatorKeyedTest {
                 .hasMessage(FrbRunOperator.Reason.BINDING.text());
         Path reserveLock = rig.root.resolve("own-reserve-lock.json");
         ArmKeySeal.Seal sealed = ArmKeySeal.load(rig.seal);
-        LockRecord.create(reserveLock, LockRecord.Kind.RESERVE, sealed.workflowStems(), List.of(rig.finding),
+        LockRecord.create(reserveLock, LockRecord.Kind.RESERVE, sealed.workflowStems(), rig.findings(),
                 sealed, rig.seal, files -> {}, ArmKeyGateFixtures.LOCKED);
         FrbRunOperator.OpenRequest wrongReserve = new FrbRunOperator.OpenRequest(request.key(), request.seal(),
                 List.of(request.bindings().getFirst(), new ArmKeyAccess.LockBinding(reserveLock, rig.seal,
@@ -660,7 +817,7 @@ class FrbRunOperatorKeyedTest {
         ArmKeySeal.Seal sealed = ArmKeySeal.seal(rig.key, rig.key.getParent().resolve("packets"), otherSeal,
                 "2026-11-16T00:00:30Z", PlacementSidecar.beside(rig.key));
         Path otherLock = rig.root.resolve("other-primary-lock.json");
-        LockRecord.create(otherLock, LockRecord.Kind.PRIMARY, sealed.workflowStems(), List.of(rig.finding),
+        LockRecord.create(otherLock, LockRecord.Kind.PRIMARY, sealed.workflowStems(), rig.findings(),
                 sealed, otherSeal, files -> {}, ArmKeyGateFixtures.LOCKED);
         FrbRunOperator.OpenRequest uncovered = new FrbRunOperator.OpenRequest(request.key(), request.seal(),
                 List.of(new ArmKeyAccess.LockBinding(otherLock, otherSeal, rig.finding.getParent())),
@@ -681,7 +838,7 @@ class FrbRunOperatorKeyedTest {
                 sealedAt, PlacementSidecar.beside(rig.key));
         Path issuedLock = rig.root.resolve("issued-lock.json");
         LockRecord issued = LockRecord.create(issuedLock, LockRecord.Kind.PRIMARY, sealed.workflowStems(),
-                List.of(rig.finding), sealed, laterSeal, files -> {}, "2026-11-16T00:03:00Z");
+                rig.findings(), sealed, laterSeal, files -> {}, "2026-11-16T00:03:00Z");
         // The open gate checks lock < open but does not recheck LockRecord.create's seal <= lock rule.
         Path earlierLock = rig.root.resolve("earlier-lock.json");
         LockRecord earlier = new LockRecord(issued.schemaVersion(), issued.kind(), issued.workflows(),
@@ -721,7 +878,7 @@ class FrbRunOperatorKeyedTest {
         ArmKeySeal.Seal sealed = ArmKeySeal.seal(rig.key, packets, changedSeal,
                 ArmKeyGateFixtures.SEALED, PlacementSidecar.beside(rig.key));
         Path changedLock = rig.root.resolve("class-b-stem-lock.json");
-        LockRecord.create(changedLock, LockRecord.Kind.PRIMARY, sealed.workflowStems(), List.of(rig.finding),
+        LockRecord.create(changedLock, LockRecord.Kind.PRIMARY, sealed.workflowStems(), rig.findings(),
                 sealed, changedSeal, files -> {}, ArmKeyGateFixtures.LOCKED);
         FrbRunManifest.Primary primary = rig.manifest.primaries().getFirst();
         primary = FrbRunFixtures.with(primary, "seal", changedSeal);
@@ -753,7 +910,7 @@ class FrbRunOperatorKeyedTest {
         FrbRunManifest.Manifest m = classBManifest(rig);
         Path reserveLock = rig.root.resolve("reserve-lock.json");
         ArmKeySeal.Seal sealed = ArmKeySeal.load(rig.seal);
-        LockRecord.create(reserveLock, LockRecord.Kind.RESERVE, sealed.workflowStems(), List.of(rig.finding),
+        LockRecord.create(reserveLock, LockRecord.Kind.RESERVE, sealed.workflowStems(), rig.findings(),
                 sealed, rig.seal, files -> {}, ArmKeyGateFixtures.LOCKED);
         FrbRunManifest.Stores stores = m.primaries().getFirst().stores();
         FrbRunManifest.Reserve reserve = new FrbRunManifest.Reserve("STUDY_TIP", rig.root.resolve("reserve-log"),

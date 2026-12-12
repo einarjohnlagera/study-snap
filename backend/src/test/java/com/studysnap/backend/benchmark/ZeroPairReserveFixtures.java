@@ -37,12 +37,17 @@ final class ZeroPairReserveFixtures {
     }
 
     static Ready ready(Path root, boolean paired, boolean extraClassAReserveCase) throws Exception {
+        return ready(root, paired, extraClassAReserveCase, 3);
+    }
+
+    static Ready ready(Path root, boolean paired, boolean extraClassAReserveCase,
+            int tipReserveSize) throws Exception {
         Map<String, ScopedClassBReserveFixtures.Spec> failed = new LinkedHashMap<>();
         failed.put(ScopedClassBReserveFixtures.TIP_A, ScopedClassBReserveFixtures.Spec.failed());
         failed.put(ScopedClassBReserveFixtures.TIP_B, ScopedClassBReserveFixtures.Spec.failed());
         if (!paired) failed.put(ScopedClassBReserveFixtures.TIP_C, ScopedClassBReserveFixtures.Spec.failed());
         ScopedClassBReserveFixtures.Fixture f = ScopedClassBReserveFixtures.build(root.resolve("evidence"),
-                Map.of(LUNA, failed));
+                Map.of(LUNA, failed), tipReserveSize);
         FreezeRecord freeze = FreezeRecord.load(f.freeze());
         var selection = ClassBBlindPacketExport.selectReserve(
                 ClassBBlindPacketExport.indexSources(f.arms(WORKFLOW, false)), f.labels(WORKFLOW),

@@ -395,18 +395,13 @@ final class ResultsPipeline {
             ArmEvidence mini = loadArm(run.baselineMini(), freezeHash, caseSetHash, freeze.gitCommit());
             ArmEvidence paid = loadArm(run.baseline41(), freezeHash, caseSetHash, freeze.gitCommit());
             ArmEvidence target = loadArm(run.candidate(), freezeHash, caseSetHash, freeze.gitCommit());
-            for (ArmEvidence arm : List.of(mini, paid, target))
-                if (arm.rechecks() != null && !freeze.recheckEligibleFailureClasses().equals(
-                        arm.rechecks().recheckEligibleFailureClasses()))
-                    throw new InvalidInput("FRB recheck eligible classes differ from freeze: " + arm.receipt().arm());
+            for (ArmEvidence arm : List.of(mini, paid, target)) requireRecheckClasses(arm, freeze);
             if (!mini.receipt().arm().equals(BASELINE_MINI_ARM) || !paid.receipt().arm().equals(BASELINE_41_ARM)
                     || !candidateArm.model().equals(candidate.model()))
                 throw new InvalidInput("FRB receipt arm or model differs from freeze");
             AdjudicatedLoaded adjudicated = frb.bundle().evidence();
             ScoreEvidence.Loaded scores = frb.bundle().toLoaded(provenance.hashes());
-            Instant headTime = run.synthetic() ? run.headCommitTime() : committedHeadTime(run.repoRoot());
-            Map<String, CompatibilitySuiteEvidence.State> suites = CompatibilitySuiteEvidence.read(
-                    run.compatibilityReports(), freeze.compatibilitySuites(), headTime);
+            Map<String, CompatibilitySuiteEvidence.State> suites = frbCompatibility(run, freeze);
             List<RouteVerdictCalculator.OwnerDisposition> dispositions = dispositions(run.ownerDispositions(), true);
             Map<String, List<RouteVerdictCalculator.CaseRecord>> records = new LinkedHashMap<>();
             Map<String, Set<String>> ids = new LinkedHashMap<>();
@@ -1061,14 +1056,7 @@ final class ResultsPipeline {
                     && repeat.finalFailureClass() == null)
                 evidence = RouteVerdictCalculator.Evidence.MISSING;
             ScoreEvidence.Facts facts = scores.get(id, source.receipt().arm());
-            if (source.recheckDirectory() == null) throw new InvalidInput(MISSING_RECHECK_DIRECTORY + id);
-            Path path = source.recheckDirectory().resolve(id).resolve("recheck-" + repeat.recheckIndex())
-                    .resolve("delivered-outputs.jsonl");
-            DeliveredOutputs.Line line = DeliveredOutputs.readRecheck(path, source.rechecks(), item, repeat);
-            if (!java.util.Objects.equals(line.failureClass(), repeat.finalFailureClass())
-                    || repeat.finalFailureClass() == null && line.state() != CaseArmOutcome.State.COMPLETE
-                    || repeat.finalFailureClass() != null && line.state() == CaseArmOutcome.State.COMPLETE)
-                throw new InvalidInput("Recheck outcome differs from delivered evidence: " + path);
+            DeliveredOutputs.Line line = requireRecheckOutput(source, item, repeat);
             if (!deliveredAfterRejection && repeat.finalFailureClass() == null
                     && evidence == RouteVerdictCalculator.Evidence.SCORED) {
                 if (!validOutput(line, fixture, facts)) evidence = RouteVerdictCalculator.Evidence.UNSCORABLE;
@@ -1099,7 +1087,11 @@ final class ResultsPipeline {
 
     static List<RouteVerdictCalculator.OwnerDisposition> dispositions(Path file,
                                                                        boolean frb) throws IOException {
-        if (file == null || !Files.exists(file)) return List.of();
+        if (file == null) return List.of();
+        if (!Files.exists(file)) {
+            if (frb) throw new InvalidInput("FRB owner disposition file is unavailable");
+            return List.of();
+        }
         DeliveredOutputs.guard(file);
         List<RouteVerdictCalculator.OwnerDisposition> rows = JSON.readValue(file.toFile(), new TypeReference<>() {});
         if (frb) for (var row : rows) {
@@ -1221,33 +1213,13 @@ final class ResultsPipeline {
             if (!CLASS_B_WORKFLOWS.contains(workflow) || !parameters.workflows.containsKey(workflow))
                 throw new InvalidInput("FRB reserve input is not a class-B workflow: " + workflow);
             ReserveArms input = entry.getValue();
-            Stage1Receipt b = Stage1Receipt.read(input.baseline().receipt());
-            Stage1Receipt c = Stage1Receipt.read(input.candidate().receipt());
-            if (!freezeHash.equals(b.freezeSha256()) || !freezeHash.equals(c.freezeSha256())
-                    || !primaryCaseSetHash.equals(b.caseSetSha256())
-                    || !primaryCaseSetHash.equals(c.caseSetSha256()))
-                throw new InvalidInput("FRB reserve receipt freeze or case set differs: " + workflow);
-            ArmEvidence baseline = loadArm(input.baseline(), freezeHash, b.caseSetSha256(), freeze.gitCommit());
-            ArmEvidence candidate = loadArm(input.candidate(), freezeHash, c.caseSetSha256(), freeze.gitCommit());
-            String mappedBaseline = OperationalCostReview.usesPaidBaseline(freeze, workflow)
-                    ? BASELINE_41_ARM : BASELINE_MINI_ARM;
-            if (!b.arm().equals(mappedBaseline) || !c.arm().equals(candidateArm))
-                throw new InvalidInput("FRB reserve receipt arm differs from mapped arms: " + workflow);
-            Set<String> expected = new LinkedHashSet<>();
-            frozenReserve.forEach((id, fixture) -> {
-                if (workflow.equals(fixture.workflow())) expected.add(id);
-            });
-            if (!c.cases().stream().map(Stage1Receipt.CaseRow::id)
-                    .collect(java.util.stream.Collectors.toSet()).equals(expected)
-                    || !baseline.rows().keySet().equals(expected))
-                throw new InvalidInput("FRB reserve receipts differ from frozen cases: " + workflow);
+            ReserveReceipts receipts = requireReserveReceipts(workflow, input, freeze, frozenReserve, frozen,
+                    freezeHash, primaryCaseSetHash, candidateArm);
+            Stage1Receipt b = receipts.baselineReceipt(), c = receipts.candidateReceipt();
+            ArmEvidence baseline = receipts.baseline(), candidate = receipts.candidate();
             List<RouteVerdictCalculator.ReserveCase> rows = new ArrayList<>();
             for (Stage1Receipt.CaseRow row : c.cases()) {
                 FrozenCase fixture = frozenReserve.get(row.id());
-                if (fixture == null || !workflow.equals(row.workflow()) || frozen.containsKey(row.id()))
-                    throw new InvalidInput("FRB reserve case overlaps primary or workflow differs: " + row.id());
-                requireRow(fixture, row, c.arm());
-                requireRow(fixture, baseline.rows().get(row.id()), b.arm());
                 guardFrbClassBPair(row.id(), fixture, baseline, candidate, adjudicated);
                 checkFrbWidth(row.id(), fixture, b.arm(), adjudicated);
                 checkFrbWidth(row.id(), fixture, c.arm(), adjudicated);
@@ -1266,6 +1238,102 @@ final class ResultsPipeline {
                     .put(workflow, List.copyOf(rows));
         }
         return result;
+    }
+
+    record ReserveReceipts(Stage1Receipt baselineReceipt, Stage1Receipt candidateReceipt,
+            ArmEvidence baseline, ArmEvidence candidate) {}
+
+    /** Identity and frozen-case checks shared by pre-open validation and verdict assembly. */
+    static ReserveReceipts requireReserveReceipts(String workflow, ReserveArms input,
+            FreezeRecord freeze, Map<String, FrozenCase> frozenReserve, Map<String, FrozenCase> frozen,
+            String freezeHash, String primaryCaseSetHash, String candidateArm) {
+        Stage1Receipt b = Stage1Receipt.read(input.baseline().receipt());
+        Stage1Receipt c = Stage1Receipt.read(input.candidate().receipt());
+        if (!freezeHash.equals(b.freezeSha256()) || !freezeHash.equals(c.freezeSha256())
+                || !primaryCaseSetHash.equals(b.caseSetSha256())
+                || !primaryCaseSetHash.equals(c.caseSetSha256()))
+            throw new InvalidInput("FRB reserve receipt freeze or case set differs: " + workflow);
+        ArmEvidence baseline = loadArm(input.baseline(), freezeHash, b.caseSetSha256(), freeze.gitCommit());
+        ArmEvidence candidate = loadArm(input.candidate(), freezeHash, c.caseSetSha256(), freeze.gitCommit());
+        requireRecheckOutputs(baseline);
+        requireRecheckOutputs(candidate);
+        String mappedBaseline = OperationalCostReview.usesPaidBaseline(freeze, workflow)
+                ? BASELINE_41_ARM : BASELINE_MINI_ARM;
+        if (!b.arm().equals(mappedBaseline) || !c.arm().equals(candidateArm))
+            throw new InvalidInput("FRB reserve receipt arm differs from mapped arms: " + workflow);
+        Set<String> expected = new LinkedHashSet<>();
+        frozenReserve.forEach((id, fixture) -> {
+            if (workflow.equals(fixture.workflow())) expected.add(id);
+        });
+        if (!c.cases().stream().map(Stage1Receipt.CaseRow::id)
+                .collect(java.util.stream.Collectors.toSet()).equals(expected)
+                || !baseline.rows().keySet().equals(expected))
+            throw new InvalidInput("FRB reserve receipts differ from frozen cases: " + workflow);
+        for (Stage1Receipt.CaseRow row : c.cases()) {
+            FrozenCase fixture = frozenReserve.get(row.id());
+            if (fixture == null || !workflow.equals(row.workflow()) || frozen.containsKey(row.id()))
+                throw new InvalidInput("FRB reserve case overlaps primary or workflow differs: " + row.id());
+            requireRow(fixture, row, c.arm());
+            requireRow(fixture, baseline.rows().get(row.id()), b.arm());
+        }
+        return new ReserveReceipts(b, c, baseline, candidate);
+    }
+
+    static void requireReserveReceiptsBeforeOpen(FrbRunInput run) throws IOException {
+        FreezeRecord freeze = FreezeRecord.load(run.freeze());
+        Map<String, FrozenCase> frozen = loadCases(run.manifests(), freeze);
+        Map<String, FrozenCase> reserve = loadReserveCases(run.manifests(), freeze);
+        String freezeHash = FreezeRecord.sha256(run.freeze());
+        String primaryCaseSetHash = caseSetHash(frozen);
+        String candidateArm = Stage1Receipt.read(run.candidate().receipt()).arm();
+        for (var entry : run.reserves().entrySet())
+            requireReserveReceipts(entry.getKey(), entry.getValue(), freeze, reserve, frozen,
+                    freezeHash, primaryCaseSetHash, candidateArm);
+    }
+
+    static void requirePrimaryArmsBeforeOpen(FrbRunInput run) throws IOException {
+        FreezeRecord freeze = FreezeRecord.load(run.freeze());
+        String freezeHash = FreezeRecord.sha256(run.freeze());
+        String caseSetHash = caseSetHash(loadCases(run.manifests(), freeze));
+        for (ArmFiles files : List.of(run.baselineMini(), run.baseline41(), run.candidate())) {
+            ArmEvidence arm = loadArm(files, freezeHash, caseSetHash, freeze.gitCommit());
+            requireRecheckClasses(arm, freeze);
+            requireRecheckOutputs(arm);
+        }
+    }
+
+    private static void requireRecheckClasses(ArmEvidence arm, FreezeRecord freeze) {
+        if (arm.rechecks() != null && !freeze.recheckEligibleFailureClasses().equals(
+                arm.rechecks().recheckEligibleFailureClasses()))
+            throw new InvalidInput("FRB recheck eligible classes differ from freeze: " + arm.receipt().arm());
+    }
+
+    static Map<String, CompatibilitySuiteEvidence.State> frbCompatibility(FrbRunInput run, FreezeRecord freeze) {
+        Instant headTime = run.synthetic() ? run.headCommitTime() : committedHeadTime(run.repoRoot());
+        return CompatibilitySuiteEvidence.read(run.compatibilityReports(), freeze.compatibilitySuites(), headTime);
+    }
+
+    private static void requireRecheckOutputs(ArmEvidence arm) {
+        if (arm.rechecks() == null) return;
+        for (RecheckReceipt.Case item : arm.rechecks().cases()) {
+            Stage1Receipt.CaseRow original = arm.rows().get(item.caseId());
+            if (original == null || !java.util.Objects.equals(original.failureClass(), item.originalFailureClass()))
+                throw new InvalidInput("Recheck original failure differs");
+            for (RecheckReceipt.Repeat repeat : item.repeats()) requireRecheckOutput(arm, item, repeat);
+        }
+    }
+
+    private static DeliveredOutputs.Line requireRecheckOutput(ArmEvidence source,
+            RecheckReceipt.Case item, RecheckReceipt.Repeat repeat) {
+        if (source.recheckDirectory() == null) throw new InvalidInput(MISSING_RECHECK_DIRECTORY + item.caseId());
+        Path path = source.recheckDirectory().resolve(item.caseId()).resolve("recheck-" + repeat.recheckIndex())
+                .resolve("delivered-outputs.jsonl");
+        DeliveredOutputs.Line line = DeliveredOutputs.readRecheck(path, source.rechecks(), item, repeat);
+        if (!java.util.Objects.equals(line.failureClass(), repeat.finalFailureClass())
+                || repeat.finalFailureClass() == null && line.state() != CaseArmOutcome.State.COMPLETE
+                || repeat.finalFailureClass() != null && line.state() == CaseArmOutcome.State.COMPLETE)
+            throw new InvalidInput("Recheck outcome differs from delivered evidence");
+        return line;
     }
 
     private static Map<String, Path> triggerPaths(Input input, Path scorerRegistry) {

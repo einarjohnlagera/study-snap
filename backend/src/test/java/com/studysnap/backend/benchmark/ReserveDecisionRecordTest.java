@@ -172,6 +172,23 @@ class ReserveDecisionRecordTest {
         assertThat(unresolved.reserveDrawn()).isFalse();
     }
 
+    @Test void borderlinePrimaryItemIsUnresolvedUntilAdjudication() throws Exception {
+        ClassBBlindPacketExport.Export export = export(1, 0, 17L);
+        List<ClassBScoreFiles.BlindItem> manifest = export.manifest();
+        List<ObjectNode> scores = rows(export, Set.of(), Set.of());
+        scores.getFirst().put("borderline", true);
+        var pending = compute(validated(writeScores(scores), manifest), Set.of(TIP)).getFirst();
+        assertThat(pending.primaryUnresolved()).isTrue();
+        assertThat(pending.reserveDrawn()).isFalse();
+
+        ObjectNode adjudication = row(manifest.getFirst().itemId(), TIP, HUMAN, 2, true);
+        adjudication.put("adjudication", true).put("borderline", true);
+        scores.add(adjudication);
+        var resolved = compute(validated(writeScores(scores), manifest), Set.of(TIP)).getFirst();
+        assertThat(resolved.primaryUnresolved()).isFalse();
+        assertThat(resolved.reserveDrawn()).isTrue();
+    }
+
     @Test void shuffledScoresAreDeterministicAndMixedReservePairIsRejected() throws Exception {
         ClassBBlindPacketExport.Export export = export(2, 1, 17L);
         List<ClassBScoreFiles.BlindItem> manifest = export.manifest();

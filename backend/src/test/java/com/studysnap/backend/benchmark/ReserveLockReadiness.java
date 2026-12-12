@@ -20,7 +20,7 @@ final class ReserveLockReadiness {
             throw new InvalidEvidence("One non-empty reserve workflow manifest required");
 
         // finalHumanScores rejects malformed adjudication; a disagreement without one stays pending.
-        // Its single-human rule is final even when borderline is true; that flag is not a lock gate.
+        // A borderline human row remains pending until a later adjudication, including when other rows agree.
         Map<String, ClassBScoreFiles.Score> finalScores = validated.finalHumanScores();
         Set<String> humanItems = new HashSet<>();
         validated.scores().stream().filter(row -> row.scorerKind() == ClassBScoreFiles.ScorerKind.HUMAN)

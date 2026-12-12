@@ -43,6 +43,12 @@ final class FrbProvenance {
     private static final String CLASS_B_RESERVE_PREFIX = "CLASS_B_RESERVE:";
     private FrbProvenance() {}
 
+    static void requireVerificationWorkflows(Set<String> names, FrozenGateParameters parameters) {
+        if (parameters == null || !parameters.frbEnabled || names == null
+                || !names.equals(parameters.frbClassBWorkflows))
+            throw invalid("Class-B verification workflows differ from FRB parameters");
+    }
+
     /**
      * Keyless provenance: no primary export, no reserve export and a zero-pair class-B primary declaration, so
      * no key was opened and no lock exists. Null-safe; this is only the shape test, the declarations are
@@ -106,8 +112,7 @@ final class FrbProvenance {
                     || check.scorers() == null || check.workflowNames() == null || check.primaryLockFile() == null)
                 throw invalid("Incomplete reserve verification input");
             parameters = FrozenGateParameters.load(run.parameters());
-            if (!parameters.frbEnabled || !check.workflowNames().equals(parameters.frbClassBWorkflows))
-                throw invalid("Class-B verification workflows differ from FRB parameters");
+            requireVerificationWorkflows(check.workflowNames(), parameters);
             record = ReserveDecisionRecord.load(frb.reserveRecordFile());
             LockRecord primaryClassBLock = LockRecord.load(check.primaryLockFile());
             ClassBScoreFiles.Validated validated = ClassBScoreFiles.validate(check.scoresFile(),

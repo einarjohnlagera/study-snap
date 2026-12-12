@@ -76,4 +76,18 @@ class PrimaryLockReadinessTest {
         // primaryUnresolved deliberately keeps this primary eligible for a coverage-only lock.
         PrimaryLockReadiness.asValidator(packets, scores, SCORERS).validate(List.of(scores));
     }
+
+    @Test void borderlinePrimaryHumanScoreRequiresAdjudication() throws Exception {
+        Path packets = packets();
+        var items = ReserveDecisionRecord.manifestFromPackets(packets);
+        Path scores = scores(temp.resolve(FINDINGS_DIR), items);
+        List<String> lines = new ArrayList<>(Files.readAllLines(scores));
+        ObjectNode first = (ObjectNode) IntegritySupport.JSON.readTree(lines.getFirst());
+        first.put("borderline", true);
+        lines.set(0, first.toString());
+        Files.write(scores, lines);
+        assertThatThrownBy(() -> PrimaryLockReadiness.asValidator(packets, scores, SCORERS)
+                .validate(List.of(scores))).isInstanceOf(ClassBScoreFiles.MissingHumanCoverage.class)
+                .hasMessageContaining("Pending primary human score");
+    }
 }

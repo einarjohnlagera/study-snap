@@ -80,6 +80,10 @@ final class ScopedClassBReserveFixtures {
     }
 
     static Fixture build(Path root, Map<String, Map<String, Spec>> changes) throws Exception {
+        return build(root, changes, 3);
+    }
+
+    static Fixture build(Path root, Map<String, Map<String, Spec>> changes, int tipReserveSize) throws Exception {
         Files.createDirectories(root);
         Path parameters = root.resolve("parameters.json");
         Path mapping = root.resolve("mapping.json");
@@ -93,8 +97,10 @@ final class ScopedClassBReserveFixtures {
         Path reserveManifest = root.resolve("classB.reserve.jsonl");
         List<ObjectNode> primary = List.of(tip("primary-tip", false), ask("primary-ask"),
                 collection("primary-collection", false), interview("primary-interview"));
-        List<ObjectNode> reserve = List.of(tip(TIP_A, true), tip(TIP_B, true),
-                tip(TIP_C, true), collection(COLLECTION_A, true));
+        List<ObjectNode> reserve = new ArrayList<>(List.of(tip(TIP_A, true), tip(TIP_B, true),
+                tip(TIP_C, true), collection(COLLECTION_A, true)));
+        for (int index = 3; index < tipReserveSize; index++)
+            reserve.add(tip("reserve-tip-" + index, true));
         Map<String, String> hashes = new LinkedHashMap<>();
         writeManifest(primaryManifest, primary, hashes);
         writeManifest(reserveManifest, reserve, hashes);

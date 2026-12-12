@@ -40,6 +40,13 @@ final class ClassBAdjudicatedConverter {
 
     private ClassBAdjudicatedConverter() {}
 
+    /** The digest and row shape need no placement reveal and can be checked before any key opens. */
+    static Map<String, String> requireExclusionsKeyFree(Exclusions source) {
+        if (source == null || (source.fileOrNull() == null) != (source.expectedSha256OrNull() == null))
+            throw new InvalidEvidence("Class-B exclusions file and SHA-256 must be supplied together");
+        return source.fileOrNull() == null ? Map.of() : exclusions(source).reasons();
+    }
+
     static AdjudicatedLoaded classB(ArmKeyAccess.OpenedKey key, ExportKind kind,
             ClassBScoreFiles.Validated validated, EvidenceMapping mapping, PairMap classBPairs,
             Set<String> classBWorkflowNames, Set<String> expectedCaseIds, ArmLabels labels) {
@@ -51,8 +58,7 @@ final class ClassBAdjudicatedConverter {
             ClassBScoreFiles.Validated validated, EvidenceMapping mapping, PairMap classBPairs,
             Set<String> classBWorkflowNames, Set<String> expectedCaseIds, ArmLabels labels,
             Exclusions source) {
-        if (source == null || (source.fileOrNull() == null) != (source.expectedSha256OrNull() == null))
-            throw new InvalidEvidence("Class-B exclusions file and SHA-256 must be supplied together");
+        Map<String, String> exclusions = requireExclusionsKeyFree(source);
         PlacementSidecar.Reveal placement = key == null ? null : key.placement();
         if (source.fileOrNull() == null) {
             if (placement != null && !placement.excluded().isEmpty())
@@ -66,7 +72,6 @@ final class ClassBAdjudicatedConverter {
                 || !((kind == ExportKind.PRIMARY ? "CLASS_B_PRIMARY" : "CLASS_B_RESERVE:" + classBWorkflowNames.iterator().next())
                         .equals(placement.exportId())))
             throw new InvalidEvidence("Class-B exclusions require the matching sealed placement");
-        Map<String, String> exclusions = exclusions(source).reasons();
         Map<String, String> sealed = new LinkedHashMap<>();
         for (PlacementSidecar.Excluded row : placement.excluded())
             if (sealed.putIfAbsent(row.caseId(), row.reason()) != null)
