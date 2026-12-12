@@ -36,6 +36,20 @@ class ClassBAdjudicatedConverterTest {
                     TIP.equals(workflow) ? MINI : PAID);
     @TempDir Path temp;
 
+    @Test void exclusionDigestAndShapeAreCheckedWithoutAnOpenedKey() throws Exception {
+        Path file = temp.resolve("exclusions.jsonl");
+        assertThatThrownBy(() -> ClassBAdjudicatedConverter.requireExclusionsKeyFree(
+                new ClassBAdjudicatedConverter.Exclusions(file, "a".repeat(64))))
+                .isInstanceOf(InvalidEvidence.class);
+        Files.writeString(file, "not-json\n");
+        assertThatThrownBy(() -> ClassBAdjudicatedConverter.requireExclusionsKeyFree(
+                new ClassBAdjudicatedConverter.Exclusions(file, FreezeRecord.sha256(file))))
+                .isInstanceOf(InvalidEvidence.class);
+        Files.writeString(file, "");
+        assertThat(ClassBAdjudicatedConverter.requireExclusionsKeyFree(
+                new ClassBAdjudicatedConverter.Exclusions(file, FreezeRecord.sha256(file)))).isEmpty();
+    }
+
     private record Fixture(Path root, ClassBBlindPacketExport.Export export,
             ArmKeyAccess.OpenedKey opened, PairMap pairs, ClassBScoreFiles.Validated validated) {
         AdjudicatedLoaded convert() {

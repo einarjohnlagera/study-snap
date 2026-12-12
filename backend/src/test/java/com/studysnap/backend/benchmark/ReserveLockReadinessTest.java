@@ -91,8 +91,19 @@ class ReserveLockReadinessTest {
     @Test void twoAgreeingHumanRowsResolveEveryReserveItem() throws Exception {
         Fixture fixture = fixture();
         List<ObjectNode> rows = new ArrayList<>(complete(fixture.manifest()));
-        rows.getFirst().put(BORDERLINE_FIELD, true);
         fixture.manifest().forEach(item -> rows.add(row(item, HUMAN_REVIEWER, 1, true, false)));
+        check(validated(fixture, rows));
+    }
+
+    @Test void borderlineAgreeingRoundsStayPendingUntilAdjudicated() throws Exception {
+        Fixture fixture = fixture();
+        List<ObjectNode> rows = new ArrayList<>(complete(fixture.manifest()));
+        ClassBScoreFiles.BlindItem first = fixture.manifest().getFirst();
+        rows.getFirst().put(BORDERLINE_FIELD, true);
+        rows.add(row(first, HUMAN_REVIEWER, 1, true, false));
+        assertThatThrownBy(() -> check(validated(fixture, rows)))
+                .isInstanceOf(InvalidEvidence.class).hasMessageContaining("pending=1");
+        rows.add(row(first, HUMAN_OWNER, 2, true, true).put(BORDERLINE_FIELD, true));
         check(validated(fixture, rows));
     }
 

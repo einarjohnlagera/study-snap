@@ -45,7 +45,8 @@ class FrbRunOperatorLogicTest {
     private static final String RESULT_PASS = "RESULT PASS";
     private static final String ZEROS = "0".repeat(64);
     private static final List<String> RUN_STEPS = List.of("manifest", "freeze-guard", "inventory",
-            "compatibility-reports", "budget", "export-set", "locks", "anchors", "ledgers", "cost-report",
+            "compatibility-reports", "budget", "export-set", "locks", "blind-findings",
+            "reserve-receipts", "owner-dispositions", "anchors", "ledgers", "cost-report",
             "open-plan", "outputs-absent", "shape", "audits", "verify-summary", "assemble", "provenance",
             "cross-check", "freeze-unchanged-before", "frb", "outcome-bound", "freeze-unchanged-after");
     @TempDir Path temp;

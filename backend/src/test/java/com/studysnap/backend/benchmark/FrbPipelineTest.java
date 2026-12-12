@@ -611,7 +611,9 @@ class FrbPipelineTest {
                 ((ObjectNode) row.path("llmCalls").get(0)).put("outcome", "UNMETERED");
         JSON.writeValue(fixture.run().candidate().receipt().toFile(), receipt);
         Files.delete(fixture.run().ownerDispositions());
-        ResultsPipeline.Result result = ResultsPipeline.runFrb(fixture.run(), fixture.frb());
+        ResultsPipeline.FrbRunInput withoutDispositions = FrbRunFixtures.with(
+                fixture.run(), "ownerDispositions", null);
+        ResultsPipeline.Result result = ResultsPipeline.runFrb(withoutDispositions, fixture.frb());
         assertThat(result.routes().get(ROUTE).verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
         JsonNode report = JSON.readTree(result.report().toFile());
         assertThat(report.path("routes").path(ROUTE).path("workflows").path(TIP).path("frb")
@@ -642,7 +644,9 @@ class FrbPipelineTest {
     @Test void undisposedCandidateOnlyCriticalKeepsR7ReturnToOwnerToday() throws Exception {
         Fixture fixture = fixture(true, 0);
         Files.delete(fixture.run().ownerDispositions());
-        ResultsPipeline.Result result = ResultsPipeline.runFrb(fixture.run(), fixture.frb());
+        ResultsPipeline.FrbRunInput withoutDispositions = FrbRunFixtures.with(
+                fixture.run(), "ownerDispositions", null);
+        ResultsPipeline.Result result = ResultsPipeline.runFrb(withoutDispositions, fixture.frb());
         assertThat(result.routes().get(ROUTE).verdict()).isEqualTo(RouteVerdictCalculator.Verdict.INCONCLUSIVE);
         assertThat(JSON.readTree(result.report().toFile()).path("deadlineClassification")
                 .path(ROUTE).asText()).isEqualTo("RETURN_TO_OWNER");

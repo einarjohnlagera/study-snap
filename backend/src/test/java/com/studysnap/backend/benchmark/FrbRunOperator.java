@@ -125,6 +125,8 @@ final class FrbRunOperator {
         OUTCOME("FRB outcome not trustworthy"),
         EXISTING_LOG("An existing access-log entry cannot satisfy the current provenance"),
         VERIFICATION_BINDING("The class-B verification differs from its primary export"),
+        FINDINGS_INPUT("A score or class-A finding differs from the locked findings"),
+        REPORT_PARENT("The report needs an existing parent directory"),
         OPEN_RESULT("The logged open differs from the sealed request");
 
         private final String text;
@@ -361,6 +363,7 @@ final class FrbRunOperator {
         });
         session.step("compatibility-reports", () -> {
             if (!Files.isDirectory(m.compatibilityReports())) throw new InvalidFrbRun(Reason.COMPATIBILITY_DIRECTORY);
+            ResultsPipeline.frbCompatibility(run, FreezeRecord.load(m.freeze()));
             return null;
         });
         session.step("budget", () -> {
@@ -386,6 +389,19 @@ final class FrbRunOperator {
         session.step("locks", () -> {
             requireLocks(m, instant);
             requireProvenancePreconditions(m, provenance, exportSet.sealedDrawn());
+            return null;
+        });
+        session.step("blind-findings", () -> {
+            requireBlindFindings(m);
+            return null;
+        });
+        session.step("reserve-receipts", () -> {
+            ResultsPipeline.requirePrimaryArmsBeforeOpen(run);
+            ResultsPipeline.requireReserveReceiptsBeforeOpen(run);
+            return null;
+        });
+        session.step("owner-dispositions", () -> {
+            ResultsPipeline.dispositions(m.ownerDispositions(), true);
             return null;
         });
         Map<Path, String> notes = session.step("anchors", () -> {
@@ -416,6 +432,8 @@ final class FrbRunOperator {
         session.step("outputs-absent", () -> {
             requireAbsent(m.report());
             requireAbsent(m.auditDirectory());
+            EvaluationAudits.requireOutput(m.auditDirectory(), env.repoRoot());
+            if (!Files.isDirectory(m.report().getParent())) throw new InvalidFrbRun(Reason.REPORT_PARENT);
             return null;
         });
         return new Prepared(m, inventory, manifests, run, provenance, verification(m), m.reserveRecord(),
@@ -425,6 +443,45 @@ final class FrbRunOperator {
 
     private static void requireAbsent(Path path) {
         if (path == null || Files.exists(path, LinkOption.NOFOLLOW_LINKS)) throw new InvalidFrbRun(Reason.OUTPUT_EXISTS);
+    }
+
+    /** Validate only blind findings; the opened arm and any claim made from it remain outside this phase. */
+    static void requireBlindFindings(FrbRunManifest.Manifest m) {
+        EvidenceMapping mapping = EvidenceMapping.load(m.mapping());
+        for (FrbRunManifest.Primary primary : m.primaries()) {
+            LockRecord lock = LockRecord.load(primary.lock());
+            if (primary.classA() != null) {
+                FrbRunManifest.ClassAFiles files = primary.classA();
+                requireLockedPaths(primary.findingsDirectory(), lock, List.of(files.pScores(), files.sScores(),
+                        files.hScores(), files.drawLog(), files.seedRegistry()));
+                ClassAScoreFilesV2.loadBlind(ClassAPacketIndex.load(primary.packetDirectory()), files.pScores(),
+                        files.sScores(), files.hScores(), mapping);
+                SeedStreamRegistry.load(files.seedRegistry());
+                new DrawLog(files.drawLog()).entries();
+            } else if (primary.classB() != null) {
+                ClassBAdjudicatedConverter.requireExclusionsKeyFree(new ClassBAdjudicatedConverter.Exclusions(
+                        primary.exclusionsFile(), primary.expectedExclusionsSha256()));
+                requireLockedPaths(primary.findingsDirectory(), lock, List.of(primary.classB().scores()));
+                PrimaryLockReadiness.asValidator(primary.packetDirectory(), primary.classB().scores(),
+                        scorers(primary.classB().scorers())).validate(List.of(primary.classB().scores()));
+            }
+        }
+        for (FrbRunManifest.Reserve reserve : m.reserveExports()) {
+            ClassBAdjudicatedConverter.requireExclusionsKeyFree(new ClassBAdjudicatedConverter.Exclusions(
+                    reserve.exclusionsFile(), reserve.expectedExclusionsSha256()));
+            LockRecord lock = LockRecord.load(reserve.lockForReserveOpening());
+            requireLockedPaths(reserve.findingsDirectory(), lock, List.of(reserve.scores()));
+            ReserveLockReadiness.asValidator(reserve.packetDirectory(), scorers(reserve.scorers()),
+                    reserve.scores().getFileName().toString()).validate(List.of(reserve.scores()));
+        }
+    }
+
+    private static void requireLockedPaths(Path directory, LockRecord lock, List<Path> paths) {
+        Set<String> names = lock.findings().stream().map(LockRecord.Finding::name).collect(
+                java.util.stream.Collectors.toSet());
+        for (Path path : paths)
+            if (!path.getParent().equals(directory) || !names.contains(path.getFileName().toString())
+                    || !Files.isRegularFile(path)) throw new InvalidFrbRun(Reason.FINDINGS_INPUT);
     }
 
     // ------------------------------------------------------------------ whole run
@@ -911,6 +968,8 @@ final class FrbRunOperator {
                 || !verification.scores().equals(classB.classB().scores())
                 || !verification.scorers().equals(classB.classB().scorers()))
             throw new InvalidFrbRun(Reason.VERIFICATION_BINDING);
+        FrbProvenance.requireVerificationWorkflows(Set.copyOf(verification.workflowNames()),
+                FrozenGateParameters.load(m.parameters()));
         Instant created = IntegritySupport.utc(ReserveDecisionRecord.load(m.reserveRecord()).createdAtUtc());
         for (FrbRunManifest.Reserve reserve : m.reserveExports()) {
             for (Path lockFile : List.of(reserve.lockForPrimaryOpening(), reserve.lockForReserveOpening()))

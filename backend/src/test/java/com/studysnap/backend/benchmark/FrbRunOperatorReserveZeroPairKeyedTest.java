@@ -23,8 +23,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.ParserConfigurationException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Driver checks for D = S_r disjoint-union Z_r. Receipts, bundle reserve parts and verdicts use D;
@@ -451,17 +456,21 @@ class FrbRunOperatorReserveZeroPairKeyedTest {
     }
 
     private FrbRunManifest.Manifest reserveDriverManifest(boolean paired) throws Exception {
-        return reserveDriverManifest(paired, false);
+        return reserveDriverManifest(paired, false, 3);
     }
 
     private FrbRunManifest.Manifest reserveDriverManifest(boolean paired, boolean two) throws Exception {
+        return reserveDriverManifest(paired, two, 3);
+    }
+
+    private FrbRunManifest.Manifest reserveDriverManifest(boolean paired, boolean two, int reserveSize) throws Exception {
         if (two) assertThat(paired).isTrue();
         FrbRunFixtures.Whole whole = FrbRunFixtures.whole(Files.createDirectories(root().resolve("driver")));
         ResultsPipeline.FrbRunInput reserveRun;
         ZeroPairExports.Declaration reserveDeclaration;
         if (paired) {
             ZeroPairReserveFixtures.Ready source = ZeroPairReserveFixtures.ready(
-                    Files.createDirectories(root().resolve("reserve")), true);
+                    Files.createDirectories(root().resolve("reserve")), true, false, reserveSize);
             reserveRun = source.run();
             reserveDeclaration = source.declaration();
         } else {
@@ -720,6 +729,30 @@ class FrbRunOperatorReserveZeroPairKeyedTest {
 
     private record DriverResult(int code, String text) {}
 
+    /** JAXP provider seam: count actual compatibility XML parser creation before the key opener. */
+    public static final class CompatibilityProbeFactory extends DocumentBuilderFactory {
+        static final AtomicInteger READS = new AtomicInteger();
+        private final DocumentBuilderFactory delegate = DocumentBuilderFactory.newDefaultInstance();
+
+        @Override public DocumentBuilder newDocumentBuilder() throws ParserConfigurationException {
+            READS.incrementAndGet();
+            DocumentBuilder builder = delegate.newDocumentBuilder();
+            builder.setErrorHandler(new org.xml.sax.helpers.DefaultHandler() {
+                @Override public void fatalError(org.xml.sax.SAXParseException error)
+                        throws org.xml.sax.SAXException { throw error; }
+            });
+            return builder;
+        }
+        @Override public void setAttribute(String name, Object value) { delegate.setAttribute(name, value); }
+        @Override public Object getAttribute(String name) { return delegate.getAttribute(name); }
+        @Override public void setFeature(String name, boolean value) throws ParserConfigurationException {
+            delegate.setFeature(name, value);
+        }
+        @Override public boolean getFeature(String name) throws ParserConfigurationException {
+            return delegate.getFeature(name);
+        }
+    }
+
     private DriverResult execute(FrbRunManifest.Manifest m, String mode, FrbRunOperator.Environment env,
             Path file) throws Exception {
         FrbRunFixtures.write(file, m);
@@ -783,6 +816,205 @@ class FrbRunOperatorReserveZeroPairKeyedTest {
                 List.of(LockAnchors.anchorOf(lock, primary.seal())),
                 LockAnchors.headOf(primary.accessLog()))));
         return m;
+    }
+
+    private FrbRunManifest.Manifest sealedDrawnReserve() throws Exception {
+        return sealedDrawnReserve(null);
+    }
+
+    private FrbRunManifest.Manifest sealedDrawnReserve(String defect) throws Exception {
+        FrbRunManifest.Manifest m = prepareComplete(reserveDriverManifest(true, false, 30));
+        m = FrbRunFixtures.with(m, "zeroPairs", m.zeroPairs().stream()
+                .filter(item -> !ID.equals(item.exportId())).toList());
+        FrbRunManifest.ReserveArms arms = m.reserves().get(WORKFLOW);
+        ResultsPipeline.ArmFiles baseline = new ResultsPipeline.ArmFiles(arms.baseline().receipt(),
+                arms.baseline().delivered(), arms.baseline().recheckReceipt(), arms.baseline().recheckDirectory());
+        ResultsPipeline.ArmFiles candidate = new ResultsPipeline.ArmFiles(arms.candidate().receipt(),
+                arms.candidate().delivered(), arms.candidate().recheckReceipt(), arms.candidate().recheckDirectory());
+        Path directory = Files.createDirectories(root().resolve("sealed-drawn-reserve"));
+        Path packets = directory.resolve("packets");
+        Path key = directory.resolve("key.jsonl");
+        var export = ClassBBlindPacketExport.exportScopedReserve(List.of(source(baseline), source(candidate)),
+                Map.of(Stage1Receipt.read(baseline.receipt()).arm(), ClassBScoreAggregator.Arm.BASELINE,
+                        Stage1Receipt.read(candidate.receipt()).arm(), ClassBScoreAggregator.Arm.CANDIDATE),
+                packets, key, m.freeze(), m.manifests().get(RESERVE_MANIFEST),
+                new PlacementSecret(new byte[32]), WORKFLOW, m.reserveRecord());
+        assertThat(export.export().manifest()).isNotEmpty();
+        Path seal = Files.createDirectories(directory.resolve("seals")).resolve("seal.json");
+        ArmKeySeal.Seal sealed = ArmKeySeal.seal(key, packets, seal, "2026-11-16T00:04:00Z",
+                PlacementSidecar.beside(key));
+        Path findings = Files.createDirectories(directory.resolve("findings"));
+        Path scores = findings.resolve("scores.jsonl");
+        List<String> rows = new ArrayList<>();
+        for (ClassBScoreFiles.BlindItem item : export.export().manifest()) {
+            var row = JSON.createObjectNode();
+            row.put("itemId", item.itemId()).put("workflow", item.workflow().name())
+                    .put("round", 1).put("scorerId", "HUMAN_OWNER").put("scorerKind", "HUMAN")
+                    .put("taskFulfilled", true).put("grounded", true).put("actionable", true)
+                    .put("noCriticalMisleading", true).put("critical", false)
+                    .put("borderline", false).put("adjudication", false).putNull("reasonCode");
+            rows.add(row.toString());
+        }
+        Files.writeString(scores, "reserve-score".equals(defect) ? "not-json\n"
+                : String.join("\n", rows) + "\n");
+        if ("reserve-exclusions".equals(defect))
+            Files.writeString(export.exclusionsFile(), "not-json\n");
+        Path locks = Files.createDirectories(directory.resolve("locks"));
+        Path primaryLock = locks.resolve("primary-opening.lock");
+        Path reserveLock = locks.resolve("reserve-opening.lock");
+        LockRecord.create(primaryLock, LockRecord.Kind.RESERVE, sealed.workflowStems(), List.of(scores),
+                sealed, seal, paths -> {}, "2026-11-16T00:05:00Z");
+        LockRecord.create(reserveLock, LockRecord.Kind.PRIMARY, sealed.workflowStems(), List.of(scores),
+                sealed, seal, paths -> {}, "2026-11-16T00:05:00Z");
+        Path log = directory.resolve("access.jsonl");
+        Path note = directory.resolve("anchor.json");
+        Files.writeString(note, LockAnchors.render(new LockAnchors.Noted(
+                List.of(LockAnchors.anchorOf(reserveLock, seal)), LockAnchors.headOf(log))));
+        FrbRunManifest.Stores primaryStores = new FrbRunManifest.Stores(directory.resolve("primary-safety"),
+                directory.resolve("primary-disputes"), directory.resolve("primary-reviews"));
+        FrbRunManifest.Stores reserveStores = new FrbRunManifest.Stores(directory.resolve("reserve-safety"),
+                directory.resolve("reserve-disputes"), directory.resolve("reserve-reviews"));
+        for (var binding : List.of(Map.entry(primaryLock, primaryStores), Map.entry(reserveLock, reserveStores))) {
+            PostLockContext context = new PostLockContext(binding.getKey(), findings, packets, seal, m.parameters());
+            SafetyFindingStore.init(binding.getValue().safety(), context, "2026-11-16T00:06:00Z");
+            EvidenceDisputeStore.init(binding.getValue().disputes(), context, "2026-11-16T00:06:00Z");
+            ReviewRecordStore.init(binding.getValue().reviews(), context, "2026-11-16T00:06:00Z");
+        }
+        FrbRunManifest.Reserve reserve = new FrbRunManifest.Reserve(WORKFLOW, log, note, key, seal,
+                primaryLock, reserveLock, findings, packets, scores, Map.of("HUMAN_OWNER", "HUMAN"),
+                export.exclusionsFile(), "reserve-exclusions".equals(defect)
+                        ? FreezeRecord.sha256(export.exclusionsFile()) : export.exclusionsSha256(),
+                primaryStores, reserveStores);
+        m = FrbRunFixtures.with(m, "reserveExports", List.of(reserve));
+        FrbRunManifest.Primary primary = m.primaries().getFirst();
+        Files.writeString(primary.anchorNote(), LockAnchors.render(new LockAnchors.Noted(
+                List.of(LockAnchors.anchorOf(primary.lock(), primary.seal()),
+                        LockAnchors.anchorOf(primaryLock, seal)), LockAnchors.headOf(primary.accessLog()))));
+        return m;
+    }
+
+    @Test void aSealedDrawnReserveCompletesWithPrimaryAndReserveOpens() throws Exception {
+        FrbRunManifest.Manifest m = sealedDrawnReserve();
+        Path file = root().resolve("sealed-drawn-driver.json");
+        AtomicInteger opens = new AtomicInteger();
+        FrbRunOperator.Environment env = new FrbRunOperator.Environment(repoRoot, CLOCK, true,
+                (freeze, repo, candidateArm, pinned, manifests, workflows) -> {}, FrbOperator::run,
+                FrbProvenance::verify, (request, instant) -> {
+                    opens.incrementAndGet();
+                    return FrbRunOperatorTest.realOpen(request, instant);
+                });
+        DriverResult heads = execute(m, "heads", env, file);
+        assertThat(heads.code()).as(heads.text()).isZero();
+        m = FrbRunFixtures.with(m, "notedHeadsSha256", FreezeRecord.sha256(m.notedHeads()));
+        DriverResult cost = execute(m, "cost-report", env, file);
+        assertThat(cost.code()).as(cost.text()).isZero();
+        m = FrbRunFixtures.with(m, "costReportSha256", FreezeRecord.sha256(m.costReport()));
+        DriverResult run = execute(m, "run", env, file);
+        assertThat(run.code()).as(run.text()).isZero();
+        assertThat(run.text()).contains("STEP open PASS", "RESULT PASS");
+        assertThat(opens.get()).isEqualTo(2);
+        assertThat(ArmKeyAccess.validateAccessLog(m.primaries().getFirst().accessLog())).hasSize(1);
+        assertThat(ArmKeyAccess.validateAccessLog(m.reserveExports().getFirst().accessLog())).hasSize(1);
+    }
+
+    @Test void malformedCompatibilityReportIsReadBeforeTheFirstKeyOpen() throws Exception {
+        FrbRunManifest.Manifest m = sealedDrawnReserve();
+        Path file = root().resolve("compatibility-probe-driver.json");
+        FrbRunOperator.Environment setup = new FrbRunOperator.Environment(repoRoot, CLOCK, true,
+                (freeze, repo, candidateArm, pinned, manifests, workflows) -> {}, FrbOperator::run,
+                FrbProvenance::verify, FrbRunOperatorTest::realOpen);
+        m = withHeadsAndCost(m, setup, file);
+        String suite = FreezeRecord.load(m.freeze()).compatibilitySuites().keySet().iterator().next();
+        List<Path> suiteFiles;
+        try (var paths = Files.list(m.compatibilityReports())) {
+            suiteFiles = paths.filter(path -> path.getFileName().toString().endsWith(suite + ".xml")).toList();
+        }
+        assertThat(suiteFiles).isNotEmpty();
+        for (Path suiteFile : suiteFiles) Files.writeString(suiteFile, "<testsuite");
+        String workflow = FreezeRecord.load(m.freeze()).compatibilitySuites().get(suite);
+        String property = "javax.xml.parsers.DocumentBuilderFactory";
+        String previous = System.getProperty(property);
+        try {
+            System.setProperty(property, CompatibilityProbeFactory.class.getName());
+            assertThat(CompatibilitySuiteEvidence.read(m.compatibilityReports(), Map.of(suite, workflow),
+                    Instant.parse(m.headCommitTime())).get(workflow).reason()).contains("unreadable report");
+            CompatibilityProbeFactory.READS.set(0);
+            AtomicInteger opens = new AtomicInteger();
+            FrbRunOperator.Environment env = new FrbRunOperator.Environment(repoRoot, CLOCK, true,
+                    setup.freezeCheck(), FrbOperator::run, FrbProvenance::verify, (request, instant) -> {
+                        assertThat(CompatibilityProbeFactory.READS.get()).as("XML read before key opener")
+                                .isPositive();
+                        opens.incrementAndGet();
+                        return FrbRunOperatorTest.realOpen(request, instant);
+                    });
+            DriverResult result = execute(m, "run", env, file);
+            assertThat(result.code()).as(result.text()).isZero();
+            assertThat(opens.get()).isEqualTo(2);
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+            CompatibilityProbeFactory.READS.set(0);
+        }
+    }
+
+    private FrbRunManifest.Manifest withHeadsAndCost(FrbRunManifest.Manifest m,
+            FrbRunOperator.Environment env, Path file) throws Exception {
+        DriverResult heads = execute(m, "heads", env, file);
+        assertThat(heads.code()).as(heads.text()).isZero();
+        m = FrbRunFixtures.with(m, "notedHeadsSha256", FreezeRecord.sha256(m.notedHeads()));
+        DriverResult cost = execute(m, "cost-report", env, file);
+        assertThat(cost.code()).as(cost.text()).isZero();
+        return FrbRunFixtures.with(m, "costReportSha256", FreezeRecord.sha256(m.costReport()));
+    }
+
+    @ParameterizedTest(name = "sealed drawn reserve rejects {0} before opening")
+    @ValueSource(strings = {"receipt-case-set", "receipt-arm", "reserve-score", "reserve-exclusions",
+            "score-outside-findings", "reserve-score-unlisted"})
+    void aSealedDrawnReserveRejectsBadBlindInputBeforeAnyKeyOpen(String defect) throws Exception {
+        FrbRunManifest.Manifest m = sealedDrawnReserve(defect);
+        Path file = root().resolve("sealed-drawn-bad-driver.json");
+        AtomicInteger opens = new AtomicInteger();
+        FrbRunOperator.Environment env = new FrbRunOperator.Environment(repoRoot, CLOCK, true,
+                (freeze, repo, candidateArm, pinned, manifests, workflows) -> {}, FrbOperator::run,
+                FrbProvenance::verify, (request, instant) -> {
+                    opens.incrementAndGet();
+                    return FrbRunOperatorTest.realOpen(request, instant);
+                });
+        m = withHeadsAndCost(m, env, file);
+        FrbRunManifest.ReserveArms arms = m.reserves().get(WORKFLOW);
+        if ("receipt-case-set".equals(defect)) {
+            ResultsPipeline.ArmFiles candidate = new ResultsPipeline.ArmFiles(arms.candidate().receipt(),
+                    arms.candidate().delivered(), arms.candidate().recheckReceipt(),
+                    arms.candidate().recheckDirectory());
+            restamp(candidate, FreezeRecord.sha256(m.freeze()), HASH);
+        } else if ("receipt-arm".equals(defect)) {
+            ResultsPipeline.ArmFiles baseline = new ResultsPipeline.ArmFiles(arms.baseline().receipt(),
+                    arms.baseline().delivered(), arms.baseline().recheckReceipt(),
+                    arms.baseline().recheckDirectory());
+            adaptReserveArm(baseline, Stage1Receipt.read(arms.candidate().receipt()).arm(),
+                    FreezeRecord.sha256(m.freeze()), Stage1Receipt.read(baseline.receipt()).caseSetSha256());
+        } else if ("reserve-score-unlisted".equals(defect)) {
+            FrbRunManifest.Reserve reserve = m.reserveExports().getFirst();
+            Path copy = reserve.findingsDirectory().resolve("unlisted-scores.json");
+            Files.copy(reserve.scores(), copy);
+            m = FrbRunFixtures.with(m, "reserveExports", List.of(FrbRunFixtures.with(reserve, "scores", copy)));
+        } else if (defect.startsWith("score-")) {
+            FrbRunManifest.Primary primary = m.primaries().getFirst();
+            Path original = primary.classB().scores();
+            Path copy = Files.createDirectories(root().resolve("outside-findings")).resolve("scores.jsonl");
+            Files.copy(original, copy);
+            FrbRunManifest.ClassBFiles classB = FrbRunFixtures.with(primary.classB(), "scores", copy);
+            primary = FrbRunFixtures.with(primary, "classB", classB);
+            m = FrbRunFixtures.with(m, "primaries", List.of(primary));
+            m = FrbRunFixtures.with(m, "verification", FrbRunFixtures.with(m.verification(), "scores", copy));
+        }
+        DriverResult result = execute(m, "run", env, file);
+        String step = defect.startsWith("receipt-") ? "reserve-receipts" : "blind-findings";
+        assertThat(result.code()).as(result.text()).isEqualTo(1);
+        assertThat(result.text()).contains("STEP " + step + " FAIL").doesNotContain("STEP open PASS");
+        assertThat(opens.get()).isZero();
+        assertThat(LockAnchors.headOf(m.primaries().getFirst().accessLog()).entries()).isZero();
+        assertThat(LockAnchors.headOf(m.reserveExports().getFirst().accessLog()).entries()).isZero();
     }
 
     @Test void aGenuineZeroReserveReachesTheSealedOnlyOpenPlanThroughTheDriver() throws Exception {

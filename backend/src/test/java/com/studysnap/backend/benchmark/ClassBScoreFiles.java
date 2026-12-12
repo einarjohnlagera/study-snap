@@ -49,8 +49,17 @@ final class ClassBScoreFiles {
             Set<String> covered = new HashSet<>();
             scores.stream().filter(row -> row.scorerKind() == ScorerKind.HUMAN)
                     .forEach(row -> covered.add(row.itemId()));
+            // A disagreement alone remains eligible for the primary lock; a borderline call does not.
+            Set<String> pendingBorderline = new HashSet<>();
+            scores.stream().filter(row -> row.scorerKind() == ScorerKind.HUMAN && row.borderline()
+                    && !row.adjudication()).forEach(row -> pendingBorderline.add(row.itemId()));
+            scores.stream().filter(row -> row.scorerKind() == ScorerKind.HUMAN && row.adjudication())
+                    .forEach(row -> pendingBorderline.remove(row.itemId()));
+            finalHumanScores(); // also rejects malformed adjudication
             for (BlindItem item : manifest) if (!item.reserve() && !covered.contains(item.itemId()))
                 throw new MissingHumanCoverage("Missing primary human score: " + item.workflow());
+            for (BlindItem item : manifest) if (!item.reserve() && pendingBorderline.contains(item.itemId()))
+                throw new MissingHumanCoverage("Pending primary human score: " + item.workflow());
         }
 
         Map<String, Score> finalHumanScores() {
@@ -67,7 +76,8 @@ final class ClassBScoreFiles {
                     if (rows.stream().anyMatch(row -> row != winner && row.round() >= winner.round()))
                         throw new InvalidScore("Adjudication must be later: " + entry.getKey());
                     resolved.put(entry.getKey(), winner);
-                } else if (rows.stream().map(Score::dimensions).distinct().count() == 1) {
+                } else if (rows.stream().noneMatch(Score::borderline)
+                        && rows.stream().map(Score::dimensions).distinct().count() == 1) {
                     resolved.put(entry.getKey(), rows.stream()
                             .max(java.util.Comparator.comparingInt(Score::round)).orElseThrow());
                 }
@@ -148,6 +158,13 @@ final class ClassBScoreFiles {
                 JsonNode reasonNode = node.get(REASON_CODE);
                 ReasonCode reason = anyFailed ? enumValue(ReasonCode.class, text(node, REASON_CODE)) : null;
                 if (!anyFailed && !reasonNode.isNull()) throw new InvalidScore("Unexpected reason code");
+                ReasonCode expected = !noCritical ? ReasonCode.CRITICAL_MISLEADING
+                        : (!task ? 1 : 0) + (!grounded ? 1 : 0) + (!actionable ? 1 : 0) > 1
+                                ? ReasonCode.MULTIPLE_DEFICITS
+                                : !task ? ReasonCode.TASK_NOT_FULFILLED
+                                : !grounded ? ReasonCode.UNGROUNDED
+                                : !actionable ? ReasonCode.UNSUPPORTED_OR_NOT_ACTIONABLE : null;
+                if (reason != expected) throw new InvalidScore("Reason code disagrees with failed dimensions");
                 if (adjudication && (kind != ScorerKind.HUMAN || round == 1))
                     throw new InvalidScore("Invalid adjudication round");
                 rows.add(new Score(id, item.workflow(), round, scorerId, kind, task, grounded,

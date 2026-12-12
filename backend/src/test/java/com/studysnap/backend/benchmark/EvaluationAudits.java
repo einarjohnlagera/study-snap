@@ -240,7 +240,7 @@ final class EvaluationAudits {
         return summary;
     }
 
-    private static Path requireOutput(Path outputDirectory, Path repoRoot) throws IOException {
+    static Path requireOutput(Path outputDirectory, Path repoRoot) throws IOException {
         Path output = outputDirectory.toAbsolutePath();
         for (Path segment : output)
             if ("..".equals(segment.toString())) throw new InvalidEvaluationAudits("Parent traversal refused");

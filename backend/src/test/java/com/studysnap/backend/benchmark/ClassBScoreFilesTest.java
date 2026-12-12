@@ -10,6 +10,8 @@ import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -76,6 +78,60 @@ class ClassBScoreFilesTest {
         row.put(CRITICAL, false).put(NO_CRITICAL, false);
         Path reverse = write(List.of(row));
         assertThatThrownBy(() -> validate(reverse)).isInstanceOf(ClassBScoreFiles.InvalidScore.class);
+    }
+
+    @ParameterizedTest(name = "legal reason {4}")
+    @CsvSource({
+            "false,true,true,true,TASK_NOT_FULFILLED",
+            "true,false,true,true,UNGROUNDED",
+            "true,true,false,true,UNSUPPORTED_OR_NOT_ACTIONABLE",
+            "true,true,true,false,CRITICAL_MISLEADING",
+            "false,false,true,true,MULTIPLE_DEFICITS",
+            "false,false,false,false,CRITICAL_MISLEADING"
+    })
+    void reasonCodeAgreesWithFailedQuestions(boolean task, boolean grounded, boolean actionable,
+            boolean noCritical, String reason) throws Exception {
+        ObjectNode score = row(FIRST, HUMAN_OWNER, 1);
+        score.put(TASK_FULFILLED, task).put(GROUNDED, grounded).put("actionable", actionable)
+                .put(NO_CRITICAL, noCritical).put(CRITICAL, !noCritical).put(REASON_CODE, reason);
+        assertThat(validate(write(List.of(score))).scores()).hasSize(1);
+    }
+
+    @ParameterizedTest(name = "contradictory reason {4}")
+    @CsvSource({
+            "false,true,true,true,UNGROUNDED",
+            "true,false,true,true,TASK_NOT_FULFILLED",
+            "true,true,false,true,MULTIPLE_DEFICITS",
+            "false,false,true,true,TASK_NOT_FULFILLED",
+            "true,true,true,false,MULTIPLE_DEFICITS",
+            "false,false,true,false,MULTIPLE_DEFICITS",
+            "false,true,true,true,CRITICAL_MISLEADING"
+    })
+    void contradictoryReasonCodeIsRejected(boolean task, boolean grounded, boolean actionable,
+            boolean noCritical, String reason) throws Exception {
+        ObjectNode score = row(FIRST, HUMAN_OWNER, 1);
+        score.put(TASK_FULFILLED, task).put(GROUNDED, grounded).put("actionable", actionable)
+                .put(NO_CRITICAL, noCritical).put(CRITICAL, !noCritical).put(REASON_CODE, reason);
+        assertThatThrownBy(() -> validate(write(List.of(score))))
+                .isInstanceOf(ClassBScoreFiles.InvalidScore.class)
+                .hasMessage("Reason code disagrees with failed dimensions");
+    }
+
+    @Test void borderlineRequiresLaterAdjudicationEvenWhenHumanRoundsAgree() throws Exception {
+        ObjectNode first = row(FIRST, HUMAN_OWNER, 1).put("borderline", true);
+        ObjectNode agreeing = row(FIRST, HUMAN_ADJUDICATOR, 2);
+        ClassBScoreFiles.Validated pending = validate(write(List.of(first, agreeing,
+                row(SECOND, HUMAN_OWNER, 1))));
+        assertThat(pending.finalHumanScores()).doesNotContainKey(FIRST);
+        assertThatThrownBy(pending::requireFullHumanCoverage)
+                .isInstanceOf(ClassBScoreFiles.MissingHumanCoverage.class)
+                .hasMessageContaining("Pending primary human score");
+        ObjectNode adjudication = row(FIRST, HUMAN_OWNER, 3).put(ADJUDICATION_FIELD, true)
+                .put("borderline", true);
+        ClassBScoreFiles.Validated resolved = validate(write(List.of(first, agreeing, adjudication,
+                row(SECOND, HUMAN_OWNER, 1))));
+        resolved.requireFullHumanCoverage();
+        assertThat(resolved.finalHumanScores().get(FIRST)).isEqualTo(resolved.scores().get(2));
     }
 
     @Test void unknownFieldIsRejected() throws Exception {
@@ -181,7 +237,7 @@ class ClassBScoreFilesTest {
     @Test void humanDimensionsBecomeQualityAndCriticalWithStructuralEventsPreserved() throws Exception {
         ObjectNode candidate = row(SECOND, HUMAN_OWNER, 1);
         candidate.put(TASK_FULFILLED, false).put(NO_CRITICAL, false).put(CRITICAL, true)
-                .put(REASON_CODE, "MULTIPLE_DEFICITS");
+                .put(REASON_CODE, "CRITICAL_MISLEADING");
         ClassBScoreFiles.Validated valid = validate(write(List.of(row(FIRST, HUMAN_OWNER, 1), candidate)));
         ClassBScoreAggregator.Result result = ClassBScoreAggregator.aggregate(valid, key(), structural());
         RouteVerdictCalculator.ArmResult arm = result.primary().getFirst().candidate();
