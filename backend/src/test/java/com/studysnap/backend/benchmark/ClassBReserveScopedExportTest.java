@@ -22,6 +22,11 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+/**
+ * D = S_r disjoint-union Z_r: receipts, bundle reserve parts and verdicts use D; provenance reserves,
+ * locks, anchors, ledgers, opens, R28 and audits use S_r. Z_r requires a sealed CLASS_B_PRIMARY;
+ * a zero-pair primary refuses every reserve declaration.
+ */
 class ClassBReserveScopedExportTest {
     private static final String TIP = ScopedClassBReserveFixtures.TIP;
     private static final String COLLECTION = ScopedClassBReserveFixtures.COLLECTION;
@@ -421,7 +426,8 @@ class ClassBReserveScopedExportTest {
         var zeroChain = ClassBReserveChainTest.primary(base.resolve("zero-primary"), allFailed);
         Path zero = base.resolve("zero-output");
         assertThat(runOperator(operator(allFailed, zeroChain, zero, false)))
-                .contains("class-b-reserve ZERO_PAIR", "RESERVE_ZERO_PAIR_NOT_ACCEPTED_DOWNSTREAM");
+                .contains("class-b-reserve ZERO_PAIR",
+                        "record the digest and declare CLASS_B_RESERVE:W at the FRB run");
         assertThat(Files.exists(zero.resolve("packets"))).isFalse();
         assertThat(Files.exists(zero.resolve("key.jsonl"))).isFalse();
         Path artifact = zero.resolve("key.jsonl.exclusions.jsonl");

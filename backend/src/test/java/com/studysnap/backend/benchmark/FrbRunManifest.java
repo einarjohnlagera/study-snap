@@ -35,6 +35,9 @@ import java.util.TreeMap;
  * <p>Honest limits. The manifest and every path in it are owner-supplied. This class reads only the manifest file
  * itself; it opens no file named in it. A path of the wrong kind placed in a slot is caught only by the check that
  * later reads that slot.
+ * D = S_r disjoint-union Z_r: receipts, bundle reserve parts and verdicts use drawn workflows D;
+ * provenance reserves, locks, anchors, ledgers, opens, R28 and audits use sealed workflows S_r.
+ * Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  */
 final class FrbRunManifest {
     static final class InvalidFrbRunManifest extends RuntimeException {
@@ -116,8 +119,8 @@ final class FrbRunManifest {
             "FrbOperator.Sources.costLedgers=costLedgers",
             "FrbOperator.Sources.costApproval=costReport, costReportSha256",
             "FrbBundleAssembler.Sources.classAExports=derived: CLASS_A primaries",
-            "FrbBundleAssembler.Sources.classB=derived: CLASS_B_PRIMARY primary, reserveExports, zeroPairs",
-            "FrbBundleAssembler.Sources.zeroPairs=zeroPairs (class-A ids)",
+            "FrbBundleAssembler.Sources.classB=derived: CLASS_B_PRIMARY primary, sealed reserveExports, CLASS_B_PRIMARY zeroPair",
+            "FrbBundleAssembler.Sources.zeroPairs=zeroPairs (class-A and CLASS_B_RESERVE ids)",
             "ResultsPipeline.FrbRunInput.repoRoot=working directory",
             "ResultsPipeline.FrbRunInput.freeze=freeze",
             "ResultsPipeline.FrbRunInput.parameters=parameters",
@@ -204,7 +207,7 @@ final class FrbRunManifest {
             "ClassBSources.reserveRecordFile=reserveRecord",
             "ClassBSources.primarySealFile=primaries.seal (CLASS_B_PRIMARY)",
             "ClassBSources.primaryLockFile=primaries.lock (CLASS_B_PRIMARY)",
-            "ClassBSources.zeroPairOrNull=zeroPairs (CLASS_B_PRIMARY)",
+            "ClassBSources.zeroPairOrNull=zeroPairs (CLASS_B_PRIMARY only; reserve zeroPairs use Sources.zeroPairs)",
             "ClassBExport.packetDirectory=primaries.packetDirectory or reserveExports.packetDirectory",
             "ClassBExport.scoresFile=primaries.classB.scores or reserveExports.scores",
             "ClassBExport.scorers=primaries.classB.scorers or reserveExports.scorers",
@@ -411,8 +414,14 @@ final class FrbRunManifest {
             if (!logs.add(primary.accessLog().toString()) || !keys.add(primary.key())) throw refuse(REFUSED_CONTENT);
         for (Reserve reserve : manifest.reserveExports())
             if (!logs.add(reserve.accessLog().toString()) || !keys.add(reserve.key())) throw refuse(REFUSED_CONTENT);
-        if (!manifest.reserves().keySet().equals(new HashSet<>(
-                manifest.reserveExports().stream().map(Reserve::workflow).toList())))
+        Set<String> reserveWorkflows = new HashSet<>(
+                manifest.reserveExports().stream().map(Reserve::workflow).toList());
+        for (ZeroPair zero : manifest.zeroPairs())
+            if (zero.exportId().startsWith(FreezeInventory.CLASS_B_RESERVE_PREFIX)
+                    && !reserveWorkflows.add(zero.exportId().substring(
+                            FreezeInventory.CLASS_B_RESERVE_PREFIX.length())))
+                throw refuse(REFUSED_CONTENT);
+        if (!manifest.reserves().keySet().equals(reserveWorkflows))
             throw refuse(REFUSED_CONTENT);
         Set<String> zeroIds = new HashSet<>();
         for (ZeroPair item : manifest.zeroPairs()) if (!zeroIds.add(item.exportId())) throw refuse(REFUSED_CONTENT);
