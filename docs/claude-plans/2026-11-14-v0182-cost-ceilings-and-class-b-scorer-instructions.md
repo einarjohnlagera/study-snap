@@ -43,7 +43,7 @@ Status: **PROPOSED, 2026-11-14, nothing frozen.** Two documents the freeze needs
 **Rules that protect the result:**
 - Score each output on its own merits first, then compare the two; never let the other output in the pair change a yes or no.
 - A case passes quality only if all four are "yes". Do not average and do not give partial credit.
-- If you cannot decide, mark `borderline` and make your best call; a borderline item may be re-scored in an adjudication round (a later round of yours that supersedes the earlier one), and an unresolved disagreement between two human rounds without that adjudication leaves the pair INCONCLUSIVE.
+- If you cannot decide, mark `borderline` and make your best call; you **must** then re-score that item in an adjudication round (`adjudication` true: a later round of yours that supersedes the earlier one) before the scores can be locked; it does not count until you do (owner, 2026-12-13, preregistration section on the class-B rubric), and an unresolved disagreement between two human rounds without that adjudication leaves the pair INCONCLUSIVE.
 - A shared defect (both outputs have the same flaw on the same case) is recorded for BOTH; it is treated as pre-existing debt, not charged to the candidate.
 - Do not use your memory of how either model usually writes. Do not open the arm key before you finish.
 - Estimated time (a planning figure, not measured): about 3 minutes per pair, about 3.3 hours for all 66, best done in two or three sittings; stop and note it if fatigue changes your judgement, and re-score the last few items fresh.
