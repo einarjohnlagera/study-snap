@@ -32,6 +32,9 @@ import org.junit.jupiter.params.provider.EnumSource;
  * access log) is driven end to end through FrbRunOperator.execute: the driver has no key opener, so every test
  * here runs with ZERO opener calls by construction. Fixtures are the existing whole-run fixtures plus
  * FrbRunFixtures; the wording of the existing fixtures (arm names, route names) is reused as is.
+ * D = S_r disjoint-union Z_r: receipts, bundle reserve parts and verdicts use D; provenance reserves,
+ * locks, anchors, ledgers, opens, R28 and audits use S_r. Z_r requires a sealed CLASS_B_PRIMARY;
+ * a zero-pair primary refuses every reserve declaration.
  */
 class FrbRunOperatorLogicTest {
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-12-20T00:00:00Z"), ZoneOffset.UTC);
@@ -208,7 +211,8 @@ class FrbRunOperatorLogicTest {
         RESERVE_ID_DECLARED_ZERO_PAIR("export-set", FrbRunOperator.Reason.EXPORT_SET, rig -> rig.rewrite(m -> {
             List<FrbRunManifest.ZeroPair> list = new ArrayList<>(m.zeroPairs());
             list.add(with(list.get(0), "exportId", FrbRunFixtures.RESERVE_ID));
-            return with(m, "zeroPairs", list);
+            return with(with(m, "zeroPairs", list), "reserves", Map.of("STUDY_TIP",
+                    new FrbRunManifest.ReserveArms(m.baselineMini(), m.candidate())));
         })),
         NOTED_HEADS_DIGEST("ledgers", FrbRunOperator.Reason.HEADS_FILE, rig -> rig.rewrite(m -> with(m, "notedHeadsSha256", "e".repeat(64)))),
         NOTED_HEADS_DIFFER("ledgers", FrbRunOperator.Reason.HEADS_DIFFER, rig -> {

@@ -40,11 +40,12 @@ import java.util.function.Function;
  * digests, route classifications and counts are printed; never an exception message of another class, a path, a
  * key, a score or note text.
  *
- * <p>KNOWN LIMITS. (1) A false zero-pair declaration in a MIXED run is detected authoritatively only after the
+ * <p>KNOWN LIMITS. (1) A false class-A zero-pair declaration in a MIXED run is detected authoritatively only after the
  * other keys are opened (the re-selection needs the assembled bundle): a false declaration costs a re-open, the
- * safe direction. (2) No operator path produces reserve exports yet
- * (the export operator refuses a reserve export), so a run with a DRAWN reserve cannot be completed through
- * operators; the drawn-reserve zero-pair level is owed by 5h-3b-1b. (3) The anchor notes, the heads file, the cost
+ * safe direction. (2) A zero-pair drawn reserve contributes no RESERVE lock; nothing proves its receipts were
+ * unchanged before the first primary open. Bounded: its only outcome is RESERVE_EVIDENCE_UNRESOLVED
+ * (RETURN_TO_OWNER, never PASS or fallback); same gap as KNOWN LIMIT (1) for class A.
+ * (3) The anchor notes, the heads file, the cost
  * report digest and the manifest digest are owner-supplied and recorded outside the repository; code cannot prove
  * when they were noted. (4) The freeze guard dirty-tree check is the real git check only in the production
  * environment; tests reach the head rule through the head-injecting overload and cannot reach the dirty tree.
@@ -54,6 +55,9 @@ import java.util.function.Function;
  * checked only for existence in the key-free phase. Sol is not supported. Decisions are advice for the owner.
  * Re-running requires a new manifest, new notes at grown log heads and new output paths; it re-opens each key.
  * Concurrent JVMs are not serialized by this driver.
+ * D = S_r disjoint-union Z_r: receipts, bundle reserve parts and verdicts use all drawn workflows D;
+ * provenance reserves, locks, anchors, ledgers, opens, R28 and audits use sealed workflows S_r.
+ * Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  */
 final class FrbRunOperator {
     static final String PREFIX = "llm.benchmark.frbrun.";
@@ -271,6 +275,7 @@ final class FrbRunOperator {
     static String describe(Throwable throwable) {
         String name = throwable.getClass().getSimpleName();
         if (throwable instanceof InvalidFrbRun || throwable instanceof FrbRunManifest.InvalidFrbRunManifest
+                || throwable instanceof ZeroPairExports.InvalidZeroPair
                 || throwable instanceof OutcomeFailure)
             return name + " " + throwable.getMessage();
         return name;
@@ -367,14 +372,24 @@ final class FrbRunOperator {
             return null;
         });
         ExportSet exportSet = session.step("export-set", () -> exportSet(m, inventory));
+        if (m.zeroPairs().stream().anyMatch(item -> item.exportId().startsWith(RESERVE_PREFIX))) {
+            session.step("reserve-zero-pair", () -> {
+                Map<String, Boolean> decisions = ReserveDecisionRecord.load(m.reserveRecord())
+                        .reserveDrawnByWorkflow();
+                for (ZeroPairExports.Declaration declaration : declarations(m))
+                    if (declaration.exportId().startsWith(RESERVE_PREFIX))
+                        ZeroPairExports.verifyReserveKeyFree(run, declaration, decisions, exportSet.sealedIds());
+                return null;
+            });
+        }
         Instant instant = env.clock().instant();
         session.step("locks", () -> {
             requireLocks(m, instant);
-            requireProvenancePreconditions(m, provenance, exportSet.drawn());
+            requireProvenancePreconditions(m, provenance, exportSet.sealedDrawn());
             return null;
         });
         Map<Path, String> notes = session.step("anchors", () -> {
-            Map<Path, String> result = requireAnchors(m, exportSet.drawn());
+            Map<Path, String> result = requireAnchors(m, exportSet.sealedDrawn());
             requireExistingLogs(provenance, m.reserveRecord());
             return result;
         });
@@ -394,7 +409,7 @@ final class FrbRunOperator {
             return new ProductionSwitchEligibility.CostApprovalInput(m.costReport(), m.costReportSha256());
         });
         OpenPlan plan = session.step("open-plan", () -> {
-            OpenPlan derived = openPlan(provenance, keys(m), instant, exportSet.drawn());
+            OpenPlan derived = openPlan(provenance, keys(m), instant, exportSet.sealedDrawn());
             for (OpenRequest request : derived.requests()) requireOpenable(request, derived.openedAtUtc());
             return derived;
         });
@@ -740,15 +755,15 @@ final class FrbRunOperator {
 
     // ------------------------------------------------------------------ export set and roles (rule d)
 
-    record ExportSet(Set<String> sealedIds, Set<String> drawn) {}
+    record ExportSet(Set<String> sealedIds, Set<String> drawn, Set<String> sealedDrawn) {}
 
     /**
      * Rule (d), key-free and before any open. S is the set of placement export ids of every provenance seal (a seal
      * without one is refused), Z the declared zero-pair ids. S and Z are disjoint; Z lies in the inventory's
-     * non-reserve ids and holds no reserve id; S union Z contains every non-reserve id and lies within the
+     * non-reserve ids or a drawn reserve id; S union Z contains every non-reserve id and lies within the
      * inventory. Roles: class-A ids only on class-A primaries; CLASS_B_PRIMARY only on the primary whose lock is the
      * verification's primary lock; reserve W carries exactly CLASS_B_RESERVE:W. The decision record is loaded only
-     * when CLASS_B_PRIMARY is not zero-pair; then the drawn workflows equal the declared reserve exports.
+     * when CLASS_B_PRIMARY is not zero-pair; then D is the disjoint union of sealed and zero-pair reserve workflows.
      */
     static ExportSet exportSet(FrbRunManifest.Manifest m, FreezeInventory.Verified inventory) {
         return exportSet(m, inventory, seal -> ArmKeySeal.load(seal).placementExportId());
@@ -784,11 +799,17 @@ final class FrbRunOperator {
         Set<String> sealedIds = new HashSet<>(sealed);
         if (sealedIds.size() != sealed.size() || !Collections.disjoint(sealedIds, zero))
             throw new InvalidFrbRun(Reason.EXPORT_SET);
+        Set<String> zeroReserves = new TreeSet<>();
+        for (String id : zero) if (id.startsWith(RESERVE_PREFIX))
+            zeroReserves.add(id.substring(RESERVE_PREFIX.length()));
+        if (classBZero && !zeroReserves.isEmpty()) throw new InvalidFrbRun(Reason.EXPORT_SET);
         Set<String> nonReserve = new HashSet<>(inventory.nonReserveExportIds());
+        Set<String> allowedZero = new HashSet<>(nonReserve);
+        allowedZero.addAll(inventory.reserveExportIds());
         Set<String> all = new HashSet<>(inventory.exportIds());
         Set<String> covered = new HashSet<>(sealedIds);
         covered.addAll(zero);
-        if (!nonReserve.containsAll(zero) || !covered.containsAll(nonReserve) || !all.containsAll(covered))
+        if (!allowedZero.containsAll(zero) || !covered.containsAll(nonReserve) || !all.containsAll(covered))
             throw new InvalidFrbRun(Reason.EXPORT_SET);
         Set<String> drawn = new TreeSet<>();
         if (classBZero) {
@@ -804,10 +825,15 @@ final class FrbRunOperator {
             });
             Set<String> declared = new TreeSet<>(m.reserveExports().stream()
                     .map(FrbRunManifest.Reserve::workflow).toList());
+            if (!Collections.disjoint(declared, zeroReserves)) throw new InvalidFrbRun(Reason.EXPORT_SET);
+            declared.addAll(zeroReserves);
             if (!drawn.equals(declared) || !drawn.equals(new TreeSet<>(m.reserves().keySet())))
                 throw new InvalidFrbRun(Reason.DRAWN_SET);
         }
-        return new ExportSet(Collections.unmodifiableSet(sealedIds), Collections.unmodifiableSet(drawn));
+        Set<String> sealedDrawn = new TreeSet<>(drawn);
+        sealedDrawn.removeAll(zeroReserves);
+        return new ExportSet(Collections.unmodifiableSet(sealedIds), Collections.unmodifiableSet(drawn),
+                Collections.unmodifiableSet(sealedDrawn));
     }
 
     /** Key-free pre-check of one declaration: digest equals the file, name, and no sealed artefact beside it. */
@@ -1301,7 +1327,13 @@ final class FrbRunOperator {
             throw new InvalidFrbRun(Reason.CROSS_RECORD_DIGEST);
         }
         List<String> drawn = new ArrayList<>(new TreeSet<>(a.drawn()));
-        if (!drawn.equals(p.drawnFromDecisions()) || !new TreeSet<>(drawn).equals(p.provenanceReserveWorkflows())
+        Set<String> zeroReserves = new TreeSet<>();
+        for (String id : p.zeroPairIds()) if (id.startsWith(RESERVE_PREFIX))
+            zeroReserves.add(id.substring(RESERVE_PREFIX.length()));
+        Set<String> provenanceDrawn = new TreeSet<>(p.provenanceReserveWorkflows());
+        if (!Collections.disjoint(provenanceDrawn, zeroReserves)) throw new InvalidFrbRun(Reason.CROSS_DRAWN);
+        provenanceDrawn.addAll(zeroReserves);
+        if (!drawn.equals(p.drawnFromDecisions()) || !new TreeSet<>(drawn).equals(provenanceDrawn)
                 || !new TreeSet<>(drawn).equals(p.runReserveWorkflows()))
             throw new InvalidFrbRun(Reason.CROSS_DRAWN);
         if (!a.freezeSha256().equals(p.runFreezeSha256()) || !p.runFreezeSha256().equals(p.inventoryFreezeSha256()))

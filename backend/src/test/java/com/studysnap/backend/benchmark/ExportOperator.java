@@ -29,6 +29,9 @@ import java.util.stream.Stream;
  * recheck.N and recheckDir.N. Indices start at 1 without gaps. class-b-reserve adds
  * reserveDecisionRecord, parameters, mapping, primaryPackets, primarySeal, primaryScores,
  * primaryLock, and scorer.&lt;id&gt;=HUMAN|MODEL. No property supplies outputs or a placement choice.
+ * D = S_r disjoint-union Z_r: receipts, bundle reserve parts and verdicts use drawn workflows D;
+ * provenance reserves, locks, anchors, ledgers, opens, R28 and audits use sealed workflows S_r.
+ * Z_r requires a sealed CLASS_B_PRIMARY; a zero-pair primary refuses every reserve declaration.
  */
 final class ExportOperator {
     static final class InvalidExportOperation extends RuntimeException {
@@ -45,8 +48,8 @@ final class ExportOperator {
     private static final String NEXT = "seal the key and packets next";
     private static final String ZERO_PAIR_NEXT = "no key, packets, seal, lock, scores or decision exist for this "
             + "export; record the digest and declare the export id at the evaluation run";
-    private static final String RESERVE_ZERO_PAIR_NEXT = "RESERVE_ZERO_PAIR_NOT_ACCEPTED_DOWNSTREAM: "
-            + "record the digest; the FRB run refuses a zero-pair reserve until 5h-3b-1c";
+    private static final String RESERVE_ZERO_PAIR_NEXT =
+            "record the digest and declare CLASS_B_RESERVE:W at the FRB run";
     private static final String EXCLUSIONS = ".exclusions.jsonl";
     private ExportOperator() {}
 
