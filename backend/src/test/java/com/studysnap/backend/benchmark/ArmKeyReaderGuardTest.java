@@ -298,6 +298,29 @@ class ArmKeyReaderGuardTest {
         }
     }
 
+    /** ENG-45a: the key-free pilot scoring operator and its owner entry point; held apart so existing sets are untouched. */
+    private static final String PILOT_SCORING = "PilotScoringOperator";
+
+    @Test void thePilotScoringOperatorIsKeyFreeAndItsEntryPointIsScanned() throws IOException {
+        Path dir = directory();
+        Path operator = dir.resolve(PILOT_SCORING + ".java");
+        if (!Files.isRegularFile(operator)) fail("Missing pilot scoring operator: " + operator);
+        String source = stripComments(Files.readString(operator));
+        Map<String, Integer> found = scan(source);
+        if (!found.isEmpty()) fail("Pilot scoring operator has reader: " + found);
+        for (String forbidden : List.of("PilotKey", "PilotLeakCheck.scan(", "scanAndPersist(", "assertClean(",
+                "PilotBarsEvaluator.", "PilotFamilies.load(", "PilotFixtureSource.", "PilotFixtureAssembly.",
+                "PilotLabelVerification.", "OwnerTimingSheet.", "QualityScoreFiles.", "ScoreEvidence.load(",
+                "ClassAScoreFilesV2.load(", "ArmKeyAccess.open(", "ArmKeySeal.verifyKeyBytes("))
+            if (source.contains(forbidden)) fail("Pilot scoring operator calls reader: " + forbidden);
+        String entry = Files.readString(dir.resolve(PILOT_SCORING + "Test.java"));
+        if (!operatorEntryPoint(entry)) fail("Pilot scoring entry point escaped arm-key scan");
+        Map<String, Integer> entryFound = scan(entry);
+        if (!entryFound.isEmpty()) fail("Pilot scoring entry point has reader: " + entryFound);
+        if (Files.readString(dir.resolve(PILOT_SCORING + "LogicTest.java")).contains("llm.benchmark"))
+            fail("Pilot scoring logic test must not be an operator entry point");
+    }
+
     @Test void noPackageFileReferencesTheKeyGateAsAMethodReference() throws IOException {
         String needle = "ArmKeyAccess::" + "open";
         try (Stream<Path> files = Files.list(directory())) {
