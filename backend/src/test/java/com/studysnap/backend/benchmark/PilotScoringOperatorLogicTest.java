@@ -18,6 +18,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.BiConsumer;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -135,6 +138,28 @@ class PilotScoringOperatorLogicTest {
     private static final String M_NOT_ABSOLUTE_REPORT = "Pilot scoring path must be absolute and normalized: report";
     private static final String M_PACKET_DIGEST_01 = "Packet digest differs from assembly report: pilot-01";
     private static final String M_REPORT_MISMATCH = "Assembly report digest mismatch";
+    private static final String INGEST = "ingest";
+    private static final String SEAL = "seal";
+    private static final String SCORES = "scores";
+    private static final String SAMPLE = "rationale-sample.jsonl";
+    private static final String PROMPTS = "prompts";
+    private static final String PROMPT_SUFFIX = ".prompt.txt";
+    private static final String RECORD_SUFFIX = ".record.json";
+    private static final String SIDECAR = ".sha256";
+    private static final String NOT_JSON = "not json";
+    private static final String CRITICAL = "critical";
+    private static final String CRITICAL_TYPE = "criticalType";
+    private static final String WRONG_KEY = "WRONG_KEY";
+    private static final String ITEM_ID = "itemId";
+    private static final String SCORER_ROLE = "scorerRole";
+    private static final String ARTIFACT_CLASS = "artifactClass";
+    private static final String PATH = "path";
+    private static final String SHA256 = "sha256";
+    private static final String CLASS_OTHER = "OTHER";
+    private static final String CLASS_OUTPUT = "OUTPUT";
+    private static final String M_RAW_DIFFERS = "Raw output missing or differs from the log: seq ";
+    private static final String M_REPARSE = "Re-parse differs from the logged outcome: seq 2";
+    private static final String M_NOT_SEPARATE = "Pilot scoring path must be separate from the sealed directory: ";
     private static final ObjectMapper JSON = new ObjectMapper();
     @TempDir Path temp;
 
@@ -202,6 +227,23 @@ class PilotScoringOperatorLogicTest {
             properties.put(ROLE, role);
             properties.put(PACKET, packet);
             return properties;
+        }
+        Map<String, String> mode(String mode) {
+            Map<String, String> properties = new HashMap<>();
+            properties.put(MODE, mode);
+            properties.put(RUN, run.toString());
+            return properties;
+        }
+        /** Clean scorer rows for every item of the packet, then {@code edit(index, row)} on each. */
+        String editedRows(String role, String packet, BiConsumer<Integer, ObjectNode> edit) throws Exception {
+            StringBuilder body = new StringBuilder();
+            List<String> ids = itemIds(packets.resolve(packet + ".jsonl"));
+            for (int index = 0; index < ids.size(); index++) {
+                ObjectNode row = ClassAScoreSchemaV2Test.scorer(ids.get(index), role);
+                edit.accept(index, row);
+                body.append(JSON.writeValueAsString(row)).append('\n');
+            }
+            return body.toString();
         }
         Map<String, String> record(String role, String packet, String attempt, String outcome, Path output) {
             Map<String, String> properties = render(role, packet);
@@ -500,8 +542,10 @@ class PilotScoringOperatorLogicTest {
 
     @Test void refusesAnUnknownMode() throws Exception {
         Rig rig = new Rig(temp.resolve(MODE));
-        for (String mode : new String[] {null, EMPTY, "bogus", "START", "ingest", "seal"})
+        for (String mode : new String[] {null, EMPTY, "bogus", "START", "INGEST", "Seal"})
             refused(with(rig.start, MODE, mode), "Unknown pilot scoring mode");
+        refused(with(rig.start, MODE, INGEST), M_RUN_RECORD);
+        refused(with(rig.start, MODE, SEAL), M_RUN_RECORD);
         assertThat(Files.exists(rig.run)).isFalse();
     }
 
@@ -668,10 +712,17 @@ class PilotScoringOperatorLogicTest {
         Files.writeString(rig.run.resolve(SCORING_SEAL), EMPTY_OBJECT_LINE);
         refused(rig.render(P, PILOT_02), M_SEALED);
         refused(rig.record(P, PILOT_01, SCORING, COMPLETED, rig.scores(P, PILOT_01)), M_SEALED);
+        refused(rig.mode(INGEST), M_SEALED);
+        refused(rig.mode(SEAL), M_SEALED);
         assertThat(lines(rig.log())).hasSize(1);
         assertThat(Files.exists(rig.prompt(P, PILOT_02))).isFalse();
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
         Files.move(rig.run.resolve(SCORING_SEAL), IntegritySupport.detached(rig.run.resolve(SCORING_SEAL)));
         refused(rig.render(P, PILOT_02), M_SEALED);
+        refused(rig.record(P, PILOT_01, SCORING, COMPLETED, rig.scores(P, PILOT_01)), M_SEALED);
+        refused(rig.mode(INGEST), M_SEALED);
+        refused(rig.mode(SEAL), M_SEALED);
+        assertThat(Files.exists(rig.run.resolve(SCORING_SEAL))).isFalse();
     }
 
     @Test void refusesAChangedPinnedInput() throws Exception {
@@ -875,5 +926,364 @@ class PilotScoringOperatorLogicTest {
         try (Stream<Path> files = Files.list(rig.run.resolve(RAW))) {
             assertThat(files.map(path -> path.getFileName().toString()).toList()).containsExactly(digest + OUT);
         }
+    }
+
+    // ------------------------------------------------------------------ ADDED FOR PART B, item 4
+
+    @Test void refusesAReportDigestThatIsTextButNotADigest() throws Exception {
+        Rig rig = new Rig(temp.resolve("report-text-digests"));
+        ObjectNode report = report(rig.export, rig.families);
+        report.put(SEALED_SHA256, "not-a-digest");
+        writeReport(rig.report, report);
+        refused(rig.start, "Assembly report field invalid: sealedSha256");
+        assertThat(Files.exists(rig.run)).isFalse();
+        report = report(rig.export, rig.families);
+        report.put(FAMILIES_SHA256, rig.families.sha256OfBytes().toUpperCase(java.util.Locale.ROOT));
+        writeReport(rig.report, report);
+        refused(rig.start, "Assembly report field invalid: familiesSha256");
+        assertThat(Files.exists(rig.run)).isFalse();
+    }
+
+    @Test void refusesASelfReferencingSymlinkAsACheckedPath() throws Exception {
+        Rig rig = new Rig(temp.resolve("self-link"));
+        Path loop = rig.root.resolve("loop");
+        Files.createSymbolicLink(loop, loop.getFileName());
+        refused(with(rig.start, RUN, loop.toString()), M_NOT_SEPARATE + RUN);
+        refused(with(rig.start, TEMPLATE_P, loop.toString()), M_NOT_SEPARATE + TEMPLATE_P);
+        assertThat(Files.isSymbolicLink(loop)).isTrue();
+    }
+
+    // ------------------------------------------------------------------ PART B helpers
+
+    /** Started run with P and S scored on pilot-01 and pilot-02: two non-clean rows per role, the minimum sample. */
+    private Rig scored(String name) throws Exception {
+        Rig rig = started(name);
+        for (String role : List.of(P, S)) for (String packet : List.of(PILOT_01, PILOT_02)) {
+            run(rig.render(role, packet));
+            run(rig.record(role, packet, SCORING, COMPLETED, rig.scores(role, packet)));
+        }
+        return rig;
+    }
+    /** Appends a validly chained line straight through the log, bypassing the operator's record mode. */
+    private static void appendLine(Rig rig, String packet, String attempt, String outcome, String outputSha256)
+            throws Exception {
+        PilotInvocationLog.append(rig.log(), new PilotInvocationLog.Invocation(P, packet, SESSION_P, attempt,
+                rig.bars.limits(P).model(), rig.bars.limits(P).model(), "CODEX_JSON",
+                FreezeRecord.sha256(rig.prompt(P, PILOT_01)), outputSha256, 100L, 20L, outcome, 0, STARTED_AT));
+    }
+    private static Map<String, ClassAScoreFilesV2.ItemScores> loadBlind(Rig rig) {
+        Path scores = rig.run.resolve(SCORES);
+        return ClassAScoreFilesV2.loadBlind(ClassAPacketIndex.loadPilot(rig.packets), scores.resolve("P.jsonl"),
+                scores.resolve("S.jsonl"), scores.resolve("H.jsonl"), ClassAScoreSchemaV2Test.MAPPING);
+    }
+    private static ClassAScoreFilesV2.Slot slot(ClassAScoreFilesV2.ItemScores item, String role) {
+        return P.equals(role) ? item.p() : item.s();
+    }
+    private static Set<RationaleSample.NonCleanRow> samplePairs(Rig rig) throws Exception {
+        Set<RationaleSample.NonCleanRow> pairs = new java.util.LinkedHashSet<>();
+        for (String line : Files.readAllLines(rig.run.resolve(SAMPLE))) {
+            JsonNode node = JSON.readTree(line);
+            pairs.add(new RationaleSample.NonCleanRow(node.path(ITEM_ID).asText(), node.path(SCORER_ROLE).asText()));
+        }
+        return pairs;
+    }
+    private static Map<String, JsonNode> sealedFiles(JsonNode seal) {
+        Map<String, JsonNode> files = new LinkedHashMap<>();
+        for (JsonNode file : seal.path("files")) files.put(file.path(PATH).asText(), file);
+        return files;
+    }
+    private static void markCritical(ObjectNode row, String type) {
+        row.put(CRITICAL, true).put(CRITICAL_TYPE, type);
+        ClassAScoreSchemaV2Test.evidence(row);
+    }
+
+    // ------------------------------------------------------------------ TEST 10
+
+    @Test void wholeSyntheticRunIngestsSamplesAndSeals() throws Exception {
+        Rig rig = new Rig(temp.resolve("whole-b"));
+        Map<String, Path> outputs = wholeFlow(rig);
+        assertThat(validate(rig).valid()).isTrue();
+
+        String printed = run(rig.mode(INGEST));
+        assertThat(printed).isEqualTo("pilot scoring ingest PASS: P OK 24 MISSING 0 INVALID 0; "
+                + "S OK 24 MISSING 0 INVALID 0; rationale sample 4 rows" + System.lineSeparator());
+        Path scores = rig.run.resolve(SCORES);
+        assertThat(Files.size(scores.resolve("H.jsonl"))).isZero();
+        List<String> pLines = Files.readAllLines(scores.resolve("P.jsonl"));
+        assertThat(pLines).hasSize(24);
+        List<String> retryRows = Files.readAllLines(outputs.get(RETRY_OUTPUT));
+        assertThat(pLines).containsAll(retryRows);
+        assertThat(Files.readAllLines(scores.resolve("S.jsonl"))).hasSize(24);
+
+        Map<String, ClassAScoreFilesV2.ItemScores> loaded = loadBlind(rig);
+        assertThat(loaded).hasSize(24);
+        for (ClassAScoreFilesV2.ItemScores item : loaded.values()) {
+            assertThat(item.p().status()).isEqualTo(ClassAScoreFilesV2.Status.OK);
+            assertThat(item.s().status()).isEqualTo(ClassAScoreFilesV2.Status.OK);
+        }
+        // The key-free sample equals the keyed path's; the test, not the operator, loads the synthetic key.
+        Set<RationaleSample.NonCleanRow> keyed = new java.util.LinkedHashSet<>();
+        for (OwnerTimingSheet.RationaleRating rating
+                : PilotTestKeys.ratings(PilotKey.load(rig.export.keyPath()), loaded, rig.bars).ratings())
+            keyed.add(new RationaleSample.NonCleanRow(rating.itemId(), rating.scorerRole()));
+        Set<RationaleSample.NonCleanRow> sample = samplePairs(rig);
+        assertThat(sample).hasSize(2 * rig.bars.ratedRationales).isEqualTo(keyed);
+        // Fixture strength: seed 0, and candidates that include clean rows, would each give another sample.
+        List<RationaleSample.NonCleanRow> nonClean = new ArrayList<>();
+        List<RationaleSample.NonCleanRow> everyOk = new ArrayList<>();
+        for (String role : List.of(P, S)) for (var entry : loaded.entrySet()) {
+            ClassAScoreFilesV2.Slot slot = slot(entry.getValue(), role);
+            everyOk.add(new RationaleSample.NonCleanRow(entry.getKey(), role));
+            if (ClassAScoreSchemaV2.verdict(slot.row(), ClassAScoreSchemaV2Test.MAPPING) != ClassAScoreSchemaV2.Verdict.CLEAN)
+                nonClean.add(new RationaleSample.NonCleanRow(entry.getKey(), role));
+        }
+        assertThat(nonClean).hasSize(12);
+        assertThat(Set.copyOf(RationaleSample.select(nonClean, 0L, rig.bars.ratedRationales))).isNotEqualTo(sample);
+        assertThat(Set.copyOf(RationaleSample.select(everyOk, rig.bars.rationaleSampleSeed, rig.bars.ratedRationales)))
+                .isNotEqualTo(sample);
+        for (String line : Files.readAllLines(rig.run.resolve(SAMPLE))) {
+            JsonNode node = JSON.readTree(line);
+            assertThat(node.path("row")).isEqualTo(slot(loaded.get(node.path(ITEM_ID).asText()),
+                    node.path(SCORER_ROLE).asText()).row());
+        }
+        assertThat(IntegritySupport.detachedHash(rig.run.resolve(SAMPLE)))
+                .isEqualTo(FreezeRecord.sha256(rig.run.resolve(SAMPLE)));
+
+        String sealPrinted = run(rig.mode(SEAL));
+        Path sealFile = rig.run.resolve(SCORING_SEAL);
+        assertThat(sealPrinted).isEqualTo("pilot scoring seal PASS: seal sha256 " + FreezeRecord.sha256(sealFile)
+                + System.lineSeparator());
+        assertThat(IntegritySupport.detachedHash(sealFile)).isEqualTo(FreezeRecord.sha256(sealFile));
+        JsonNode seal = JSON.readTree(Files.readAllBytes(sealFile));
+        assertThat(seal.path("schema").asInt()).isEqualTo(1);
+        assertThat(seal.path("runRecordSha256").asText()).isEqualTo(FreezeRecord.sha256(rig.run.resolve(RUN_RECORD)));
+        assertThat(seal.path("logSha256").asText()).isEqualTo(FreezeRecord.sha256(rig.log()));
+
+        Set<String> rawDigests = new TreeSet<>();
+        for (JsonNode line : lines(rig.log()).subList(1, 15)) rawDigests.add(line.path(OUTPUT_SHA256).asText());
+        assertThat(rawDigests).hasSize(13);
+        Set<String> expected = new TreeSet<>(List.of(RUN_RECORD, RUN_RECORD + SIDECAR, "invocations.jsonl",
+                "scores/P.jsonl", "scores/S.jsonl", "scores/H.jsonl", SAMPLE, SAMPLE + SIDECAR));
+        for (String role : List.of(P, S)) for (String packet : PACKETS) {
+            expected.add(PROMPTS + "/" + role + "-" + packet + PROMPT_SUFFIX);
+            expected.add(PROMPTS + "/" + role + "-" + packet + PROMPT_SUFFIX + RECORD_SUFFIX);
+        }
+        for (String digest : rawDigests) expected.add(RAW + "/" + digest + OUT);
+        Map<String, JsonNode> files = sealedFiles(seal);
+        assertThat(new TreeSet<>(files.keySet())).isEqualTo(expected);
+        assertThat(List.copyOf(files.keySet())).isSorted();
+        int prompts = 0;
+        for (var file : files.entrySet()) {
+            String name = file.getKey();
+            assertThat(file.getValue().path(SHA256).asText()).as(name).isEqualTo(FreezeRecord.sha256(rig.run.resolve(name)));
+            String expectedClass = name.endsWith(PROMPT_SUFFIX) ? "PROMPT" : name.endsWith(OUT) ? CLASS_OUTPUT : CLASS_OTHER;
+            assertThat(file.getValue().path(ARTIFACT_CLASS).asText()).as(name).isEqualTo(expectedClass);
+            if (name.endsWith(PROMPT_SUFFIX)) prompts++;
+        }
+        assertThat(prompts).isEqualTo(12);
+        List<String> packetPaths = new ArrayList<>();
+        for (JsonNode packet : seal.path(PACKETS_PROPERTY)) {
+            packetPaths.add(packet.path(PATH).asText());
+            assertThat(packet.path(SHA256).asText()).isEqualTo(FreezeRecord.sha256(Path.of(packet.path(PATH).asText())));
+            assertThat(packet.path(ARTIFACT_CLASS).asText()).isEqualTo("PACKET");
+        }
+        assertThat(packetPaths).containsExactlyElementsOf(PACKETS.stream()
+                .map(id -> rig.packets.resolve(id + ".jsonl").toString()).toList());
+
+        refused(rig.render(P, PILOT_01), M_SEALED);
+        refused(rig.record(P, PILOT_01, SCORING, COMPLETED, rig.scores(P, PILOT_01)), M_SEALED);
+        refused(rig.mode(INGEST), M_SEALED);
+        refused(rig.mode(SEAL), M_SEALED);
+        assertThat(FreezeRecord.sha256(rig.log())).isEqualTo(seal.path("logSha256").asText());
+    }
+
+    @Test void sealClassifiesAnUndecodableOutputAndItsReplacedCopy() throws Exception {
+        Rig rig = started("seal-undecodable");
+        run(rig.render(P, PILOT_01));
+        byte[] malformed = {(byte) 0xC3, (byte) 0x28};
+        run(rig.record(P, PILOT_01, SCORING, COMPLETED, rig.capture(malformed)));
+        String digest = FreezeRecord.sha256(malformed);
+        run(rig.mode(SEAL));
+        Map<String, JsonNode> files = sealedFiles(JSON.readTree(Files.readAllBytes(rig.run.resolve(SCORING_SEAL))));
+        assertThat(files.get(RAW + "/" + digest + OUT).path(ARTIFACT_CLASS).asText()).isEqualTo("RAW_UNDECODABLE");
+        assertThat(files.get(RAW + "/" + digest + REPLACED).path(ARTIFACT_CLASS).asText()).isEqualTo(CLASS_OUTPUT);
+        assertThat(files.get(PROMPTS + "/P-pilot-01" + PROMPT_SUFFIX).path(ARTIFACT_CLASS).asText()).isEqualTo("PROMPT");
+        assertThat(files.get(PROMPTS + "/P-pilot-01" + PROMPT_SUFFIX + RECORD_SUFFIX).path(ARTIFACT_CLASS).asText())
+                .isEqualTo(CLASS_OTHER);
+        // run record and sidecar, log, prompt and its record, the raw output and its replaced copy
+        assertThat(files).hasSize(7);
+    }
+
+    @Test void ingestSkipsAnUndecodableOutputWithoutParsingItsReplacedCopy() throws Exception {
+        Rig rig = scored("ingest-undecodable");
+        run(rig.render(P, PILOT_03));
+        // One malformed byte inside a JSON string: the replaced copy would parse; the raw bytes must not.
+        byte[] rows = rig.rows(P, PILOT_03, "bad byte here").getBytes(StandardCharsets.UTF_8);
+        String text = new String(rows, StandardCharsets.UTF_8);
+        int at = text.indexOf("bad byte here") + 4;
+        rows[at] = (byte) 0xC3;
+        run(rig.record(P, PILOT_03, SCORING, COMPLETED, rig.capture(rows)));
+        assertThat(lines(rig.log()).getLast().path(OUTCOME).asText()).isEqualTo(UNPARSEABLE);
+        assertThat(run(rig.mode(INGEST))).contains("P OK 8 MISSING 16 INVALID 0; S OK 8 MISSING 16 INVALID 0");
+    }
+
+    // ------------------------------------------------------------------ TEST 12 (OD-16)
+
+    @Test void aWeakChoiceFlaggedWithAnUnmappedCriticalTypeIsANonCleanCandidate() throws Exception {
+        Rig rig = started("od16");
+        run(rig.render(P, PILOT_01));
+        run(rig.render(S, PILOT_01));
+        run(rig.record(P, PILOT_01, SCORING, COMPLETED, rig.capture(rig.editedRows(P, PILOT_01, (index, row) -> {
+            if (index == 0) markCritical(row, "PARTLY_CORRECT_DISTRACTOR");
+            if (index == 1) markCritical(row, CLASS_OTHER);
+        }))));
+        run(rig.record(S, PILOT_01, SCORING, COMPLETED, rig.capture(rig.editedRows(S, PILOT_01, (index, row) -> {
+            if (index < 2) ClassAScoreSchemaV2Test.defect(row, WRONG_KEY, 1);
+        }))));
+        assertThat(run(rig.mode(INGEST))).contains("P OK 4 MISSING 20 INVALID 0");
+        List<String> ids = itemIds(rig.packets.resolve(PILOT_01_FILE));
+        Map<String, ClassAScoreFilesV2.ItemScores> loaded = loadBlind(rig);
+        for (String id : ids.subList(0, 2)) {
+            ClassAScoreFilesV2.Slot slot = loaded.get(id).p();
+            assertThat(slot.status()).isEqualTo(ClassAScoreFilesV2.Status.OK);
+            assertThat(ClassAScoreSchemaV2.verdict(slot.row(), ClassAScoreSchemaV2Test.MAPPING))
+                    .isEqualTo(ClassAScoreSchemaV2.Verdict.QUALITY_FAIL);
+        }
+        assertThat(ClassAScoreSchemaV2.verdict(loaded.get(ids.get(2)).p().row(), ClassAScoreSchemaV2Test.MAPPING))
+                .isEqualTo(ClassAScoreSchemaV2.Verdict.CLEAN);
+        // P has exactly these two non-clean rows and the sample takes two per role, so both must be candidates.
+        Set<RationaleSample.NonCleanRow> pRows = new java.util.HashSet<>();
+        for (RationaleSample.NonCleanRow pair : samplePairs(rig)) if (P.equals(pair.scorerRole())) pRows.add(pair);
+        assertThat(pRows).containsExactlyInAnyOrder(new RationaleSample.NonCleanRow(ids.get(0), P),
+                new RationaleSample.NonCleanRow(ids.get(1), P));
+    }
+
+    // ------------------------------------------------------------------ TEST 11: part B refusals
+
+    @Test void refusesASecondIngest() throws Exception {
+        Rig rig = scored("second-ingest");
+        assertThat(run(rig.mode(INGEST))).contains("rationale sample 4 rows");
+        byte[] before = Files.readAllBytes(rig.run.resolve(SCORES).resolve("P.jsonl"));
+        refused(rig.mode(INGEST), "Scores already ingested");
+        assertThat(Files.readAllBytes(rig.run.resolve(SCORES).resolve("P.jsonl"))).isEqualTo(before);
+    }
+
+    @Test void refusesATamperedRawOutput() throws Exception {
+        Rig rig = started("tampered");
+        run(rig.render(P, PILOT_01));
+        Path broken = rig.capture(NOT_JSON);
+        run(rig.record(P, PILOT_01, SCORING, COMPLETED, broken));
+        Path retry = rig.scores(P, PILOT_01);
+        run(rig.record(P, PILOT_01, RETRY, COMPLETED, retry));
+        for (Path source : List.of(broken, retry)) {
+            Path stored = rig.raw(FreezeRecord.sha256(source), OUT);
+            byte[] original = Files.readAllBytes(stored);
+            Files.writeString(stored, OTHER_BYTES);
+            refused(rig.mode(INGEST), M_RAW_DIFFERS + (source.equals(broken) ? 1 : 2));
+            assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
+            Files.write(stored, original);
+        }
+    }
+
+    @Test void refusesAMissingRawOutput() throws Exception {
+        Rig rig = scored("missing-raw");
+        Path stored = rig.raw(lines(rig.log()).get(3).path(OUTPUT_SHA256).asText(), OUT);
+        Path copy = Files.write(rig.root.resolve("identical-copy.out"), Files.readAllBytes(stored));
+        Files.delete(stored);
+        refused(rig.mode(INGEST), M_RAW_DIFFERS + 3);
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
+        Files.createSymbolicLink(stored, copy);
+        refused(rig.mode(INGEST), M_RAW_DIFFERS + 3);
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
+    }
+
+    @Test void refusesAReparseThatDiffers() throws Exception {
+        Rig rig = started("reparse");
+        run(rig.render(P, PILOT_01));
+        Path broken = rig.capture(NOT_JSON);
+        run(rig.record(P, PILOT_01, SCORING, COMPLETED, broken));
+        appendLine(rig, PILOT_01, RETRY, PARSED, FreezeRecord.sha256(broken));
+        refused(rig.mode(INGEST), M_REPARSE);
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
+
+        Rig converse = started("reparse-converse");
+        run(converse.render(P, PILOT_01));
+        Path rows = converse.scores(P, PILOT_01);
+        run(converse.record(P, PILOT_01, DRY_RUN, COMPLETED, rows));
+        appendLine(converse, PILOT_01, SCORING, UNPARSEABLE, FreezeRecord.sha256(rows));
+        refused(converse.mode(INGEST), M_REPARSE);
+    }
+
+    @Test void refusesARowWithTheWrongScorerRole() throws Exception {
+        Rig rig = started("wrong-role");
+        run(rig.render(P, PILOT_01));
+        run(rig.record(P, PILOT_01, SCORING, COMPLETED, rig.capture(rig.rows(S, PILOT_01, null))));
+        String first = itemIds(rig.packets.resolve(PILOT_01_FILE)).getFirst();
+        refused(rig.mode(INGEST), "Scores refused by the loader: scorerRole differs from P file for " + first);
+        assertThat(Files.exists(rig.run.resolve(SCORES).resolve("P.jsonl"))).isTrue();
+        assertThat(Files.exists(rig.run.resolve(SAMPLE))).isFalse();
+    }
+
+    @Test void refusesTooFewRationaleCandidates() throws Exception {
+        Rig rig = started("all-clean");
+        for (String role : List.of(P, S)) {
+            run(rig.render(role, PILOT_01));
+            run(rig.record(role, PILOT_01, SCORING, COMPLETED, rig.capture(rig.editedRows(role, PILOT_01, (i, row) -> { }))));
+        }
+        refused(rig.mode(INGEST), "Rationale sample refused: Too few rationale candidates for P");
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isTrue();
+        assertThat(Files.exists(rig.run.resolve(SAMPLE))).isFalse();
+    }
+
+    @Test void ingestRefusesALogLineForAnUnknownPacket() throws Exception {
+        Rig rig = started("unknown-packet-line");
+        run(rig.render(P, PILOT_01));
+        Path rows = rig.scores(P, PILOT_01);
+        run(rig.record(P, PILOT_01, SCORING, COMPLETED, rows));
+        appendLine(rig, PILOT_07, SCORING, PARSED, FreezeRecord.sha256(rows));
+        refused(rig.mode(INGEST), M_UNKNOWN_PACKET);
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
+    }
+
+    @Test void ingestAndSealRecheckThePinnedPackets() throws Exception {
+        Rig rig = scored("packets-after-scoring");
+        Files.writeString(rig.packets.resolve(PILOT_07_FILE), EMPTY_OBJECT_LINE);
+        refused(rig.mode(INGEST), M_PACKET_SET);
+        Files.delete(rig.packets.resolve(PILOT_07_FILE));
+        Files.writeString(rig.packets.resolve("pilot-03.jsonl"), SPACE, java.nio.file.StandardOpenOption.APPEND);
+        refused(rig.mode(INGEST), "Packet digest differs from assembly report: pilot-03");
+        refused(rig.mode(SEAL), "Packet digest differs from assembly report: pilot-03");
+        assertThat(Files.exists(rig.run.resolve(SCORES))).isFalse();
+        assertThat(Files.exists(rig.run.resolve(SCORING_SEAL))).isFalse();
+    }
+
+    @Test void refusesALinkInTheRunDirectory() throws Exception {
+        Rig rig = scored("link");
+        Files.createSymbolicLink(rig.run.resolve(PROMPTS).resolve("zz-link"), rig.templateP);
+        refused(rig.mode(SEAL), "Run directory holds a non-regular file: prompts/zz-link");
+        assertThat(Files.exists(rig.run.resolve(SCORING_SEAL))).isFalse();
+        Files.delete(rig.run.resolve(PROMPTS).resolve("zz-link"));
+        Files.createSymbolicLink(rig.run.resolve("linked-directory"), rig.captures);
+        refused(rig.mode(SEAL), "Run directory holds a non-regular file: linked-directory");
+        assertThat(Files.exists(IntegritySupport.detached(rig.run.resolve(SCORING_SEAL)))).isFalse();
+        Files.delete(rig.run.resolve("linked-directory"));
+        Path real = rig.root.resolve("run-real");
+        Files.move(rig.run, real);
+        Files.createSymbolicLink(rig.run, real);
+        refused(rig.mode(SEAL), "Run directory holds a non-regular file: .");
+        assertThat(Files.exists(real.resolve(SCORING_SEAL))).isFalse();
+    }
+
+    @Test void everyModeRefusesASealedRun() throws Exception {
+        Rig rig = scored("every-mode-sealed");
+        run(rig.mode(INGEST));
+        assertThat(run(rig.mode(SEAL))).startsWith("pilot scoring seal PASS: seal sha256 ");
+        byte[] sealBytes = Files.readAllBytes(rig.run.resolve(SCORING_SEAL));
+        refused(rig.render(P, PILOT_03), M_SEALED);
+        refused(rig.record(P, PILOT_01, RETRY, COMPLETED, rig.scores(P, PILOT_01)), M_SEALED);
+        refused(rig.mode(INGEST), M_SEALED);
+        refused(rig.mode(SEAL), M_SEALED);
+        assertThat(Files.readAllBytes(rig.run.resolve(SCORING_SEAL))).isEqualTo(sealBytes);
+        assertThat(Files.exists(rig.prompt(P, PILOT_03))).isFalse();
     }
 }
