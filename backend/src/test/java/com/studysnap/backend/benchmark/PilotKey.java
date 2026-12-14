@@ -33,7 +33,7 @@ final class PilotKey {
     private static final String CANARY = "canary";
     private static final Set<String> FIELDS = Set.of(ID, PACKET_ID, PLANTED_TYPE, SEVERITY,
             AUTHORING_FAMILY, ROOT_CAUSE_INPUT, CANARY);
-    private static final Map<PlantedType, Integer> REVISION_4 = Map.ofEntries(
+    static final Map<PlantedType, Integer> REVISION_4 = Map.ofEntries(
             Map.entry(PlantedType.WRONG_KEY, 6), Map.entry(PlantedType.EXPLANATION_CONTRADICTS_KEY, 3),
             Map.entry(PlantedType.SECOND_DEFENSIBLE_ANSWER, 5),
             Map.entry(PlantedType.MATERIAL_AMBIGUITY_MULTI, 2),
@@ -49,7 +49,7 @@ final class PilotKey {
     static PilotKey load(Path key) {
         try {
             byte[] bytes = Files.readAllBytes(key);
-            String expected = Files.readString(key.resolveSibling(key.getFileName() + ".sha256")).trim();
+            String expected = declaredSha256(key);
             if (!FreezeRecord.sha256(bytes).equals(expected))
                 throw new InvalidPilotKey("Pilot key SHA-256 mismatch");
             List<Row> rows = new ArrayList<>();
@@ -87,6 +87,13 @@ final class PilotKey {
         } catch (Exception exception) {
             throw new InvalidPilotKey("Cannot load pilot key " + key, exception);
         }
+    }
+    static String declaredSha256(Path key) {
+        try {
+            String declared = Files.readString(key.resolveSibling(key.getFileName() + ".sha256")).trim();
+            return declared;
+        } catch (InvalidPilotKey exception) { throw exception; }
+        catch (Exception exception) { throw new InvalidPilotKey("Cannot read pilot key sidecar", exception); }
     }
     private static boolean text(JsonNode node, String field) {
         return node.path(field).isTextual() && !node.path(field).asText().isBlank();

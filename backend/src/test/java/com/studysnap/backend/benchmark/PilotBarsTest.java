@@ -54,4 +54,19 @@ class PilotBarsTest {
         Files.writeString(file.resolveSibling(L_BARS_JSON_SHA256), FreezeRecord.sha256(Files.readAllBytes(file)));
         assertThatThrownBy(() -> PilotBars.load(file)).isInstanceOf(PilotBars.InvalidPilotBars.class);
     }
+    @Test void rationaleFloorAndModelIdLengthAreEnforced() throws Exception {
+        assertThat(PilotBars.load(source()).ratedRationales).isEqualTo(10);
+        ObjectNode root = json();
+        ((ObjectNode) root.path(L_BARS)).put("ratedRationales", 11);
+        Path laxRationales = write(root);
+        assertThatThrownBy(() -> PilotBars.load(laxRationales))
+                .isInstanceOf(PilotBars.InvalidPilotBars.class)
+                .hasMessage("ratedRationales exceeds minNoncriticalFlaggedCount");
+        root = json();
+        ((ObjectNode) root.path("limits").path("P")).put("model", "short");
+        Path shortModel = write(root);
+        assertThatThrownBy(() -> PilotBars.load(shortModel))
+                .isInstanceOf(PilotBars.InvalidPilotBars.class)
+                .hasMessage("Scorer model id shorter than 8 characters");
+    }
 }

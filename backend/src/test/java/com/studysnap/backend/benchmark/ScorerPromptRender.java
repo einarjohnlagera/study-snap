@@ -28,6 +28,23 @@ final class ScorerPromptRender {
         try {
             if (!Set.of("P", "S").contains(role)) throw new InvalidPrompt("Role must be P or S");
             byte[] templateBytes = Files.readAllBytes(template);
+            byte[] packetBytes = Files.readAllBytes(packetFile);
+            byte[] bytes = renderBytes(templateBytes, packetBytes);
+            Files.write(outputFile, bytes);
+            PromptRecord record = new PromptRecord(role, FreezeRecord.sha256(templateBytes),
+                    FreezeRecord.sha256(Files.readAllBytes(outputFile)), outputFile.toAbsolutePath().normalize(),
+                    Files.size(outputFile));
+            Files.writeString(outputFile.resolveSibling(outputFile.getFileName() + ".record.json"),
+                    JSON.writeValueAsString(record) + "\n");
+            return record;
+        } catch (InvalidPrompt exception) {
+            throw exception;
+        } catch (Exception exception) {
+            throw new InvalidPrompt("Cannot render scorer prompt", exception);
+        }
+    }
+    static byte[] renderBytes(byte[] templateBytes, byte[] packetBytes) {
+        try {
             String source = StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
@@ -39,20 +56,12 @@ final class ScorerPromptRender {
                 count++;
             }
             if (count != 1) throw new InvalidPrompt("Exactly one packet placeholder required");
-            byte[] packetBytes = Files.readAllBytes(packetFile);
             int position = source.indexOf(PLACEHOLDER);
             ByteArrayOutputStream rendered = new ByteArrayOutputStream();
             rendered.write(source.substring(0, position).getBytes(StandardCharsets.UTF_8));
             rendered.write(packetBytes);
             rendered.write(source.substring(position + PLACEHOLDER.length()).getBytes(StandardCharsets.UTF_8));
-            byte[] bytes = rendered.toByteArray();
-            Files.write(outputFile, bytes);
-            PromptRecord record = new PromptRecord(role, FreezeRecord.sha256(templateBytes),
-                    FreezeRecord.sha256(Files.readAllBytes(outputFile)), outputFile.toAbsolutePath().normalize(),
-                    Files.size(outputFile));
-            Files.writeString(outputFile.resolveSibling(outputFile.getFileName() + ".record.json"),
-                    JSON.writeValueAsString(record) + "\n");
-            return record;
+            return rendered.toByteArray();
         } catch (InvalidPrompt exception) {
             throw exception;
         } catch (Exception exception) {

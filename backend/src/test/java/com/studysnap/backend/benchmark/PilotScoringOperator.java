@@ -192,9 +192,9 @@ final class PilotScoringOperator {
     private static final String SCORES_EXIST = "Scores already ingested";
     private static final String RAW_DIFFERS = "Raw output missing or differs from the log: seq ";
     private static final String REPARSE_DIFFERS = "Re-parse differs from the logged outcome: seq ";
-    private static final String SCORER_OUTPUT_REFUSED = "Scorer output refused: ";
-    private static final String LOADER_REFUSED = "Scores refused by the loader: ";
-    private static final String SAMPLE_REFUSED = "Rationale sample refused: ";
+    static final String SCORER_OUTPUT_REFUSED = "Scorer output refused: ";
+    static final String LOADER_REFUSED = "Scores refused by the loader: ";
+    static final String SAMPLE_REFUSED = "Rationale sample refused: ";
     private static final String NON_REGULAR = "Run directory holds a non-regular file: ";
     private static final String UNEXPECTED = "Pilot scoring failed unexpectedly";
 
@@ -530,7 +530,7 @@ final class PilotScoringOperator {
                     .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
         } catch (CharacterCodingException exception) { return null; }
     }
-    private static String replacementDecoded(byte[] bytes) throws CharacterCodingException {
+    static String replacementDecoded(byte[] bytes) throws CharacterCodingException {
         return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
                 .onUnmappableCharacter(CodingErrorAction.REPLACE).decode(ByteBuffer.wrap(bytes)).toString();
     }
@@ -551,8 +551,25 @@ final class PilotScoringOperator {
         try { mapping = EvidenceMapping.load(pinned.mapping()); }
         catch (RuntimeException exception) { throw new InvalidPilotScoring(MAPPING_UNLOADABLE, exception); }
 
+        IngestDerivation derived = deriveIngest(opened.run(), pinned.packets(), bars, mapping, scores);
+        IntegritySupport.create(opened.run().resolve(SAMPLE), derived.sampleBytes());
+        out.println("pilot scoring ingest PASS: " + derived.summary() + "; rationale sample " + derived.sampleCount() + " rows");
+    }
+
+    record IngestDerivation(byte[] sampleBytes, String summary, int sampleCount,
+                            Map<String, Integer> strayByRole) {}
+    @FunctionalInterface interface IngestScoresReady { void inspect(Path scores) throws IOException; }
+
+    /** Re-parse the logged outputs, write blind score files, load them and select the same sample as ingest. */
+    static IngestDerivation deriveIngest(Path run, Path packets, PilotBars bars, EvidenceMapping mapping, Path scores)
+            throws IOException {
+        return deriveIngest(run, packets, bars, mapping, scores, ignored -> {});
+    }
+    static IngestDerivation deriveIngest(Path run, Path packets, PilotBars bars, EvidenceMapping mapping, Path scores,
+                                         IngestScoresReady scoresReady) throws IOException {
         Map<String, List<PilotOutputParser.AttemptResult>> attempts = Map.of(P, new ArrayList<>(), S, new ArrayList<>());
-        List<String> lines = Files.readAllLines(opened.log(), StandardCharsets.UTF_8);
+        Map<String, Integer> strayByRole = new HashMap<>(Map.of(P, 0, S, 0));
+        List<String> lines = Files.readAllLines(run.resolve(LOG), StandardCharsets.UTF_8);
         for (int seq = 1; seq < lines.size(); seq++) {
             JsonNode line = IntegritySupport.JSON.readTree(lines.get(seq));
             String attempt = line.path(F_ATTEMPT_KIND).asText();
@@ -563,12 +580,15 @@ final class PilotScoringOperator {
             if (!member(ROLES, role)) throw new InvalidPilotScoring(BAD_ROLE);
             String packetId = line.path(F_PACKET_ID).asText();
             if (!PACKET_IDS.contains(packetId)) throw new InvalidPilotScoring(UNKNOWN_PACKET + packetId);
-            byte[] bytes = storedOutput(opened.run(), line.path(F_OUTPUT_SHA256), seq);
-            PilotOutputParser.ParseResult result = parseStrict(strictUtf8(bytes), pinned.packet(packetId), role);
+            byte[] bytes = storedOutput(run, line.path(F_OUTPUT_SHA256), seq);
+            PilotOutputParser.ParseResult result = parseStrict(strictUtf8(bytes), packets.resolve(packetId + JSONL), role);
             if (!status(result).equals(logged)) throw new InvalidPilotScoring(REPARSE_DIFFERS + seq);
             // An undecodable output has no parse result; it is WHOLE_OUTPUT_UNPARSEABLE and would add no line.
-            if (result != null) attempts.get(role).add(new PilotOutputParser.AttemptResult(
-                    PilotOutputParser.AttemptKind.valueOf(attempt), result));
+            if (result != null) {
+                strayByRole.merge(role, result.stray().size() + result.duplicateIds().size(), Integer::sum);
+                attempts.get(role).add(new PilotOutputParser.AttemptResult(
+                        PilotOutputParser.AttemptKind.valueOf(attempt), result));
+            }
         }
 
         Files.createDirectory(scores);
@@ -582,9 +602,10 @@ final class PilotScoringOperator {
             throw new InvalidPilotScoring(SCORER_OUTPUT_REFUSED + exception.getMessage(), exception);
         }
         Files.write(hFile, new byte[0], StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        scoresReady.inspect(scores);
         Map<String, ClassAScoreFilesV2.ItemScores> loaded;
         try {
-            loaded = ClassAScoreFilesV2.loadBlind(ClassAPacketIndex.loadPilot(pinned.packets()), pFile, sFile, hFile,
+            loaded = ClassAScoreFilesV2.loadBlind(ClassAPacketIndex.loadPilot(packets), pFile, sFile, hFile,
                     mapping);
         } catch (ClassAScoreFilesV2.InvalidScoreFiles | ClassAPacketIndex.InvalidPacket exception) {
             throw new InvalidPilotScoring(LOADER_REFUSED + exception.getMessage(), exception);
@@ -622,8 +643,8 @@ final class PilotScoringOperator {
             node.set(F_ROW, slot(loaded.get(selected.itemId()), selected.scorerRole()).row());
             body.append(IntegritySupport.JSON.writeValueAsString(node)).append(NEWLINE);
         }
-        IntegritySupport.create(opened.run().resolve(SAMPLE), body.toString().getBytes(StandardCharsets.UTF_8));
-        out.println("pilot scoring ingest PASS: " + summary + "; rationale sample " + sample.size() + " rows");
+        return new IngestDerivation(body.toString().getBytes(StandardCharsets.UTF_8), summary.toString(),
+                sample.size(), Map.copyOf(strayByRole));
     }
 
     /** The stored raw output a log line names, read once and checked against the logged digest. */
@@ -683,7 +704,7 @@ final class PilotScoringOperator {
     }
 
     /** PROMPT, OUTPUT (strict UTF-8 raw output or a replaced copy), RAW_UNDECODABLE (never leak-scanned), else OTHER. */
-    private static String artifactClass(Path run, Path file, byte[] bytes) {
+    static String artifactClass(Path run, Path file, byte[] bytes) {
         Path parent = file.getParent();
         String name = file.getFileName().toString();
         if (parent.equals(run.resolve(PROMPTS)) && name.endsWith(PROMPT_SUFFIX)) return CLASS_PROMPT;

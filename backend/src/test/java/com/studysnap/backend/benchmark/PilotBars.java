@@ -110,6 +110,8 @@ final class PilotBars {
         cleanQualityFailReference = bounded(bars, L_CLEANQUALITYFAILREFERENCE, 0, cleanTotal);
         ratedRationales = positive(bars, L_RATEDRATIONALES);
         minAdequateRationales = bounded(bars, L_MINADEQUATERATIONALES, 0, ratedRationales);
+        if (ratedRationales > minNoncriticalFlaggedCount)
+            throw new InvalidPilotBars("ratedRationales exceeds minNoncriticalFlaggedCount");
         JsonNode seed = bars.path(L_RATIONALESAMPLESEED);
         if (!seed.isIntegralNumber() || !seed.canConvertToLong()) throw new InvalidPilotBars("Invalid rationaleSampleSeed");
         rationaleSampleSeed = seed.longValue();
@@ -123,7 +125,9 @@ final class PilotBars {
         for (String role : Set.of(L_P, L_S)) {
             JsonNode node = limitsNode.path(role);
             fields(node, LIMIT_FIELDS);
-            parsedLimits.put(role, new Limits(text(node, L_MODEL), positive(node, L_MAXINVOCATIONS),
+            String model = text(node, L_MODEL);
+            if (model.length() < 8) throw new InvalidPilotBars("Scorer model id shorter than 8 characters");
+            parsedLimits.put(role, new Limits(model, positive(node, L_MAXINVOCATIONS),
                     bounded(node, L_MAXRETRIESPERPACKET, 0, Integer.MAX_VALUE),
                     bounded(node, L_ISOLATIONDRYRUNS, 0, Integer.MAX_VALUE),
                     text(node, L_ISOLATIONDRYRUNPACKETID), positiveLong(node, L_TOKENSTOP)));
