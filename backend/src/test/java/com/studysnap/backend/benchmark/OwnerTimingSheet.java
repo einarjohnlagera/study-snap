@@ -87,7 +87,13 @@ final class OwnerTimingSheet {
     }
     static Summary summarize(OwnerTimingSheet sheet, PilotKey key, PilotBars bars) {
         if (sheet == null || key == null || bars == null) throw new InvalidTimingSheet("Sheet, key and bars required");
-        Map<String, Integer> sizes = key.packetSizes();
+        Set<String> ids = new HashSet<>();
+        key.rows().forEach(row -> ids.add(row.id()));
+        return summarize(sheet, key.packetSizes(), ids, bars);
+    }
+    static Summary summarize(OwnerTimingSheet sheet, Map<String, Integer> sizes, Set<String> ids, PilotBars bars) {
+        if (sheet == null || sizes == null || ids == null || bars == null)
+            throw new InvalidTimingSheet("Sheet, key and bars required");
         Set<Integer> expectedSizes = Set.copyOf(bars.ownerFullReviewSizes);
         Set<Integer> seenSizes = new HashSet<>();
         Set<String> seenPackets = new HashSet<>();
@@ -118,8 +124,6 @@ final class OwnerTimingSheet {
             flaggedQuestions += review.flaggedQuestions();
             flaggedMinutes += review.minutes();
         }
-        Set<String> ids = new HashSet<>();
-        key.rows().forEach(row -> ids.add(row.id()));
         Set<String> ratingKeys = new HashSet<>();
         Map<String, Integer> counts = new HashMap<>(Map.of(L_P, 0, L_S, 0));
         for (RationaleRating rating : sheet.rationaleRatings) {

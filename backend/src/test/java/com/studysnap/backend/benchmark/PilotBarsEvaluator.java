@@ -87,6 +87,16 @@ final class PilotBarsEvaluator {
                     && families.packets().get(row.packetId()).authorFamily() != scorerFamily).count();
             if (crossCount == 0) throw new PilotBars.InvalidPilotBars("Empty cross-family critical set: " + role);
         }
+        BigInteger[] fraction = exactCrossFamilyFraction(bars);
+        final BigInteger num = fraction[0], den = fraction[1];
+        return evaluateCore(key, scores, mapping, bars, leakHits, ratings,
+                (role, row) -> families.packets().get(row.packetId()).authorFamily()
+                        != families.scorers().get(role).family(),
+                (recall, count) -> count > 0 && BigInteger.valueOf(recall).multiply(den)
+                        .compareTo(num.multiply(BigInteger.valueOf(count))) >= 0);
+    }
+
+    static BigInteger[] exactCrossFamilyFraction(PilotBars bars) {
         BigDecimal exact = BigDecimal.valueOf(bars.minCrossFamilyRecallFraction).stripTrailingZeros();
         BigInteger numerator = exact.unscaledValue();
         BigInteger denominator = BigInteger.TEN.pow(Math.max(0, exact.scale()));
@@ -95,12 +105,7 @@ final class PilotBarsEvaluator {
         numerator = numerator.divide(gcd); denominator = denominator.divide(gcd);
         if (denominator.compareTo(BigInteger.valueOf(100)) > 0)
             throw new PilotBars.InvalidPilotBars("Cross-family fraction denominator exceeds 100");
-        final BigInteger num = numerator, den = denominator;
-        return evaluateCore(key, scores, mapping, bars, leakHits, ratings,
-                (role, row) -> families.packets().get(row.packetId()).authorFamily()
-                        != families.scorers().get(role).family(),
-                (recall, count) -> count > 0 && BigInteger.valueOf(recall).multiply(den)
-                        .compareTo(num.multiply(BigInteger.valueOf(count))) >= 0);
+        return new BigInteger[]{numerator, denominator};
     }
 
     private interface CrossClause { boolean passes(int recall, int count); }

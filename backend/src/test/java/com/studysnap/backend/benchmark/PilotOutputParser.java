@@ -99,6 +99,13 @@ final class PilotOutputParser {
     }
     static void writeScorerFile(Path file, List<AttemptResult> results) {
         if (file == null || results == null) throw new InvalidPilotOutput("File and results required");
+        try {
+            Files.write(file, scorerFileBytes(results), StandardOpenOption.CREATE_NEW);
+        } catch (InvalidPilotOutput exception) { throw exception; }
+        catch (Exception exception) { throw new InvalidPilotOutput("Cannot write scorer file", exception); }
+    }
+    static byte[] scorerFileBytes(List<AttemptResult> results) {
+        if (results == null) throw new InvalidPilotOutput("Results required");
         List<String> lines = new ArrayList<>();
         try {
             for (AttemptResult attempt : results) {
@@ -108,10 +115,10 @@ final class PilotOutputParser {
                 if (attempt.result().status() == Status.PARSED)
                     lines.addAll(attempt.result().acceptedLines());
             }
-            Files.writeString(file, lines.isEmpty() ? "" : String.join(L_NEWLINE, lines) + L_NEWLINE,
-                    StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
+            return (lines.isEmpty() ? "" : String.join(L_NEWLINE, lines) + L_NEWLINE)
+                    .getBytes(StandardCharsets.UTF_8);
         } catch (InvalidPilotOutput exception) { throw exception; }
-        catch (Exception exception) { throw new InvalidPilotOutput("Cannot write scorer file", exception); }
+        catch (Exception exception) { throw new InvalidPilotOutput("Cannot derive scorer file", exception); }
     }
     private static ParseResult unparseable(String message) {
         return new ParseResult(Status.WHOLE_OUTPUT_UNPARSEABLE, List.of(), List.of(), List.of(), message, List.of());
