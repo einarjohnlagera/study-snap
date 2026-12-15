@@ -3,6 +3,24 @@
 Artifacts for designing and rebuilding **Review Sets** — the board-exam curricula (CE, ALE, LET,
 CPALE, PNLE) that the curator builds and publishes.
 
+> **⚠️ CURATION RULE (L3, interim; owner rulings 2026-12-15).** For a published Subject Plan or
+> Official Review Set with adopters, **prohibited:** deleting, unpublishing or detaching it;
+> delete-and-recreate; splitting or merging Subjects; moving a note between published Subjects
+> (including the Builder's drag between Subjects); rebuilds that strand source identities; and
+> deleting a shared source note (the note page's Delete) without a separately reviewed safety
+> procedure. **Allowed** through the publication workflow: adding notes or Subjects; non-structural
+> edits (a note's content or metadata); renaming a Subject while keeping its identity; reordering
+> where the update behaviour is understood; and removing a note's **placement** ("Remove from
+> Subject"). **Removing a placement is not deleting the note:** adopters keep their copies, Study
+> Packs, sessions and ConceptHealth, and they see the note reported as retired. The removal is live
+> at once. Removing a placement while the note stays in another Subject of the same set needs a
+> separate safety review first, because adopters see it as a move. An exceptional retirement needs
+> the owner's separate authorization. Before any reshape, confirm with a read-only count whether the
+> set has adopters. *Evidence:* 74 of 136 learner copies across ALE, LET and CPALE point to deleted
+> subjects; the owner confirmed delete-and-recreate curation as the cause. **Remove or rewrite this
+> rule once the app blocks the deletion.** A workbook "rebuild" (`review-set-workbook-spec.md`)
+> regenerates the planning file, never the live set.
+
 | File | Role |
 |---|---|
 | `review-set-workbook-spec.md` | how a strategist's proposal becomes a working workbook; the sheet contract; the layout rules and why they are not cosmetic |

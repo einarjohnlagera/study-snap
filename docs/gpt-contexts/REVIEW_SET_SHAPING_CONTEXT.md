@@ -7,6 +7,24 @@
 **Paste with `GPT_CONTEXT.md` when the task is designing or rebuilding a Review Set** (a board-exam
 curriculum such as the CE, ALE, LET, CPALE or PNLE review). Not needed for other work.
 
+> **⚠️ CURATION RULE (L3, interim; owner rulings 2026-12-15). Read before proposing any change to a
+> published set.** For a published Subject Plan or Official Review Set with adopters, never propose:
+> deleting, unpublishing or detaching it; delete-and-recreate; splitting or merging Subjects; moving a
+> note from one published Subject to another; or deleting a shared source note. "Rebuilding a Review
+> Set" in this module means reshaping it in place by these rules, never tearing it down. **Allowed:**
+> adding notes or Subjects; non-structural edits such as a note's content or metadata; renaming a
+> Subject while keeping its identity; reordering where the update behaviour is understood; and
+> removing a note's **placement** from a Subject, provided adopters' copies stay intact. **Removing a
+> placement is not deleting the note:** learners who adopted the set keep their copy and their
+> history. **Putting an existing note under a different published Subject is a move.** Emit no
+> such row. If a note seems to belong elsewhere, or a subject seems to need splitting, merging or
+> replacing, **do not propose it as a change**; record it as an intended change for the owner. Do the
+> same for removing a note that would stay in another Subject of the same set (this needs a separate
+> safety review). An exceptional retirement needs the owner's separate authorization. *Evidence:*
+> 74 of 136 learner copies across ALE, LET and CPALE point to deleted subjects; the owner confirmed
+> delete-and-recreate curation as the cause. **Remove or rewrite this rule once the app blocks the
+> deletion.**
+
 ---
 
 ## What a Review Set is, structurally
@@ -37,7 +55,10 @@ Four rules that constrain any proposal:
    anyone seeing a half-finished subject** — which is what makes a large one safe to do
    incrementally. **⚠️ Hiding covers ADDITIONS ONLY: a note you REMOVE, or a section you rename or
    reorder, changes what people see immediately.** Sequence accordingly — add first, and leave
-   removals and renames until close to when you publish.
+   removals and renames until close to when you publish. **⚠️ This sequencing advice never licenses
+   removing, splitting, merging or re-creating a published Subject Plan that has adopters, or moving
+   a note between its Subjects. It covers removing a single note's placement only within the
+   curation rule (L3) at the top of this module.**
    **⚠️ The Publish control is NOT in the Builder**, which is where you will actually be adding
    notes; it lives on the Review Set's root page, so work can sit unpublished with nothing prompting
    you.
