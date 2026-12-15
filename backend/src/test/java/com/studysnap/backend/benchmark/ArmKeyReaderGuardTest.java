@@ -86,7 +86,8 @@ class ArmKeyReaderGuardTest {
     private static final Set<String> KNOWN_OPERATOR_TESTS = Set.of("QualityEvaluationTest.java",
             "QualityGateG5Test.java", "StageRunnerFreezeEntryTest.java", "ArmSealOperatorTest.java");
     private static final Set<String> NEW_OPERATOR_TESTS = Set.of("FrbRunOperatorTest.java",
-            "PilotEvaluationOperatorTest.java");
+            "PilotEvaluationOperatorTest.java", "PilotReviewSheetOperatorTest.java",
+            "PilotRatingsListConverterTest.java");
     /** ENG-45b: test files scanned even though they are not llm.benchmark operator entry points. */
     private static final Set<String> ALWAYS_SCANNED_TESTS = Set.of("PilotFixtureOperatorTest.java");
     private static final String PILOT_EVALUATION_RETIRE = "Retain while PilotEvaluationOperatorTest is the pilot keyed driver";
@@ -369,6 +370,72 @@ class ArmKeyReaderGuardTest {
                 if (stripComments(Files.readString(file)).contains(reference))
                     fail("Method reference to the pilot key loader: " + file.getFileName());
         }
+    }
+
+    /** ENG-49: the pilot review renderer and its owner entry point; key-free, so the volume can stay unmounted. */
+    private static final String PILOT_REVIEW = "PilotReviewSheetOperator";
+
+    @Test void thePilotReviewSheetOperatorIsKeyFreeAndItsEntryPointIsScanned() throws IOException {
+        Path dir = directory();
+        Path operator = dir.resolve(PILOT_REVIEW + ".java");
+        if (!Files.isRegularFile(operator)) fail("Missing pilot review operator: " + operator);
+        String source = stripComments(Files.readString(operator));
+        Map<String, Integer> found = scan(source);
+        if (!found.isEmpty()) fail("Pilot review operator has reader: " + found);
+        for (String read : READ_FAMILY) {
+            int at = source.indexOf(read);
+            while (at >= 0) {
+                int end = source.indexOf(';', at);
+                String argument = source.substring(at + read.length(), end < 0 ? source.length() : end);
+                if (argument.toLowerCase(java.util.Locale.ROOT).contains("key"))
+                    fail("Pilot review operator reads a key-named path: " + read + argument);
+                at = source.indexOf(read, at + read.length());
+            }
+        }
+        // Needles split so that this method never counts itself in the ratchet above.
+        for (String forbidden : List.of("Pilot" + "Key", "PilotFamilies." + "load(", "PilotLeakCheck." + "scan(",
+                "PilotBarsEvaluator.", "ClassAScoreFilesV2." + "load(", "ArmKeyAccess." + "open(", "OwnerTimingSheet.",
+                "PilotEvaluationOperator"))
+            if (source.contains(forbidden)) fail("Pilot review operator calls reader: " + forbidden);
+        String entry = Files.readString(dir.resolve(PILOT_REVIEW + "Test.java"));
+        if (!operatorEntryPoint(entry)) fail("Pilot review entry point escaped arm-key scan");
+        Map<String, Integer> entryFound = scan(entry);
+        if (!entryFound.isEmpty()) fail("Pilot review entry point has reader: " + entryFound);
+        if (Files.readString(dir.resolve(PILOT_REVIEW + "LogicTest.java")).contains("llm.benchmark"))
+            fail("Pilot review logic test must not be an operator entry point");
+    }
+
+    /** ENG-49c: the ratings-list converter and its owner entry point; it reads only the list and the template. */
+    private static final String PILOT_RATINGS = "PilotRatingsListConverter";
+
+    @Test void thePilotRatingsListConverterIsKeyFreeAndItsEntryPointIsScanned() throws IOException {
+        Path dir = directory();
+        Path converter = dir.resolve(PILOT_RATINGS + ".java");
+        if (!Files.isRegularFile(converter)) fail("Missing pilot ratings converter: " + converter);
+        String source = stripComments(Files.readString(converter));
+        Map<String, Integer> found = scan(source);
+        if (!found.isEmpty()) fail("Pilot ratings converter has reader: " + found);
+        for (String read : READ_FAMILY) {
+            int at = source.indexOf(read);
+            while (at >= 0) {
+                int end = source.indexOf(';', at);
+                String argument = source.substring(at + read.length(), end < 0 ? source.length() : end);
+                if (argument.toLowerCase(java.util.Locale.ROOT).contains("key"))
+                    fail("Pilot ratings converter reads a key-named path: " + read + argument);
+                at = source.indexOf(read, at + read.length());
+            }
+        }
+        // Needles split so that this method never counts itself in the ratchet above.
+        for (String forbidden : List.of("Pilot" + "Key", "PilotFamilies." + "load(", "PilotLeakCheck." + "scan(",
+                "PilotBarsEvaluator.", "ClassAScoreFilesV2." + "load(", "ArmKeyAccess." + "open(",
+                "PilotEvaluationOperator", "PilotScoringOperator"))
+            if (source.contains(forbidden)) fail("Pilot ratings converter calls reader: " + forbidden);
+        String entry = Files.readString(dir.resolve(PILOT_RATINGS + "Test.java"));
+        if (!operatorEntryPoint(entry)) fail("Pilot ratings entry point escaped arm-key scan");
+        Map<String, Integer> entryFound = scan(entry);
+        if (!entryFound.isEmpty()) fail("Pilot ratings entry point has reader: " + entryFound);
+        if (Files.readString(dir.resolve(PILOT_RATINGS + "LogicTest.java")).contains("llm.benchmark"))
+            fail("Pilot ratings logic test must not be an operator entry point");
     }
 
     @Test void noPackageFileReferencesTheKeyGateAsAMethodReference() throws IOException {
