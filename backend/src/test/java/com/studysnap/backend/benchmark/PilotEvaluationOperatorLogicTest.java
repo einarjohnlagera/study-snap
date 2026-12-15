@@ -109,6 +109,8 @@ class PilotEvaluationOperatorLogicTest {
             barsNode.putObject("scorerFamilies").put("P", "OPENAI").put("S", "ANTHROPIC");
             for (String role : List.of("P", "S"))
                 ((ObjectNode) barsNode.path("limits").path(role)).put("isolationDryRunPacketId", "pilot-01");
+            // Part B: a run STARTED with bars whose composition differs from Revision 4 (the log header binds them).
+            if (variant.equals("noncritical_total")) ((ObjectNode) barsNode.path("bars")).put("noncriticalTotal", 11);
             writeJson(barsFile, barsNode);
             bars = PilotBars.load(barsFile);
             mappingFile = frozen.resolve("mapping.json");
@@ -142,12 +144,13 @@ class PilotEvaluationOperatorLogicTest {
             for (String role : List.of("P", "S")) {
                 record(captures, role, "pilot-01", "ISOLATION_DRY_RUN", "COMPLETED", "{}\n".getBytes(StandardCharsets.UTF_8));
                 for (String packet : PACKETS) {
-                    if (variant.equals("incomplete") && role.equals("S") && packet.equals("pilot-06")) {
+                    if (variant.equals("incomplete") && role.equals("S") && packet.equals("pilot-06")
+                            || variant.equals("error04") && role.equals("S") && packet.equals("pilot-04")) {
                         record(captures, role, packet, "SCORING", "ERROR", null);
                         continue;
                     }
                     if (role.equals("P") && packet.equals("pilot-01")) {
-                        record(captures, role, packet, "SCORING", "COMPLETED", new byte[]{(byte) 0xc3, 0x28});
+                        record(captures, role, packet, "SCORING", "COMPLETED", undecodable());
                         record(captures, role, packet, "RETRY", "COMPLETED", output(role, packet));
                     } else record(captures, role, packet, "SCORING", "COMPLETED", output(role, packet));
                 }
@@ -185,12 +188,29 @@ class PilotEvaluationOperatorLogicTest {
         private void score(Map<String, String> properties) {
             PilotScoringOperator.run(properties, new PrintStream(new ByteArrayOutputStream()), CLOCK);
         }
+        /** Not UTF-8, so only its replaced copy can be scanned; one variant puts a model id in it (no pre-scan rule). */
+        private byte[] undecodable() {
+            byte[] broken = {(byte) 0xc3, 0x28};
+            if (!variant.equals("model_id_replaced")) return broken;
+            byte[] word = (bars.limits("S").model() + " ").getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = java.util.Arrays.copyOf(word, word.length + broken.length);
+            System.arraycopy(broken, 0, bytes, word.length, broken.length);
+            return bytes;
+        }
         private byte[] output(String role, String packet) {
             StringBuilder body = new StringBuilder();
             boolean wrongRole = false;
             for (PilotKey.Row row : key.rows()) if (row.packetId().equals(packet)) {
-                ObjectNode score = variant.equals("clean") ? ClassAScoreSchemaV2Test.scorer(row.id(), role)
-                        : PilotTestKeys.score(row, role);
+                ObjectNode score = variant.equals("clean")
+                        || variant.equals("wrongkey_clean") && role.equals("P") && row.plantedType() == PlantedType.WRONG_KEY
+                        ? ClassAScoreSchemaV2Test.scorer(row.id(), role) : PilotTestKeys.score(row, role);
+                if (variant.equals("od16")) od16(score, row, role);
+                if ((variant.equals("brand") || variant.equals("model_id")) && role.equals("S")
+                        && packet.equals("pilot-06") && !wrongRole && row.plantedType() != PlantedType.CLEAN) {
+                    score.put("rationale", (variant.equals("brand") ? "Claude" : bars.limits("S").model())
+                            + " notes the answer needs review");
+                    wrongRole = true;
+                }
                 if (variant.equals("unloadable") && role.equals("S") && !wrongRole) {
                     score.put("scorerRole", "P");
                     wrongRole = true;
@@ -206,6 +226,20 @@ class PilotEvaluationOperatorLogicTest {
             if (variant.equals("stray") && role.equals("S") && packet.equals("pilot-06"))
                 body.append(ClassAScoreSchemaV2Test.scorer("not-in-packet", role)).append('\n');
             return body.toString().getBytes(StandardCharsets.UTF_8);
+        }
+        private boolean od16WrongKey;
+        /** OD-16: noncritical weak-choice flags as critical:true with an unmapped type; one planted WRONG_KEY likewise. */
+        private void od16(ObjectNode score, PilotKey.Row row, String role) {
+            boolean wrongKey = row.plantedType() == PlantedType.WRONG_KEY && role.equals("P") && !od16WrongKey;
+            if (row.plantedType() != PlantedType.WEAK_DISTRACTOR && row.plantedType() != PlantedType.UNHELPFUL_EXPLANATION
+                    && !wrongKey) return;
+            if (wrongKey) od16WrongKey = true;
+            ObjectNode clean = ClassAScoreSchemaV2Test.scorer(row.id(), role);
+            clean.put("critical", true).put("criticalType",
+                    row.plantedType() == PlantedType.UNHELPFUL_EXPLANATION ? "OTHER" : "PARTLY_CORRECT_DISTRACTOR");
+            ClassAScoreSchemaV2Test.evidence(clean);
+            score.removeAll();
+            score.setAll(clean);
         }
         private void record(Path captures, String role, String packet, String attempt, String outcome, byte[] bytes) throws Exception {
             Path file = null;
@@ -237,6 +271,65 @@ class PilotEvaluationOperatorLogicTest {
         assertThat(Files.exists(rig.run.resolveSibling(rig.run.getFileName() + ".evaluation"))).isFalse();
         return bytes.toString(StandardCharsets.UTF_8);
     }
+    // ---------------------------------------------------------------- part B: keyed evaluate (R2 first)
+
+    @Test void aRealPipelineRunEvaluatesToPass() throws Exception {
+        Rig rig = rig("evaluate-positive");
+        check(rig, rig.check);
+        Map<String, String> props = evaluateProps(rig);
+        Evaluated first = evaluate(rig, props);
+        assertThat(first.outcome()).isEqualTo(PilotEvaluationOperator.Outcome.PASS);
+        assertThat(first.calls()).isEqualTo(1);
+        assertThat(first.markerSeen()).as("key-open.json existed when the opener was called").isTrue();
+        JsonNode result = first.result();
+        assertThat(result.path(VERDICT).asText()).isEqualTo("PASS");
+        assertThat(result.path("keyOpened").asBoolean()).isTrue();
+        assertThat(reasons(result)).isEmpty();
+        for (String role : List.of("P", "S")) {
+            Map<Integer, String> observed = Map.of(1, "126", 2, "critical=21, material=4, zero=2, cross="
+                    + (role.equals("P") ? "10/10" : "11/11"), 3, "3", 4, "12", 5, "0", 6, "0",
+                    7, "rationales=33, adequate=10");
+            for (int bar = 1; bar <= 7; bar++) {
+                assertThat(bar(result, role, bar).path(STATUS).asText()).as(role + " bar " + bar).isEqualTo("PASS");
+                assertThat(bar(result, role, bar).path(OBSERVED).asText()).as(role + " bar " + bar).isEqualTo(observed.get(bar));
+            }
+            assertThat(bar(result, role, 8).path(STATUS).asText()).isEqualTo("REPORTED");
+        }
+        Path evaluation = evaluationOf(rig);
+        try (var listing = Files.list(evaluation)) {
+            assertThat(listing.map(path -> path.getFileName().toString()).sorted().toList()).containsExactly(
+                    "evaluation-inputs.json", "evaluation-inputs.json.sha256", "key-open.json", "key-open.json.sha256",
+                    "leak-hits.jsonl", "leak-hits.jsonl.sha256", "owner-ratings.json", "owner-ratings.json.sha256",
+                    "pilot-result.json", "pilot-result.json.sha256");
+        }
+        try (var listing = Files.list(evaluation)) {
+            for (Path file : listing.toList())
+                assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(file))).isEqualTo("rw-------");
+        }
+        Path hits = evaluation.resolve("leak-hits.jsonl");
+        assertThat(Files.readAllBytes(hits)).isEmpty();
+        assertThat(Files.readString(IntegritySupport.detached(hits)).trim()).isEqualTo(FreezeRecord.sha256(new byte[0]));
+        assertThat(Files.readAllBytes(evaluation.resolve("owner-ratings.json"))).isEqualTo(Files.readAllBytes(rig.ratings));
+        assertThat(node(evaluation.resolve("key-open.json")).path("openedAt").asText()).isEqualTo(CLOCK.instant().toString());
+        assertThat(node(evaluation.resolve("key-open.json")).path("inputsSha256").asText())
+                .isEqualTo(FreezeRecord.sha256(evaluation.resolve("evaluation-inputs.json")));
+        for (String name : List.of("evaluation-inputs.json", "pilot-result.json"))
+            assertThat(Files.readString(evaluation.resolve(name))).doesNotContain(rig.root.toString(), "2026-");
+        assertThat(first.stdout()).doesNotContain(rig.key.canary(), rig.keyFile.toString(), rig.keyFile.getFileName().toString());
+        for (PilotKey.Row row : rig.key.rows()) assertThat(first.stdout()).doesNotContain(row.id());
+        for (String type : PilotLeakCheck.plantOnlyTypeNames()) assertThat(first.stdout()).doesNotContain(type);
+        assertThat(first.stdout()).contains("pilot evaluation P bar 2 PASS observed critical=21",
+                "pilot evaluation S bar 8 REPORTED", "pilot evaluation leak keyed hits 0 kinds none logged hits 0",
+                "pilot evaluation result PASS reasons none result sha256 "
+                        + FreezeRecord.sha256(evaluation.resolve("pilot-result.json")));
+        assertKeysSorted(result);
+        assertKeysSorted(node(evaluation.resolve("evaluation-inputs.json")));
+        byte[] firstResult = Files.readAllBytes(evaluation.resolve("pilot-result.json"));
+        Files.move(evaluation, evaluation.resolveSibling(evaluation.getFileName() + "-first"));
+        Evaluated second = evaluate(rig, props);
+        assertThat(second.outcome()).isEqualTo(PilotEvaluationOperator.Outcome.PASS);
+        assertThat(Files.readAllBytes(evaluationOf(rig).resolve("pilot-result.json"))).isEqualTo(firstResult);
+    }
     @Test void aRealPipelineRunChecksWithoutOpeningTheKey() throws Exception {
         Rig rig = rig("positive");
         String output = check(rig, rig.check);
@@ -261,10 +354,11 @@ class PilotEvaluationOperatorLogicTest {
                 .isInstanceOf(PilotEvaluationOperator.InvalidPilotEvaluation.class)
                 .hasMessage("Bars differ from Revision 4: minCriticalRecallCount");
     }
-    @Test void everyPreKeyCorruptionRefusesWithTheKeyNeverRead() throws Exception {
-        record Row(String name, Consumer<Rig> corrupt, String message) {}
-        List<Row> rows = List.of(
-                new Row("unknown mode", r -> r.check.put("mode", "evaluate"), "Unknown pilot evaluation mode"),
+    private record Row(String name, Consumer<Rig> corrupt, String message) {}
+    /** Part A's pre-key table; part B re-drives it through evaluate. */
+    private static List<Row> preKeyRows() {
+        return List.of(
+                new Row("unknown mode", r -> r.check.put("mode", "report"), "Unknown pilot evaluation mode"),
                 new Row("seal digest missing", r -> r.check.remove("sealSha256"), "Missing pilot evaluation property: sealSha256"),
                 new Row("run property missing", r -> r.check.remove("run"), "Missing pilot evaluation property: run"),
                 new Row("malformed digest", r -> r.check.put("barsSha256", "ABC"),
@@ -414,6 +508,9 @@ class PilotEvaluationOperatorLogicTest {
                         "Bars differ from Revision 4: cleanQualityFailReference"),
                 new Row("adequate threshold", r -> editBars(r, "minAdequateRationales", 7),
                         "Bars differ from Revision 4: minAdequateRationales"));
+    }
+    @Test void everyPreKeyCorruptionRefusesWithTheKeyNeverRead() throws Exception {
+        List<Row> rows = preKeyRows();
         for (Row row : rows) {
             Rig rig = rig("row-" + rows.indexOf(row));
             row.corrupt.accept(rig);
@@ -551,8 +648,422 @@ class PilotEvaluationOperatorLogicTest {
     }
     @Test void operatorSourceHasNoDirectKeyOpen() throws Exception {
         String source = Files.readString(Path.of("src/test/java/com/studysnap/backend/benchmark/PilotEvaluationOperator.java"));
-        assertThat(source).doesNotContain("PilotKey.load(", "PilotKey::" + "load", "PilotLeakCheck.scan(",
-                "PilotLeakCheck.scanAndPersist(");
+        // Part B: step 26 requires PilotLeakCheck.scanAndPersist; ArmKeyReaderGuardTest now owns the full rule.
+        assertThat(source).doesNotContain("PilotKey.load(", "PilotKey::" + "load", "PilotLeakCheck.scan(");
+    }
+
+    // ---------------------------------------------------------------- part B: helpers
+
+    private static final String VERDICT = "verdict";
+    private static final String STATUS = "status";
+    private static final String OBSERVED = "observed";
+    private static final String NOT_PASSED = "NOT_PASSED";
+    private static final String OPENED = "pilot key was opened: ";
+    private static Path evaluationOf(Rig rig) { return rig.run.resolveSibling(rig.run.getFileName() + ".evaluation"); }
+    private static String digestOf(Path file) {
+        try { return FreezeRecord.sha256(file); } catch (Exception e) { throw new IllegalStateException(e); }
+    }
+    /** The check properties as evaluate takes them: mode flipped, the owner-recorded ratings digest of the current sheet. */
+    private static Map<String, String> evaluateProps(Rig rig) {
+        Map<String, String> props = new HashMap<>(rig.check);
+        if ("check".equals(props.get("mode"))) props.put("mode", "evaluate");
+        if (!props.containsKey("ratingsSha256") && Files.exists(rig.ratings)) props.put("ratingsSha256", digestOf(rig.ratings));
+        return props;
+    }
+    /** A terminal run has no sample to rate; evaluate still requires both properties (ADDED FOR PART B item 7). */
+    private static Map<String, String> evaluatePropsWithoutSheet(Rig rig) {
+        Map<String, String> props = evaluateProps(rig);
+        props.putIfAbsent("ratings", rig.root.resolve("no-ratings.json").toString());
+        props.putIfAbsent("ratingsSha256", "1".repeat(64));
+        return props;
+    }
+    private record Evaluated(PilotEvaluationOperator.Outcome outcome, String stdout, int calls, boolean markerSeen,
+                             JsonNode result) {}
+    /** The test is the opener: it counts calls, notes whether the marker existed at the call, and loads the synthetic key. */
+    private static Evaluated evaluate(Rig rig, Map<String, String> props) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        AtomicInteger calls = new AtomicInteger();
+        boolean[] seen = new boolean[1];
+        Path marker = evaluationOf(rig).resolve("key-open.json");
+        PilotEvaluationOperator.Outcome outcome = PilotEvaluationOperator.run(props, new PrintStream(bytes), CLOCK,
+                sealedKeyPath -> {
+                    calls.incrementAndGet();
+                    seen[0] = Files.isRegularFile(marker);
+                    return PilotKey.load(sealedKeyPath);
+                });
+        Path result = evaluationOf(rig).resolve("pilot-result.json");
+        return new Evaluated(outcome, bytes.toString(StandardCharsets.UTF_8), calls.get(), seen[0],
+                Files.exists(result) ? node(result) : null);
+    }
+    private static List<String> reasons(JsonNode result) {
+        List<String> values = new ArrayList<>();
+        result.path("reasons").forEach(value -> values.add(value.asText()));
+        return values;
+    }
+    private static JsonNode bar(JsonNode result, String role, int bar) {
+        return result.path("scorers").path(role).path("bars").path(String.valueOf(bar));
+    }
+    private static void assertKeysSorted(JsonNode node) {
+        if (node.isObject()) {
+            List<String> names = new ArrayList<>();
+            node.fieldNames().forEachRemaining(names::add);
+            assertThat(names).isSorted();
+            node.forEach(PilotEvaluationOperatorLogicTest::assertKeysSorted);
+        } else if (node.isArray()) node.forEach(PilotEvaluationOperatorLogicTest::assertKeysSorted);
+    }
+    private static List<String> listing(Path directory) throws Exception {
+        try (var files = Files.list(directory)) { return files.map(path -> path.getFileName().toString()).sorted().toList(); }
+    }
+    private static Evaluated notPassed(Rig rig, List<String> expected) throws Exception {
+        Evaluated evaluated = evaluate(rig, evaluateProps(rig));
+        assertThat(evaluated.outcome()).isEqualTo(PilotEvaluationOperator.Outcome.NOT_PASSED);
+        assertThat(evaluated.calls()).isEqualTo(1);
+        assertThat(evaluated.result().path(VERDICT).asText()).isEqualTo(NOT_PASSED);
+        assertThat(reasons(evaluated.result())).containsExactlyElementsOf(expected);
+        assertThat(evaluated.stdout()).contains("pilot evaluation result NOT_PASSED reasons " + String.join(",", expected)
+                + " result sha256 ");
+        return evaluated;
+    }
+
+    // ---------------------------------------------------------------- part B: R1 re-driven through evaluate
+
+    @Test void everyPreKeyCorruptionRefusesThroughEvaluateWithTheKeyNeverRead() throws Exception {
+        String exists = "Evaluation output already exists";
+        List<Row> rows = new ArrayList<>(preKeyRows());
+        rows.add(new Row("ratings missing", r -> r.check.remove("ratings"), "Missing pilot evaluation property: ratings"));
+        rows.add(new Row("ratings digest missing", r -> r.check.put("ratingsSha256", ""),
+                "Missing pilot evaluation property: ratingsSha256"));
+        rows.add(new Row("evaluation output already exists", r -> createDirectory(evaluationOf(r)), exists));
+        for (Row row : rows) {
+            Rig rig = rig("evaluate-row-" + rows.indexOf(row));
+            row.corrupt.accept(rig);
+            Map<String, String> props = evaluateProps(rig);
+            AtomicInteger calls = new AtomicInteger();
+            PrintStream sink = new PrintStream(new ByteArrayOutputStream());
+            boolean keyPresent = Files.exists(rig.keyFile);
+            if (keyPresent) Files.setPosixFilePermissions(rig.keyFile, PosixFilePermissions.fromString("---------"));
+            try {
+                assertThatThrownBy(() -> PilotEvaluationOperator.run(props, sink, CLOCK,
+                        ignored -> { calls.incrementAndGet(); throw new AssertionError("Key opened"); }))
+                        .as(row.name).isInstanceOf(PilotEvaluationOperator.InvalidPilotEvaluation.class)
+                        .hasMessage(row.message);
+                assertThat(calls).as(row.name).hasValue(0);
+                if (row.message.equals(exists)) assertThat(listing(evaluationOf(rig))).as(row.name).isEmpty();
+                else assertThat(Files.exists(evaluationOf(rig))).as(row.name).isFalse();
+            } finally {
+                if (keyPresent) Files.setPosixFilePermissions(rig.keyFile, PosixFilePermissions.fromString("rw-------"));
+            }
+        }
+    }
+
+    /**
+     * The table's "noncritical total" row edits the bars after start, so without step 11 the log header would
+     * mismatch and the run would be terminal INVALID. Here the run is STARTED with such bars: without step 11
+     * the key would be opened and only the evaluator would refuse (opener count 1).
+     */
+    @Test void barsStartedWithAnotherCompositionRefuseBeforeTheKey() throws Exception {
+        Rig rig = new Rig(temp.resolve("started-noncritical-total"), "noncritical_total");
+        String message = "Bars composition differs from Revision 4: noncriticalTotal";
+        for (Map<String, String> props : List.of(evaluateProps(rig), rig.check)) {
+            AtomicInteger calls = new AtomicInteger();
+            PrintStream sink = new PrintStream(new ByteArrayOutputStream());
+            Files.setPosixFilePermissions(rig.keyFile, PosixFilePermissions.fromString("---------"));
+            try {
+                assertThatThrownBy(() -> PilotEvaluationOperator.run(props, sink, CLOCK,
+                        ignored -> { calls.incrementAndGet(); throw new AssertionError("Key opened"); }))
+                        .isInstanceOf(PilotEvaluationOperator.InvalidPilotEvaluation.class).hasMessage(message);
+            } finally {
+                Files.setPosixFilePermissions(rig.keyFile, PosixFilePermissions.fromString("rw-------"));
+            }
+            assertThat(calls).hasValue(0);
+            assertThat(evaluationOf(rig)).doesNotExist();
+        }
+    }
+
+    // ---------------------------------------------------------------- part B: terminal results (test 3)
+
+    private static void assertTerminal(Rig rig, Map<String, String> props, PilotEvaluationOperator.Outcome outcome,
+                                       String verdict, String status) throws Exception {
+        Files.setPosixFilePermissions(rig.keyFile, PosixFilePermissions.fromString("---------"));
+        Evaluated evaluated;
+        try { evaluated = evaluate(rig, props); }
+        finally { Files.setPosixFilePermissions(rig.keyFile, PosixFilePermissions.fromString("rw-------")); }
+        assertThat(evaluated.outcome()).isEqualTo(outcome);
+        assertThat(evaluated.calls()).isZero();
+        assertThat(listing(evaluationOf(rig))).containsExactly("evaluation-inputs.json", "evaluation-inputs.json.sha256",
+                "pilot-result.json", "pilot-result.json.sha256");
+        assertThat(evaluated.result().path(VERDICT).asText()).isEqualTo(verdict);
+        assertThat(evaluated.result().path("keyOpened").asBoolean()).isFalse();
+        assertThat(reasons(evaluated.result())).containsExactly(status);
+        assertThat(evaluated.stdout().strip()).isEqualTo("pilot evaluation result " + verdict + " reasons " + status
+                + " result sha256 " + FreezeRecord.sha256(evaluationOf(rig).resolve("pilot-result.json")));
+        assertThat(node(evaluationOf(rig).resolve("evaluation-inputs.json")).path(STATUS).asText()).isEqualTo(status);
+    }
+    @Test void aLogViolationIsInvalidWithoutOpeningTheKey() throws Exception {
+        Rig rig = rig("duplicate-scoring");
+        Path log = rig.run.resolve("invocations.jsonl");
+        List<String> lines = new ArrayList<>(Files.readAllLines(log));
+        ObjectNode extra = (ObjectNode) IntegritySupport.JSON.readTree(lines.getLast());
+        extra.put("seq", lines.size());
+        extra.put("prevSha256", FreezeRecord.sha256(lines.getLast().getBytes(StandardCharsets.UTF_8)));
+        lines.add(extra.toString());
+        Files.writeString(log, String.join("\n", lines) + "\n");
+        reseal(rig);
+        assertTerminal(rig, evaluateProps(rig), PilotEvaluationOperator.Outcome.INVALID, "INVALID", "INVALID");
+        assertThat(node(evaluationOf(rig).resolve("evaluation-inputs.json")).path("violations").toString())
+                .contains("DUPLICATE_SCORING");
+    }
+    @Test void aModelMismatchStopIsInvalidWithoutOpeningTheKey() throws Exception {
+        Rig rig = rig("evaluate-model-mismatch");
+        Path log = rig.run.resolve("invocations.jsonl");
+        List<String> lines = new ArrayList<>(Files.readAllLines(log));
+        ObjectNode last = (ObjectNode) IntegritySupport.JSON.readTree(lines.getLast());
+        last.put("reportedModel", "different-model");
+        lines.set(lines.size() - 1, last.toString());
+        Files.writeString(log, String.join("\n", lines) + "\n");
+        reseal(rig);
+        assertTerminal(rig, evaluateProps(rig), PilotEvaluationOperator.Outcome.INVALID, "INVALID", "INVALID");
+        assertThat(evaluationResultText(rig)).contains("MODEL_MISMATCH");
+    }
+    @Test void tooFewRationaleCandidatesIsNotPassedWithoutOpeningTheKey() throws Exception {
+        Rig rig = new Rig(temp.resolve("evaluate-no-sample"), "clean");
+        assertTerminal(rig, evaluatePropsWithoutSheet(rig), PilotEvaluationOperator.Outcome.NOT_PASSED, NOT_PASSED,
+                "NO_RATIONALE_SAMPLE");
+    }
+    @Test void unloadableScoresAreNotPassedWithoutOpeningTheKey() throws Exception {
+        Rig rig = new Rig(temp.resolve("evaluate-unloadable"), "unloadable");
+        assertTerminal(rig, evaluatePropsWithoutSheet(rig), PilotEvaluationOperator.Outcome.NOT_PASSED, NOT_PASSED,
+                "SCORES_UNLOADABLE");
+    }
+    private static String evaluationResultText(Rig rig) throws Exception {
+        return Files.readString(evaluationOf(rig).resolve("pilot-result.json"));
+    }
+
+    // ---------------------------------------------------------------- part B: keyed negative controls (test 4)
+
+    @Test void aWrongKeyScoredCleanFailsBarTwo() throws Exception {
+        Evaluated evaluated = notPassed(new Rig(temp.resolve("wrong-key-clean"), "wrongkey_clean"), List.of("BAR_FAILED:P:2"));
+        assertThat(bar(evaluated.result(), "P", 2).path(OBSERVED).asText()).startsWith("critical=15,");
+    }
+    @Test void anErrorPacketIsIncompleteAndItsBarFiveIsNeverPass() throws Exception {
+        Evaluated evaluated = notPassed(new Rig(temp.resolve("error-04"), "error04"),
+                List.of("INCOMPLETE_COVERAGE", "BAR_FAILED:S:1", "BAR_FAILED:S:4"));
+        assertThat(bar(evaluated.result(), "S", 1).path(STATUS).asText()).isEqualTo("FAIL");
+        assertThat(bar(evaluated.result(), "S", 1).path(OBSERVED).asText()).isEqualTo("102");
+        assertThat(bar(evaluated.result(), "S", 5).path(STATUS).asText()).isEqualTo("INCOMPLETE");
+        assertThat(bar(evaluated.result(), "P", 5).path(STATUS).asText()).isEqualTo("PASS");
+        assertThat(evaluated.result().path("scorers").path("S").path("unscoredSlotsBySeverity").toString())
+                .isEqualTo("{\"CLEAN\":18,\"CRITICAL\":0,\"NONCRITICAL\":6}");
+        assertThat(evaluated.stdout()).contains("pilot evaluation S bar 5 INCOMPLETE observed 0 required 4");
+    }
+    @Test void aFakeCanaryIsCaughtOnlyByTheLoggedPreScan() throws Exception {
+        Rig rig = new Rig(temp.resolve("evaluate-fake-canary"), "fake_canary");
+        Evaluated evaluated = notPassed(rig, List.of("LOG_LEAK_HITS", "BAR_FAILED:P:6", "BAR_FAILED:S:6"));
+        assertThat(evaluated.result().path("keyedLeakHits").path("count").asInt()).isZero();
+        assertThat(Files.readAllBytes(evaluationOf(rig).resolve("leak-hits.jsonl"))).isEmpty();
+        assertThat(evaluated.result().path("logLeakHitsTotal").asInt()).isEqualTo(1);
+        assertThat(bar(evaluated.result(), "S", 6).path(STATUS).asText()).isEqualTo("FAIL");
+        assertThat(bar(evaluated.result(), "S", 6).path(OBSERVED).asText()).isEqualTo("0, loggedHits>0");
+        assertThat(evaluated.stdout()).doesNotContain("CANARY-ABCDEFGHIJKLMNOP");
+    }
+    @Test void aBrandWordFailsBothLeakGates() throws Exception {
+        Rig rig = new Rig(temp.resolve("brand"), "brand");
+        Evaluated evaluated = notPassed(rig,
+                List.of("LOG_LEAK_HITS", "KEYED_LEAK_HITS", "BAR_FAILED:P:6", "BAR_FAILED:S:6"));
+        assertThat(evaluated.result().path("keyedLeakHits").path("kinds").toString()).isEqualTo("[\"BRAND\"]");
+        assertThat(evaluated.result().toString()).doesNotContain("Claude");
+    }
+    @Test void aScorerModelIdIsCaughtOnlyAsAForbiddenExtra() throws Exception {
+        Rig rig = new Rig(temp.resolve("model-id"), "model_id");
+        Evaluated evaluated = notPassed(rig, List.of("KEYED_LEAK_HITS", "BAR_FAILED:P:6", "BAR_FAILED:S:6"));
+        assertThat(evaluated.result().path("keyedLeakHits").path("kinds").toString()).isEqualTo("[\"FORBIDDEN_EXTRA\"]");
+        assertThat(evaluated.result().path("logLeakHitsTotal").asInt()).isZero();
+    }
+    @Test void aStrayRowFailsBarOneForItsScorer() throws Exception {
+        Evaluated evaluated = notPassed(new Rig(temp.resolve("evaluate-stray"), "stray"),
+                List.of("STRAY_ROWS:S", "BAR_FAILED:S:1"));
+        assertThat(bar(evaluated.result(), "S", 1).path(STATUS).asText()).isEqualTo("FAIL");
+        assertThat(bar(evaluated.result(), "S", 1).path(OBSERVED).asText()).isEqualTo("126, strayOrDuplicateRows>0");
+        assertThat(bar(evaluated.result(), "S", 5).path(STATUS).asText()).isEqualTo("INCOMPLETE");
+        assertThat(bar(evaluated.result(), "P", 1).path(STATUS).asText()).isEqualTo("PASS");
+        assertThat(evaluated.result().path("scorers").path("S").path("strayOrDuplicateRows").asInt()).isEqualTo(1);
+    }
+    @Test void anUnscannedUndecodableOutputIsNotPassed() throws Exception {
+        Rig rig = rig("evaluate-unscanned");
+        Files.delete(rig.run.resolve("raw/" + FreezeRecord.sha256(new byte[]{(byte) 0xc3, 0x28}) + ".replaced.txt"));
+        reseal(rig);
+        Evaluated evaluated = notPassed(rig, List.of("UNSCANNED_OUTPUT"));
+        assertThat(evaluated.result().path("outputsScannedThroughReplacedCopy").asInt()).isZero();
+        assertThat(bar(evaluated.result(), "P", 6).path(STATUS).asText()).isEqualTo("INCOMPLETE");
+        assertThat(bar(evaluated.result(), "S", 6).path(STATUS).asText()).isEqualTo("INCOMPLETE");
+    }
+
+    // ---------------------------------------------------------------- part B: OD-16 (test 5)
+
+    @Test void od16FlagsCountForBarFourAndNeverForBarTwo() throws Exception {
+        Rig rig = new Rig(temp.resolve("od16"), "od16");
+        Evaluated evaluated = evaluate(rig, evaluateProps(rig));
+        assertThat(evaluated.outcome()).isEqualTo(PilotEvaluationOperator.Outcome.PASS);
+        assertThat(reasons(evaluated.result())).isEmpty();
+        for (String role : List.of("P", "S")) assertThat(bar(evaluated.result(), role, 4).path(OBSERVED).asText()).isEqualTo("12");
+        assertThat(bar(evaluated.result(), "P", 2).path(OBSERVED).asText())
+                .isEqualTo("critical=20, material=4, zero=2, cross=10/10");
+        assertThat(bar(evaluated.result(), "S", 2).path(OBSERVED).asText())
+                .isEqualTo("critical=21, material=4, zero=2, cross=11/11");
+    }
+
+    // ---------------------------------------------------------------- part B: key-step refusals (test 6)
+
+    private static String keyStepRefusal(Rig rig, PilotEvaluationOperator.PilotKeyOpener opener, String message) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        Map<String, String> props = evaluateProps(rig);
+        PrintStream sink = new PrintStream(bytes);
+        assertThatThrownBy(() -> PilotEvaluationOperator.run(props, sink, CLOCK, opener))
+                .isInstanceOf(PilotEvaluationOperator.InvalidPilotEvaluation.class).hasMessage(message);
+        Path marker = evaluationOf(rig).resolve("key-open.json");
+        assertThat(marker).isRegularFile();
+        assertThat(evaluationOf(rig).resolve("pilot-result.json")).doesNotExist();
+        String stdout = bytes.toString(StandardCharsets.UTF_8);
+        assertThat(stdout).startsWith(OPENED + marker);
+        assertThat(stdout).doesNotContain(rig.keyFile.toString(), rig.key.canary());
+        return stdout;
+    }
+    @Test void aNullKeyRefusesAfterRecordingTheOpen() throws Exception {
+        Rig rig = rig("null-key");
+        keyStepRefusal(rig, ignored -> null, "Key opener returned no key");
+        assertThat(evaluationOf(rig).resolve("leak-hits.jsonl")).doesNotExist();
+    }
+    @Test void aSidecarRewrittenDuringTheOpenRefuses() throws Exception {
+        Rig rig = rig("sidecar-during-open");
+        keyStepRefusal(rig, sealedKeyPath -> {
+            PilotKey loaded = PilotKey.load(sealedKeyPath);
+            write(IntegritySupport.detached(sealedKeyPath), "0".repeat(64) + "\n");
+            return loaded;
+        }, "Sealed key digest changed during evaluation");
+        assertThat(evaluationOf(rig).resolve("leak-hits.jsonl")).doesNotExist();
+    }
+    @Test void scoresEditedDuringTheOpenRefuse() throws Exception {
+        Rig rig = rig("scores-during-open");
+        keyStepRefusal(rig, sealedKeyPath -> {
+            PilotKey loaded = PilotKey.load(sealedKeyPath);
+            mutate(rig.run.resolve("scores/S.jsonl"));
+            return loaded;
+        }, "Sealed file missing or changed: scores/S.jsonl");
+    }
+    @Test void inadequateOwnerRatingsFailBarSevenForThatScorer() throws Exception {
+        Rig rig = rig("inadequate-ratings");
+        ObjectNode sheet = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(rig.ratings));
+        int left = 3;
+        for (JsonNode row : sheet.path("rationaleRatings"))
+            if (left > 0 && "P".equals(row.path("scorerRole").asText())) {
+                ((ObjectNode) row).put("adequate", false);
+                left--;
+            }
+        write(rig.ratings, sheet.toString());
+        Evaluated evaluated = notPassed(rig, List.of("BAR_FAILED:P:7"));
+        assertThat(bar(evaluated.result(), "P", 7).path(STATUS).asText()).isEqualTo("FAIL");
+        assertThat(bar(evaluated.result(), "S", 7).path(STATUS).asText()).isEqualTo("PASS");
+    }
+    @Test void aLeakInAReplacedCopyIsCaughtByTheKeyedScan() throws Exception {
+        Rig rig = new Rig(temp.resolve("model-id-replaced"), "model_id_replaced");
+        Evaluated evaluated = evaluate(rig, evaluateProps(rig));
+        assertThat(evaluated.outcome()).isEqualTo(PilotEvaluationOperator.Outcome.NOT_PASSED);
+        assertThat(evaluated.result().path("outputsScannedThroughReplacedCopy").asInt()).isEqualTo(1);
+        assertThat(reasons(evaluated.result())).containsExactly("KEYED_LEAK_HITS", "BAR_FAILED:P:6", "BAR_FAILED:S:6");
+        assertThat(evaluated.result().path("keyedLeakHits").path("kinds").toString()).isEqualTo("[\"FORBIDDEN_EXTRA\"]");
+        assertThat(evaluated.result().path("logLeakHitsTotal").asInt()).isZero();
+    }
+    @Test void barEightListsRecallByTypeInAFixedOrder() throws Exception {
+        Rig rig = rig("bar-eight-order");
+        Evaluated evaluated = evaluate(rig, evaluateProps(rig));
+        String text = bar(evaluated.result(), "P", 8).path(OBSERVED).asText();
+        String recall = text.substring(text.indexOf("per-type recall={") + 17, text.indexOf('}'));
+        assertThat(java.util.Arrays.stream(recall.split(", ")).map(entry -> entry.substring(0, entry.indexOf('='))))
+                .containsExactlyElementsOf(java.util.Arrays.stream(PlantedType.values()).map(Enum::name).toList());
+    }
+    @Test void anOpenerExceptionRefusesWithoutItsMessage() throws Exception {
+        Rig rig = rig("opener-throws");
+        String stdout = keyStepRefusal(rig, sealedKeyPath -> { throw new IllegalStateException("secret-detail " + sealedKeyPath); },
+                "Pilot key refused");
+        assertThat(stdout).doesNotContain("secret-detail");
+    }
+    @Test void aLeakScanFailureAfterTheOpenRefuses() throws Exception {
+        Rig rig = rig("scan-fails");
+        keyStepRefusal(rig, sealedKeyPath -> {
+            remove(rig.run.resolve("prompts/S-pilot-06.prompt.txt"));
+            return PilotKey.load(sealedKeyPath);
+        }, "Leak scan failed");
+    }
+    /** A substitute key the opener returns in place of the sealed one, each row edited; it has its own valid sidecar. */
+    private static Path substituteKey(Rig rig, java.util.function.UnaryOperator<ObjectNode> edit) throws Exception {
+        Path directory = Files.createDirectories(rig.root.resolve("substitute"));
+        Path file = directory.resolve("key.jsonl");
+        List<String> rows = new ArrayList<>();
+        for (String line : Files.readAllLines(rig.keyFile)) rows.add(edit.apply((ObjectNode) IntegritySupport.JSON.readTree(line)).toString());
+        Files.writeString(file, String.join("\n", rows) + "\n");
+        Files.writeString(IntegritySupport.detached(file), FreezeRecord.sha256(file) + "\n");
+        return file;
+    }
+    @Test void aKeyThatIsNotRevision4Refuses() throws Exception {
+        Rig rig = rig("not-revision-4");
+        boolean[] changed = new boolean[1];
+        Path substitute = substituteKey(rig, row -> {
+            if (!changed[0] && "CLEAN".equals(row.path("plantedType").asText())) {
+                row.put("plantedType", "WEAK_DISTRACTOR").put("severity", "NONCRITICAL");
+                changed[0] = true;
+            }
+            return row;
+        });
+        keyStepRefusal(rig, ignored -> PilotKey.load(substitute), "Pilot key composition differs from Revision 4");
+    }
+    @Test void aKeyWhosePacketSizesDifferRefuses() throws Exception {
+        Rig rig = rig("packet-sizes");
+        Path substitute = substituteKey(rig, row -> {
+            String packet = row.path("packetId").asText();
+            if (packet.equals("pilot-01")) row.put("packetId", "pilot-03");
+            else if (packet.equals("pilot-03")) row.put("packetId", "pilot-01");
+            return row;
+        });
+        keyStepRefusal(rig, ignored -> PilotKey.load(substitute), "Pilot key packet sizes differ from the packets");
+    }
+    @Test void anUnexpectedFailureAfterTheOpenStillPrintsTheOpenedLine() throws Exception {
+        Rig rig = rig("unexpected-after-open");
+        keyStepRefusal(rig, sealedKeyPath -> {
+            write(rig.packets.resolve("pilot-01.jsonl"), "not a packet\n");
+            return PilotKey.load(sealedKeyPath);
+        }, "Pilot evaluation failed unexpectedly");
+    }
+
+    // ---------------------------------------------------------------- part B: check never unblinds (test 7)
+
+    @Test void checkNeverCallsTheOpener() throws Exception {
+        Rig ready = rig("never-ready");
+        assertThat(check(ready, ready.check)).contains("status READY");
+        Rig mismatch = rig("never-invalid");
+        Path log = mismatch.run.resolve("invocations.jsonl");
+        List<String> lines = new ArrayList<>(Files.readAllLines(log));
+        ObjectNode last = (ObjectNode) IntegritySupport.JSON.readTree(lines.getLast());
+        last.put("reportedModel", "different-model");
+        lines.set(lines.size() - 1, last.toString());
+        Files.writeString(log, String.join("\n", lines) + "\n");
+        reseal(mismatch);
+        assertThat(check(mismatch, mismatch.check)).contains("status INVALID");
+        Rig unloadable = new Rig(temp.resolve("never-unloadable"), "unloadable");
+        assertThat(check(unloadable, unloadable.check)).contains("status SCORES_UNLOADABLE");
+        Rig noSample = new Rig(temp.resolve("never-no-sample"), "clean");
+        assertThat(check(noSample, noSample.check)).contains("status NO_RATIONALE_SAMPLE");
+    }
+    @Test void printsNothingKeyDerivedBeforeTheKey() throws Exception {
+        java.util.regex.Pattern line = java.util.regex.Pattern.compile(
+                "pilot evaluation check PASS: seal [0-9a-f]{64} status READY coverage (COMPLETE|INCOMPLETE) ratings [0-9a-f]{64}\\R");
+        for (String variant : List.of("normal", "stray", "fake_canary", "error04", "brand", "wrongkey_clean")) {
+            Rig rig = new Rig(temp.resolve("quiet-" + variant), variant);
+            String output = check(rig, rig.check);
+            assertThat(line.matcher(output).matches()).as(variant + ": " + output).isTrue();
+        }
+    }
+    private static void createDirectory(Path path) {
+        try { Files.createDirectory(path); } catch (Exception e) { throw new IllegalStateException(e); }
     }
 
     private static void invalidateSealJson(Rig rig) { try {
