@@ -54,7 +54,7 @@ class PilotEvaluationOperatorLogicTest {
         Files.writeString(path, node.toString());
         Files.writeString(IntegritySupport.detached(path), FreezeRecord.sha256(path));
     }
-    private static final class Rig {
+    static final class Rig {
         final Path root, run, barsFile, mappingFile, report, packets, keyFile, templateP, templateS, ratings;
         final PilotBars bars;
         final PilotKey key;
