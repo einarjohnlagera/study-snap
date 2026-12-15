@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.function.BiPredicate;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -199,7 +200,8 @@ final class PilotBarsEvaluator {
                 typeRecall.put(type, (double) typeHits.getOrDefault(type, 0) / typeCounts.get(type));
             reports.put(role, new ScorerReport(result, ownCount == 0 ? Double.NaN : (double) ownRecall / ownCount,
                     (double) borderline / key.rows().size(), (double) criticalFlags / key.rows().size(),
-                    Map.copyOf(typeRecall), cleanQuality, bars.cleanQualityFailReference,
+                    // Enum order, not Map.copyOf: bar 8 prints this map and the result file must not vary by JVM.
+                    Collections.unmodifiableMap(typeRecall), cleanQuality, bars.cleanQualityFailReference,
                     (double) cleanDisagreement / bars.cleanTotal, (double) cleanBorderline / bars.cleanTotal));
             // Bar 7 is finalized after the per-role seeded sample is selected.
             result.put(7, bar(nonClean == nonCleanWithRationale, nonCleanWithRationale, nonClean));

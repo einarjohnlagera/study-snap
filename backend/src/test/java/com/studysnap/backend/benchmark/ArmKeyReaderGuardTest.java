@@ -85,7 +85,11 @@ class ArmKeyReaderGuardTest {
             "ArmKeyReaderGuardTest.java", "The scanner's synthetic pattern strings are not an operator entry point");
     private static final Set<String> KNOWN_OPERATOR_TESTS = Set.of("QualityEvaluationTest.java",
             "QualityGateG5Test.java", "StageRunnerFreezeEntryTest.java", "ArmSealOperatorTest.java");
-    private static final Set<String> NEW_OPERATOR_TESTS = Set.of("FrbRunOperatorTest.java");
+    private static final Set<String> NEW_OPERATOR_TESTS = Set.of("FrbRunOperatorTest.java",
+            "PilotEvaluationOperatorTest.java");
+    /** ENG-45b: test files scanned even though they are not llm.benchmark operator entry points. */
+    private static final Set<String> ALWAYS_SCANNED_TESTS = Set.of("PilotFixtureOperatorTest.java");
+    private static final String PILOT_EVALUATION_RETIRE = "Retain while PilotEvaluationOperatorTest is the pilot keyed driver";
     private static final Map<String, Entry> ALLOWLIST = allowlist();
 
     private record Count(int value, String meaning) {}
@@ -123,6 +127,11 @@ class ArmKeyReaderGuardTest {
         rows.put("PilotKey.java", entry("LEGACY_UNTIL_FRB_FINAL", "Pilot key loader predates the gate", LEGACY_RETIRE,
                 Map.of("RAW_KEY_READ", key(2))));
         rows.put("PilotTestKeys.java", entry("TEST_FIXTURE", "Loads pilot key in fixture setup", FIXTURE_RETIRE,
+                Map.of("PILOT_KEY_LOAD", key(1))));
+        rows.put("PilotEvaluationOperatorTest.java", entry("KEYED_OPERATOR", PILOT_EVALUATION_RETIRE,
+                PILOT_EVALUATION_RETIRE, Map.of("PILOT_KEY_LOAD", key(1))));
+        rows.put("PilotFixtureOperatorTest.java", entry("KEYED_OPERATOR",
+                "Assembly operator loads the sealed key once for the composition and leak check", WRITER_RETIRE,
                 Map.of("PILOT_KEY_LOAD", key(1))));
         rows.put("QualityBlindExport.java", entry("V0176_EVALUATION_TOOLING", "Writes the v0.176 blind key", TOOL_RETIRE,
                 Map.of("BLIND_KEY_LITERAL", key(1))));
@@ -217,7 +226,7 @@ class ArmKeyReaderGuardTest {
                 fail("Operator entry point escaped arm-key scan: " + name);
             if (NEW_OPERATOR_TESTS.contains(name) && !operatorEntryPoint(source))
                 fail("Operator entry point escaped arm-key scan: " + name);
-            if (name.endsWith("Test.java") && !operatorEntryPoint(source)) continue;
+            if (name.endsWith("Test.java") && !operatorEntryPoint(source) && !ALWAYS_SCANNED_TESTS.contains(name)) continue;
             Map<String, Integer> counts = scan(source);
             if (!counts.isEmpty()) actual.put(name, counts);
         }
@@ -319,6 +328,47 @@ class ArmKeyReaderGuardTest {
         if (!entryFound.isEmpty()) fail("Pilot scoring entry point has reader: " + entryFound);
         if (Files.readString(dir.resolve(PILOT_SCORING + "LogicTest.java")).contains("llm.benchmark"))
             fail("Pilot scoring logic test must not be an operator entry point");
+    }
+
+    /** ENG-45b: the keyed pilot evaluation driver reaches the key only through its injected opener. */
+    private static final String PILOT_EVALUATION = "PilotEvaluationOperator";
+    private static final List<String> READ_FAMILY = List.of("Files.readAllBytes(", "Files.readAllLines(",
+            "Files.readString(", "Files.lines(", "Files.newInputStream(", "Files.newBufferedReader(",
+            "Files.newByteChannel(", "Files.copy(", "FreezeRecord.sha256(", "IntegritySupport.detachedHash(");
+
+    @Test void thePilotEvaluationOperatorReachesTheKeyOnlyThroughItsOpener() throws IOException {
+        Path dir = directory();
+        Path operator = dir.resolve(PILOT_EVALUATION + ".java");
+        if (!Files.isRegularFile(operator)) fail("Missing pilot evaluation operator: " + operator);
+        String source = stripComments(Files.readString(operator));
+        Map<String, Integer> found = scan(source);
+        if (!found.isEmpty()) fail("Pilot evaluation operator has reader: " + found);
+        // Needles split so that this method and the evaluator ratchet never count themselves.
+        for (String forbidden : List.of("PilotKey." + "load(", "PilotKey::" + "load", "assertClean(",
+                "PilotLeakCheck.scan(", "ArmKeyAccess.open(", "ClassAScoreFilesV2.load(",
+                "PilotBarsEvaluator." + "evaluate("))
+            if (source.contains(forbidden)) fail("Pilot evaluation operator calls reader: " + forbidden);
+        for (String read : READ_FAMILY) {
+            int at = source.indexOf(read);
+            while (at >= 0) {
+                int end = source.indexOf(';', at);
+                String argument = source.substring(at + read.length(), end < 0 ? source.length() : end);
+                if (argument.toLowerCase(java.util.Locale.ROOT).contains("key"))
+                    fail("Pilot evaluation operator reads a key-named path: " + read + argument);
+                at = source.indexOf(read, at + read.length());
+            }
+        }
+        String entry = Files.readString(dir.resolve(PILOT_EVALUATION + "Test.java"));
+        if (!operatorEntryPoint(entry)) fail("Pilot evaluation entry point escaped arm-key scan");
+        assertThat(scan(entry)).isEqualTo(Map.of("PILOT_KEY_LOAD", 1));
+        if (Files.readString(dir.resolve(PILOT_EVALUATION + "LogicTest.java")).contains("llm.benchmark"))
+            fail("Pilot evaluation logic test must not be an operator entry point");
+        String reference = "PilotKey::" + "load";
+        try (Stream<Path> files = Files.list(dir)) {
+            for (Path file : files.filter(path -> path.toString().endsWith(".java")).toList())
+                if (stripComments(Files.readString(file)).contains(reference))
+                    fail("Method reference to the pilot key loader: " + file.getFileName());
+        }
     }
 
     @Test void noPackageFileReferencesTheKeyGateAsAMethodReference() throws IOException {
