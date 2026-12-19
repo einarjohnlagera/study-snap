@@ -163,14 +163,21 @@ class ClassBReserveScopedExportTest {
             var packetFixture = IntegritySupport.JSON.readTree(line).path("fixture");
             assertThat(packetFixture.path("reserve").asBoolean()).isTrue();
             assertThat(packetFixture.path("workflow").asText()).isEqualTo(TIP);
+            assertThat(packetFixture.properties().stream().map(Map.Entry::getKey).toList())
+                    .containsExactly("workflow", "reserve", "incorrectQuestions");
         }
         assertThat(Files.exists(root.resolve("packets/COLLECTION_COMPANION.jsonl"))).isFalse();
         var sidecar = PlacementSidecar.load(PlacementSidecar.beside(root.resolve("key.jsonl")));
         assertThat(sidecar.exportId()).isEqualTo("CLASS_B_RESERVE:" + TIP);
         assertThat(sidecar.commitment()).isEqualTo(f.tipSecret().commitment());
         Path other = temp.resolve("collection-pass");
-        assertThat(ids(export(f, other, COLLECTION, decision(f, true, true), true)))
+        var collectionExport = export(f, other, COLLECTION, decision(f, true, true), true);
+        assertThat(ids(collectionExport))
                 .containsExactly(ScopedClassBReserveFixtures.COLLECTION_A);
+        var collectionFixture = IntegritySupport.JSON.readTree(Files.readString(
+                other.resolve("packets/COLLECTION_COMPANION.jsonl"))).path("fixture");
+        assertThat(collectionFixture.properties().stream().map(Map.Entry::getKey).toList())
+                .containsExactly("workflow", "reserve", "companionContext", "requestedSections");
     }
 
     @Test void decisionMustBePresentIntactAndDrawnForThisWorkflow() throws Exception {

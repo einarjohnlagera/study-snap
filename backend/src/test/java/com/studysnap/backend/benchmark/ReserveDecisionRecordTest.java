@@ -156,6 +156,42 @@ class ReserveDecisionRecordTest {
         assertThat(compute(validated(reverseScores, manifest), Set.of(TIP)).getFirst().reserveDrawn()).isTrue();
     }
 
+    @Test void projectedAndLegacyFixtureGiveIdenticalKeyFreeManifestAndTrigger() throws Exception {
+        ClassBBlindPacketExport.Export exported = export(2, 1, 17L);
+        Path projected = temp.resolve("packets");
+        Path legacy = Files.createDirectory(temp.resolve("legacy-packets"));
+        Path file = projected.resolve("STUDY_TIP.jsonl");
+        List<String> oldRows = new ArrayList<>();
+        for (String line : Files.readAllLines(file)) {
+            ObjectNode packet = (ObjectNode) IntegritySupport.JSON.readTree(line);
+            ObjectNode fixture = (ObjectNode) packet.path("fixture");
+            fixture.put("stratum", "synthetic");
+            fixture.put("sourceLevel", "COLLEGE");
+            oldRows.add(packet.toString());
+        }
+        Files.write(legacy.resolve("STUDY_TIP.jsonl"), oldRows);
+        Files.delete(temp.resolve("key.jsonl"));
+        assertThat(Files.exists(temp.resolve("key.jsonl"))).isFalse();
+        var projectedManifest = ReserveDecisionRecord.manifestFromPackets(projected);
+        var legacyManifest = ReserveDecisionRecord.manifestFromPackets(legacy);
+        assertThat(projectedManifest).isEqualTo(exported.manifest()).isEqualTo(legacyManifest);
+        assertThat(IntegritySupport.JSON.writeValueAsBytes(projectedManifest))
+                .containsExactly(IntegritySupport.JSON.writeValueAsBytes(legacyManifest));
+        PairMap.Pair first = PairMap.fromPackets(projected).pairs().stream()
+                .filter(pair -> projectedManifest.stream().anyMatch(item ->
+                        item.itemId().equals(pair.items().get("A").getFirst()) && !item.reserve()))
+                .findFirst().orElseThrow();
+        Set<String> critical = Set.of(first.items().get("A").getFirst());
+        Path scores = writeScores(rows(exported, critical, Set.of()));
+        ClassBScoreFiles.Validated validated = validated(scores, projectedManifest);
+        var current = ReserveDecisionRecord.compute(projected, validated, MAPPING, Set.of(TIP));
+        assertThat(current).isEqualTo(ReserveDecisionRecord.compute(legacy, validated, MAPPING, Set.of(TIP)));
+        assertThat(IntegritySupport.JSON.writeValueAsBytes(current)).containsExactly(
+                IntegritySupport.JSON.writeValueAsBytes(ReserveDecisionRecord.compute(
+                        legacy, validated, MAPPING, Set.of(TIP))));
+        assertThat(current.getFirst().reserveDrawn()).isTrue();
+    }
+
     @Test void missingHumanAndDisagreementAreUnresolvedWithoutAborting() throws Exception {
         ClassBBlindPacketExport.Export export = export(1, 0, 17L);
         List<ClassBScoreFiles.BlindItem> manifest = export.manifest();

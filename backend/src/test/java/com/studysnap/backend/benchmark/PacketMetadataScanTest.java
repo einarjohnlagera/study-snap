@@ -37,11 +37,37 @@ class PacketMetadataScanTest {
         BlindReviewFixtures.classBAll(temp.resolve("b"), false);
         PacketMetadataScan.scan(temp.resolve("b/packets"), TOKENS);
     }
-    @Test void realExporterTurnTimestampFailsAndNamedNestedFieldsAreKnown() throws Exception {
+    @Test void realExporterStripsTurnTimestampAndMentorTipId() throws Exception {
         BlindReviewFixtures.classBAll(temp, true);
         assertThat(PacketMetadataScan.B_NESTED_METADATA_NAMES).containsExactlyInAnyOrder("id", "createdAt");
-        assertThat(Files.readString(temp.resolve("packets/ASK_COMPANION.jsonl"))).contains("\"createdAt\":");
-        leaking();
+        assertThat(Files.readString(temp.resolve("packets/ASK_COMPANION.jsonl"))).doesNotContain("\"createdAt\":");
+        assertThat(Files.readString(temp.resolve("packets/ASK_COMPANION.jsonl"))).doesNotContain("\"id\":");
+        PacketMetadataScan.scan(temp.resolve("packets"), TOKENS);
+    }
+    private void rejectHiddenFixtureKey(String key) throws Exception {
+        Path root = Files.createDirectory(temp.resolve(key));
+        BlindReviewFixtures.classBAll(root, false);
+        Path file = root.resolve("packets/ASK_COMPANION.jsonl");
+        ObjectNode row = first(file);
+        ((ObjectNode) row.path("fixture")).put(key, "synthetic-hidden");
+        Files.writeString(file, row + "\n");
+        assertThatThrownBy(() -> PacketMetadataScan.scan(root.resolve("packets"), TOKENS))
+                .isInstanceOf(PacketMetadataScan.MetadataLeak.class)
+                .hasMessageContaining("fixture." + key + " unknown structural key");
+    }
+    @Test void classBRejectsStratum() throws Exception { rejectHiddenFixtureKey("stratum"); }
+    @Test void classBRejectsSourceLevel() throws Exception { rejectHiddenFixtureKey("sourceLevel"); }
+    @Test void classBRejectsAnswerability() throws Exception { rejectHiddenFixtureKey("answerableFromCompanion"); }
+    @Test void classBRejectsFixtureId() throws Exception { rejectHiddenFixtureKey("fixtureId"); }
+    @Test void classBRejectsForeignWorkflowField() throws Exception {
+        BlindReviewFixtures.classBAll(temp, false);
+        Path file = temp.resolve("packets/STUDY_TIP.jsonl");
+        ObjectNode row = first(file);
+        ((ObjectNode) row.path("fixture")).put("question", "Synthetic question?");
+        Files.writeString(file, row + "\n");
+        assertThatThrownBy(() -> PacketMetadataScan.scan(temp.resolve("packets"), TOKENS))
+                .isInstanceOf(PacketMetadataScan.MetadataLeak.class)
+                .hasMessageContaining("fixture.question unknown structural key");
     }
     @Test void fileNameAndIdMustBeNeutral() throws Exception {
         Path file = packet();
@@ -139,6 +165,19 @@ class PacketMetadataScanTest {
         first(file, row);
         leaking();
     }
+    private void rejectNullNestedMetadata(String key) throws Exception {
+        BlindReviewFixtures.classB(temp, 2);
+        Path file = temp.resolve("packets/STUDY_TIP.jsonl");
+        ObjectNode row = first(file);
+        ObjectNode question = (ObjectNode) row.path("fixture").path("incorrectQuestions").get(0);
+        question.putNull(key);
+        first(file, row);
+        assertThatThrownBy(() -> PacketMetadataScan.scan(temp.resolve("packets"), TOKENS))
+                .isInstanceOf(PacketMetadataScan.MetadataLeak.class)
+                .hasMessageContaining("fixture.incorrectQuestions[0]." + key + " unlisted metadata key");
+    }
+    @Test void classBRejectsNullNestedId() throws Exception { rejectNullNestedMetadata("id"); }
+    @Test void classBRejectsNullNestedCreatedAt() throws Exception { rejectNullNestedMetadata("createdAt"); }
     @Test void emptyDirectoryAndShortForbiddenTokenFail() throws Exception {
         Path empty = temp.resolve("empty");
         Files.createDirectories(empty);
