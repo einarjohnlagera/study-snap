@@ -5,9 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studysnap.backend.dto.QuickReviewIncorrectQuestionRequest;
 import com.studysnap.backend.entity.LearnerLevel;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -69,15 +72,30 @@ class PlacementLegacyBytesTest {
             outputs.add(new ClassBBlindPacketExport.Output(id, ClassBScoreAggregator.Arm.CANDIDATE,
                     "Synthetic answer two."));
         }
-        ClassBBlindPacketExport.export(fixtures, outputs, temp.resolve("b-packets"),
+        var exported = ClassBBlindPacketExport.export(fixtures, outputs, temp.resolve("b-packets"),
                 temp.resolve("b-key.jsonl"), 182L);
+        Map<String, ClassBCaseManifest.Case> byId = fixtures.stream()
+                .collect(Collectors.toMap(ClassBCaseManifest.Case::fixtureId, item -> item));
+        Map<String, String> caseByItem = exported.armKey().stream()
+                .collect(Collectors.toMap(ClassBScoreAggregator.Key::itemId, ClassBScoreAggregator.Key::caseId));
+        List<String> legacyLines = new ArrayList<>();
+        for (String line : Files.readAllLines(temp.resolve("b-packets/STUDY_TIP.jsonl"))) {
+            ObjectNode packet = (ObjectNode) JSON.readTree(line);
+            String blindId = packet.path("outputs").get(0).path("itemId").asText();
+            packet.set("fixture", ClassBBlindPacketExport.blindedFixture(byId.get(caseByItem.get(blindId))));
+            legacyLines.add(packet.toString());
+        }
+        Path legacy = temp.resolve("legacy-class-b.jsonl");
+        Files.writeString(legacy, String.join("\n", legacyLines) + "\n");
+        assertThat(FreezeRecord.sha256(legacy))
+                .isEqualTo("f4f9092d428b324f7291338a396810d1beea0e022cd2cfcfcaadb3d8a15b23d4");
         List<String> actual = new ArrayList<>();
         for (ClassBCaseManifest.Workflow workflow : ClassBCaseManifest.Workflow.values())
             actual.add(workflow.name() + ":" + FreezeRecord.sha256(temp.resolve("b-packets")
                     .resolve(workflow.name() + ".jsonl")));
         actual.add("key:" + FreezeRecord.sha256(temp.resolve("b-key.jsonl")));
         assertThat(actual).containsExactly(
-                "STUDY_TIP:f4f9092d428b324f7291338a396810d1beea0e022cd2cfcfcaadb3d8a15b23d4",
+                "STUDY_TIP:c8c968a9b549a020397983c58e8e200ed6c9c113721e4a158da774a99aaad596",
                 "COLLECTION_COMPANION:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 "ASK_COMPANION:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 "INTERVIEW_CRITIQUE:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

@@ -26,7 +26,7 @@ class ClassBExportSealedEntryTest {
     private static final String REASON = PlacementSidecar.MISSING_ARM_OUTPUT;
     private static final String CASE_TEN = "case-10";
     private static final String CASE_ELEVEN = "case-11";
-    private static final String PACKET_GOLDEN = "4adfcd65c6ed41211f4f1e29dc8d82a6385fb5b5fd8d755e0a54825feb2345db";
+    private static final String PACKET_GOLDEN = "d50d5acef167e97c420ea9ff6b5a0219a1ab7b46e753af4e0e74fe35b0c0c8a6";
     private static final String KEY_GOLDEN = "dd71117459ed0dd1329096a805dc882a1ce4103625bb546e1fa8fcb63715f4e5";
     private static final String SIDECAR_GOLDEN = "1cbc54ec87186c83ae1a049fe342c26b07a2bc4306b9d6223d59e9cd9db8ea68";
     @TempDir Path temp;
@@ -68,7 +68,7 @@ class ClassBExportSealedEntryTest {
                 new PlacementSidecar.Excluded(CASE_TEN, REASON));
     }
 
-    @Test void existingOverloadMatchesPreEditGoldenAndIgnoresStrayExclusions() throws Exception {
+    @Test void existingOverloadMatchesProjectedPacketGoldenAndIgnoresStrayExclusions() throws Exception {
         Path root = temp.resolve("golden");
         Input input = input();
         existing(root, input);

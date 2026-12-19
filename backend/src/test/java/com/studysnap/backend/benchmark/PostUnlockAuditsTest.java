@@ -204,6 +204,28 @@ class PostUnlockAuditsTest {
         assertThat(features.overall().get("outputChars").pairs()).isEqualTo(1);
         assertThat(features.reserveOverall().get("outputChars").pairs()).isEqualTo(1);
     }
+    @Test void classBProjectedFixtureMustMatchOpenedWorkflowAndReserve() throws Exception {
+        AuditFixture source = classBWithReserve(temp.resolve("source"));
+        assertThat(BlindAuditSupport.pairs(source.packets(), source.seal(), null, source.opened(), ALPHA))
+                .hasSize(2);
+        for (String field : List.of("workflow", "reserve")) {
+            Path root = Files.createDirectory(temp.resolve("bad-" + field));
+            Path packets = Files.createDirectory(root.resolve("packets"));
+            Files.copy(source.key(), root.resolve("arm-key.jsonl"));
+            Path packet = packets.resolve("STUDY_TIP.jsonl");
+            List<String> lines = Files.readAllLines(source.packets().resolve("STUDY_TIP.jsonl"));
+            ObjectNode first = (ObjectNode) IntegritySupport.JSON.readTree(lines.getFirst());
+            ObjectNode fixture = (ObjectNode) first.path("fixture");
+            if (field.equals("workflow")) fixture.put(field, "INTERVIEW_CRITIQUE");
+            else fixture.put(field, !fixture.path(field).asBoolean());
+            lines.set(0, first.toString());
+            Files.write(packet, lines);
+            Path seal = ArmKeyGateFixtures.seal(root, root.resolve("arm-key.jsonl"));
+            assertThatThrownBy(() -> BlindAuditSupport.pairs(packets, seal, null, source.opened(), ALPHA))
+                    .isExactlyInstanceOf(BlindAuditSupport.InvalidAudit.class)
+                    .hasMessageContaining("Class-B fixture and key differ");
+        }
+    }
     @Test void workflowMismatchMixedOutputAndWrongPairAreRefused() throws Exception {
         AuditFixture mismatch = malformedClassA(temp.resolve("mismatch"),
                 List.of("LUNA", "LUNA", "BASELINE_MINI", "BASELINE_MINI"), true);

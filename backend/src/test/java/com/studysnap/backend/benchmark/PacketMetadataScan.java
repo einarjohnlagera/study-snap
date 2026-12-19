@@ -47,11 +47,11 @@ final class PacketMetadataScan {
             "keyConcept", "acceptableAnswers", "acceptableAnswerGroups", "keyedAnswer");
     private static final Set<String> B_PACKET = Set.of(K_FIXTURE, K_OUTPUTS);
     private static final Set<String> B_OUTPUT = Set.of(K_ITEM_ID, K_PLACEMENT, "output");
-    private static final Set<String> B_FIXTURE = Set.of("workflow", "stratum", "reserve", "sourceLevel",
-            "incorrectQuestions", "requestedSections", "companionContext", "companion", "priorTurns",
-            K_QUESTION, "answerableFromCompanion", "interviewQuestion", "selectedChoiceIndex");
-    // Real class-B Case exporter across all four workflows: mentorTips.id and priorTurns.createdAt.
-    // A populated createdAt timestamp still fails the value check.
+    private static final Set<String> B_STUDY_TIP = Set.of("workflow", "reserve", "incorrectQuestions");
+    private static final Set<String> B_COLLECTION = Set.of("workflow", "reserve", "companionContext", "requestedSections");
+    private static final Set<String> B_ASK = Set.of("workflow", "reserve", "companion", "priorTurns", K_QUESTION);
+    private static final Set<String> B_INTERVIEW = Set.of("workflow", "reserve", "interviewQuestion",
+            "selectedChoiceIndex");
     static final Set<String> B_NESTED_METADATA_NAMES = Set.of(K_ID, "createdAt");
     private PacketMetadataScan() {}
 
@@ -113,8 +113,15 @@ final class PacketMetadataScan {
                     }
                     if (!a) {
                         JsonNode fixture = packet.path(K_FIXTURE);
-                        structural(fixture, B_FIXTURE, location + ".fixture", tokens, problems);
-                        nested(fixture, location + ".fixture", B_NESTED_METADATA_NAMES, tokens, problems, false);
+                        Set<String> allowed = switch (fixture.path("workflow").asText()) {
+                            case "STUDY_TIP" -> B_STUDY_TIP;
+                            case "COLLECTION_COMPANION" -> B_COLLECTION;
+                            case "ASK_COMPANION" -> B_ASK;
+                            case "INTERVIEW_CRITIQUE" -> B_INTERVIEW;
+                            default -> { problems.add(location + ".fixture unknown class-B workflow"); yield Set.of(); }
+                        };
+                        structural(fixture, allowed, location + ".fixture", tokens, problems);
+                        nested(fixture, location + ".fixture", Set.of(), tokens, problems, false);
                     }
                     for (BlindLeakRules.Hit hit : BlindLeakRules.scanPacketLine(lines.get(number)))
                         problems.add(location + " " + hit.jsonPath() + " " + hit.rule());

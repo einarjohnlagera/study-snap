@@ -1,6 +1,7 @@
 package com.studysnap.backend.benchmark;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -38,6 +39,9 @@ final class ClassBBlindPacketExport {
         }
         List<BlindLeakRules.ReportHit> hits() { return hits; }
         Path reportPathOrNull() { return reportPathOrNull; }
+    }
+    static final class InvalidScorerFixture extends InvalidPacket {
+        InvalidScorerFixture(String message) { super(message); }
     }
     record Output(String caseId, ClassBScoreAggregator.Arm arm, String text) {}
     record Export(List<ClassBScoreFiles.BlindItem> manifest, List<ClassBScoreAggregator.Key> armKey) {}
@@ -604,7 +608,7 @@ final class ClassBBlindPacketExport {
                         blindedOutputs.add(shown);
                     }
                     Map<String, Object> packet = new LinkedHashMap<>();
-                    packet.put("fixture", blindedFixture(fixture));
+                    packet.put("fixture", scorerFixture(fixture));
                     packet.put("outputs", blindedOutputs);
                     String packetLine = JSON.writeValueAsString(packet);
                     lines.add(packetLine);
@@ -714,6 +718,38 @@ final class ClassBBlindPacketExport {
         ObjectNode node = JSON.valueToTree(fixture);
         node.remove("fixtureId");
         return node;
+    }
+
+    static ObjectNode scorerFixture(ClassBCaseManifest.Case fixture) {
+        if (fixture == null || fixture.workflow() == null)
+            throw new InvalidScorerFixture("Class-B scorer fixture has no workflow allowlist");
+        ObjectNode source = JSON.valueToTree(fixture);
+        ObjectNode shown = JSON.createObjectNode();
+        shown.set("workflow", source.get("workflow"));
+        shown.set("reserve", source.get("reserve"));
+        List<String> fields = switch (fixture.workflow()) {
+            case STUDY_TIP -> List.of("incorrectQuestions");
+            case COLLECTION_COMPANION -> List.of("companionContext", "requestedSections");
+            case ASK_COMPANION -> List.of("companion", "priorTurns", "question");
+            case INTERVIEW_CRITIQUE -> List.of("interviewQuestion", "selectedChoiceIndex");
+        };
+        for (String field : fields) {
+            JsonNode value = source.get(field);
+            if (value == null || value.isNull())
+                throw new InvalidScorerFixture("Class-B scorer fixture missing " + field
+                        + " for " + fixture.workflow());
+            shown.set(field, value.deepCopy());
+        }
+        shown.elements().forEachRemaining(ClassBBlindPacketExport::stripScorerMetadata);
+        return shown;
+    }
+
+    private static void stripScorerMetadata(JsonNode node) {
+        if (node.isObject()) {
+            ObjectNode object = (ObjectNode) node;
+            object.remove(PacketMetadataScan.B_NESTED_METADATA_NAMES);
+            object.elements().forEachRemaining(ClassBBlindPacketExport::stripScorerMetadata);
+        } else if (node.isArray()) node.elements().forEachRemaining(ClassBBlindPacketExport::stripScorerMetadata);
     }
 
     private static void rollback(List<Path> created) {

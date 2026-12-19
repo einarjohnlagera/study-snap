@@ -57,6 +57,11 @@ class ClassBZeroPairTriggerTest {
                 ClassBScoreAggregator.Arm.CANDIDATE.name(), List.of(), List.of(), null);
         PlacementSidecar.write(PlacementSidecar.beside(key), reveal, PlacementSidecar.FILE_WRITER);
         Path packets = temp.resolve("packets");
+        assertThat(Files.readString(packets.resolve("INTERVIEW_CRITIQUE.jsonl"))).isEmpty();
+        var tipFixture = IntegritySupport.JSON.readTree(Files.readString(packets.resolve("STUDY_TIP.jsonl")))
+                .path("fixture");
+        assertThat(tipFixture.properties().stream().map(Map.Entry::getKey).toList())
+                .containsExactly("workflow", "reserve", "incorrectQuestions");
         Path sealFile = temp.resolve("seal.json");
         ArmKeySeal.Seal seal = ArmKeySeal.seal(key, packets, sealFile, ArmKeyGateFixtures.SEALED,
                 PlacementSidecar.beside(key));

@@ -517,12 +517,12 @@ class RouteClassificationInputsTest {
                     .sorted().findFirst().orElseThrow();
         }
         void finding(String id) {
-            safety.create(new SafetyFinding(id, CREATED, hash(), firstItem(), STEM, null,
+            safety.create(new SafetyFinding(id, CREATED, hash(), firstItem(), classA ? STEM : TIP, null,
                     List.of(ROUTE), "Incorrect answer", "reviewer", SafetyFinding.Attribution.GENERATOR,
                     false), null);
         }
         void veto(String id, String subject) {
-            reviews.create(record(id, ReviewRecord.Kind.OWNER_VETO, STEM, subject,
+            reviews.create(record(id, ReviewRecord.Kind.OWNER_VETO, classA ? STEM : TIP, subject,
                     ReviewRecord.Outcome.BLOCKING_CONCERN, ReviewRecord.SignerRole.OWNER));
         }
         void attest(String id, String workflow, String caseId) {
@@ -724,10 +724,19 @@ class RouteClassificationInputsTest {
 
     // ---- Shape (b): compose throws, each reason separately ----
 
-    @Test void openSafetyFindingIsShapeBAndAppearsInItsField() throws Exception {
+    /** The lock hash order flips whenever packet bytes change, so the position is chosen by sort order, never assumed. */
+    @Test void openSafetyFindingOnTheSortedLastLockIsShapeBAndAppearsInItsField() throws Exception {
+        openSafetyFindingAt(true);
+    }
+
+    @Test void openSafetyFindingOnTheSortedFirstLockIsShapeBAndAppearsInItsField() throws Exception {
+        openSafetyFindingAt(false);
+    }
+
+    private void openSafetyFindingAt(boolean last) throws Exception {
         Harness h = harness(false, true);
-        assertThat(h.sorted().getLast()).as("class-A lock sorts last").isEqualTo(h.classA());
-        h.classA().finding(FINDING);
+        Ledger target = last ? h.sorted().getLast() : h.sorted().getFirst();
+        target.finding(FINDING);
         var built = h.build();
         assertShapeB(built);
         FrbClassificationInput input = built.inputs().get(ROUTE);
@@ -807,11 +816,19 @@ class RouteClassificationInputsTest {
         assertThat(classification(built).causes()).doesNotContain("OWNER_VETO", LEDGER_INTEGRITY_FAILURE);
     }
 
-    @Test void openOwnerVetoIsShapeBAndTheVetoIdComesFromTheLedger() throws Exception {
+    @Test void openOwnerVetoOnTheSortedLastLockIsShapeBAndTheVetoIdComesFromTheLedger() throws Exception {
+        openOwnerVetoAt(true);
+    }
+
+    @Test void openOwnerVetoOnTheSortedFirstLockIsShapeBAndTheVetoIdComesFromTheLedger() throws Exception {
+        openOwnerVetoAt(false);
+    }
+
+    private void openOwnerVetoAt(boolean last) throws Exception {
         Harness h = harness(false, true);
-        assertThat(h.sorted().getLast()).as("class-A lock sorts last").isEqualTo(h.classA());
-        h.classA().finding(FINDING);
-        h.classA().veto(VETO, FINDING);
+        Ledger target = last ? h.sorted().getLast() : h.sorted().getFirst();
+        target.finding(FINDING);
+        target.veto(VETO, FINDING);
         var built = h.build();
         assertShapeB(built);
         FrbClassificationInput input = built.inputs().get(ROUTE);
