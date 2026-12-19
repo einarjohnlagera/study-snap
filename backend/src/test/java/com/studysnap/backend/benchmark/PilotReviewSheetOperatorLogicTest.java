@@ -448,14 +448,18 @@ class PilotReviewSheetOperatorLogicTest {
             assertThat(page).as(name).contains("or is borderline.",
                     "The quote is checked automatically against the question and the source notes");
             if (name.equals("rationales.html")) continue;
-            assertThat(page).as(name).contains("The reviewer instructions (still a draft) say to mark a weak incorrect")
+            assertThat(page).as(name).contains("The reviewer instructions say to mark a weak incorrect")
                     .contains("<th scope=\"row\">Ambiguity class <details class=\"inline\"><summary>?</summary><div class=\"help\">",
                             "<th scope=\"row\">Borderline <details class=\"inline\"><summary>?</summary><div class=\"help\">")
                     .contains("true if the reviewer marked the question critical, with a type.",
                             "A question can also be QUALITY_FAIL with this false",
                             "MATERIAL is about the answer key:",
-                            "a wording flaw that does not change which answers are defensible",
-                            "The quote is checked automatically against the question and the source notes");
+                            "a vague pronoun, a loose or awkward phrase, redundant words",
+                            "that a careful reader resolves without changing which answers are defensible",
+                            "could not settle its judgement of the question as clean, not clean but not critical, or critical",
+                            "Neither type counts as CRITICAL in the verdict, so such a question gets QUALITY_FAIL.",
+                            "The quote is checked automatically against the question and the source notes")
+                    .doesNotContain("not decided yet", "still a draft");
         }
     }
 
@@ -1244,10 +1248,10 @@ class PilotReviewSheetOperatorLogicTest {
             String visible = text.substring(definitions, rules), collapsed = text.substring(rules, text.indexOf("</details>", rules));
             // Visible: the four plain meanings and nothing of the rules. Collapsed: the rules and the routing note.
             assertThat(groups(PLAIN, visible)).as(name).hasSize(4);
-            assertThat(visible).as(name).doesNotContain("<details", "data-verdict", "MINOR_WORDING", "WRONG_KEY", "still a draft");
+            assertThat(visible).as(name).doesNotContain("<details", "data-verdict", "MINOR_WORDING", "WRONG_KEY", "say to mark a weak incorrect");
             assertThat(groups(DEFINED, collapsed)).as(name).containsExactly("CLEAN", "QUALITY_FAIL", "CRITICAL");
             assertThat(groups(DEFINED, text)).as(name).hasSize(3);
-            assertThat(collapsed).as(name).contains("The reviewer instructions (still a draft) say to mark a weak incorrect")
+            assertThat(collapsed).as(name).contains("The reviewer instructions say to mark a weak incorrect")
                     .doesNotContain("data-plain", "Use the same three meanings");
             assertThat(text).as(name).doesNotContain("<summary>What the verdicts mean", "<h2>What the verdicts mean</h2>",
                     "Use the same three meanings");
