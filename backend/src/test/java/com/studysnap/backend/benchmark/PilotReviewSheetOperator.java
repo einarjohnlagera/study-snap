@@ -43,8 +43,8 @@ import java.util.stream.Stream;
  * source notes, then a banner with both verdicts and whether they agree, then ONE comparison table (a line per
  * key point, a column per reviewer, and whether the two cells read the same), with every other field in one
  * collapsed table; the pages link only to their own headings ({@code href="#..."}), with no script and no
- * external resource. The help texts come from a DRAFT scorer template with open owner slots and must be
- * re-checked when the template is frozen. The owner's verdict box, the plain verdict definitions, the
+ * external resource. The help texts follow the FROZEN scorer templates (owner-approved 2026-12-15) and must be
+ * re-checked if a template ever changes. The owner's verdict box, the plain verdict definitions, the
  * adequate rule and the stopwatch rules are Product UX's wording of 2026-12-15.
  *
  * <p>It reads only: the seal and its digest, the run record and its digest, {@code scores/P.jsonl},
@@ -281,7 +281,7 @@ final class PilotReviewSheetOperator {
     static final String ORDER = "Do the reviews in the order listed. The order is fixed for the whole pilot.";
     static final String MINUTES_SUFFIX = " minutes (two decimal places):";
 
-    // Help texts. Each says only what the scorer instructions (a DRAFT template, sections cited) or the code say.
+    // Help texts. Each says only what the scorer instructions (the frozen template, sections cited) or the code say.
     /** ClassAScoreSchemaV2.verdict. */
     private static final String HELP_VERDICT = "Worked out from this reviewer's answers by the rules under \""
             + DEFINITIONS_TITLE + "\" at the top of the page.";
@@ -308,20 +308,19 @@ final class PilotReviewSheetOperator {
     private static final String HELP_TYPE = "The kind of defect the reviewer named, or none. Only some types give a "
             + "CRITICAL verdict; the others give QUALITY_FAIL.";
     /**
-     * ClassAScoreSchemaV2.validate lines 97-104. The meaning of MINOR_WORDING is an open slot in the template, so
-     * only its structural rule is stated.
+     * ClassAScoreSchemaV2.validate lines 97-104. MINOR_WORDING is defined in template section 4.
      */
     private static final String HELP_AMBIGUITY = "NONE, MINOR_WORDING or MATERIAL. MATERIAL is about the answer key: the "
             + "reviewer found no defensible answer, a defensible answer beyond the key, or a wrong key with two or "
-            + "more defensible answers. MINOR_WORDING: the reviewer's label for a wording flaw that does not change "
-            + "which answers are defensible; its exact meaning is not decided yet.";
+            + "more defensible answers. MINOR_WORDING: the reviewer found a wording flaw (a vague pronoun, a loose or "
+            + "awkward phrase, redundant words) that a careful reader resolves without changing which answers are "
+            + "defensible.";
     /**
-     * ClassAScoreSchemaV2.validate line 140 and verdict: the meaning of borderline is an open slot in the
-     * template, so nothing is said about what it means.
+     * ClassAScoreSchemaV2.validate line 140 and verdict: borderline is defined in template section 8.
      */
-    private static final String HELP_BORDERLINE = "true if the reviewer marked the question borderline. It never "
-            + "changes the verdict, and the reviewer must then give a reason and a quote. What counts as borderline "
-            + "is not decided yet.";
+    private static final String HELP_BORDERLINE = "true if the reviewer could not settle its judgement of the "
+            + "question as clean, not clean but not critical, or critical, and could argue a different one of those "
+            + "three about as well. It never changes the verdict, and the reviewer must then give a reason and a quote.";
     /** Template section 2. */
     private static final String HELP_DEFENSIBLE = "The position, counted from 0, and the text of every choice the "
             + "reviewer says a well-informed learner could defend as correct. Only for choice-based question formats.";
@@ -348,10 +347,11 @@ final class PilotReviewSheetOperator {
     static final String SCALE_DEMAND = "cognitiveDemand only describes the kind of thinking the question asks for "
             + "(1 = recall of a stated fact, 3 = one step of application or comparison, 5 = multi-step reasoning); it "
             + "is descriptive only.";
-    /** Template section 5 (owner ruling J1, wording pending). */
-    private static final String ROUTING_NOTE = "The reviewer instructions (still a draft) say to mark a weak incorrect "
+    /** Template sections 3 and 5 (owner ruling J1; Revision 2.6). */
+    private static final String ROUTING_NOTE = "The reviewer instructions say to mark a weak incorrect "
             + "choice as critical with type PARTLY_CORRECT_DISTRACTOR, and an explanation that does not teach as "
-            + "critical with type OTHER.";
+            + "critical with type OTHER. Neither type counts as CRITICAL in the verdict, so such a question gets "
+            + "QUALITY_FAIL.";
 
     private record Pin(Path path, String sha256) {}
     private record RunRecord(Pin bars, Pin mapping, Path packets, Path sealedDirectory, Map<String, String> packetSha256) {}
