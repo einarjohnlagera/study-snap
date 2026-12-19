@@ -40,7 +40,7 @@ Dry run itself: executed once. Work account, subscription login (`claude.ai`, va
 
 ## Code proposals, NOT implemented (need separate approval)
 1. **Freeze completeness guard (Correction C in Java).** Smallest form: a test-tree helper `FreezeInventory.requireInstruments(FreezeRecord, Path repoRoot, Path classADir)` that loads the same five required paths, fails with a named exception when any is absent from `freeze.manifests()` or its digest differs, and is called from `FreezeInventory.verify` beside `requireManifests`. About 30 lines plus a test with the five synthetic cases above. Until it exists, `prefreeze_instrument_check.py` is a mandatory freeze-checklist step run by the Release Implementor and reported as counts. No change to `FreezeRecord`'s schema.
-2. **ENG-50b2** (drafted, not authorized): the Java guard test over the committed templates (render per workflow file, hidden-term scan, example-row round trip, parity, sidecar). Its paths now match the resources folder.
+2. **ENG-50b2** (authorized 2026-12-19; merged with the PR that carries this edit): `ClassBScorerTemplateTest`, a key-free Java guard over the committed templates (render per workflow file, hidden-term scan, example-row round trip, parity, sidecar). Seven tests; real-file mutants M1 to M6 each killed by the intended test. The templates have still not been run against any model.
 
 ## Still owed
 - Scorer P synthetic dry run: waits on your billing and usage check and a separate authorization.
