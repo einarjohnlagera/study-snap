@@ -1,0 +1,9 @@
+(version 1)
+(allow default)
+;; Scorer P (Codex) read-deny profile. Replace each PLACEHOLDER with the real absolute path before use.
+;; Usage: sandbox-exec -f <filled profile> codex exec -m <model> -s read-only -C <fresh workspace> --skip-git-repo-check ... -
+;; Deny reads of the whole private tree and the volume mount point; the packets directory and the fresh workspace stay readable.
+(deny file-read* (subpath "PRIVATE_ROOT_PLACEHOLDER"))
+(deny file-read* (subpath "VOLUME_MOUNTPOINT_PLACEHOLDER"))
+(deny file-read* (subpath "VOLUME_IMAGE_PLACEHOLDER"))
+;; Put the packets directory OUTSIDE PRIVATE_ROOT, or add an allow rule AFTER the deny for that one subpath.

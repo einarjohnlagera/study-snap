@@ -1,0 +1,66 @@
+# Anonymity control 6: real-run key custody and packet-access design (2026-12-18)
+**Status: DESIGN ONLY. Control 6 stays UNMET.** N8 requires "the actual file permissions and packet access are inspected and documented before any real evaluation", and N12 control 6 requires "access permissions and key custody preserve separation". The real arm key, placement secret and generation receipts do not exist yet, so today cannot close it. It closes only when (a) the owner approves this design and (b) the checklist script below passes on the REAL files at the attended export, with its output recorded. Authorizes nothing (no key, no spend, no run, no freeze, no commit). Companion script: `2026-12-18-control-6/inspect_custody.py` (metadata only; run `python3 -I`).
+
+## 1. The finding that shapes the design: file permissions do not separate anything here
+Every principal (the owner's shell, the release session, both scorers, the export and keyed operators) runs as the SAME macOS user, so a `rw-------` file is readable by all of them; creating files 600 (`PlacementSecret.java:36-41`, `PilotEvaluationOperator.java:106-107`) protects against OTHER users only, and `ExportOperator` states it "cannot check third-party exposure" (`ExportOperator.java:19-21`).
+**Empirical reach test, run 2026-12-18 with synthetic data and no API key:** a random canary token in a 600 file inside a 700 directory outside any scorer workspace; the exact scorer invocations of the pilot driver (`pilot-run-scripts/score_driver.py:61-66, 93`): **P (`codex exec -m gpt-6-sol -s read-only -C <workspace>`) READ THE CANARY** and returned its token; **S (`claude -p ... --tools ""`) could not** (it answered it could not read the file). So the Codex scorer can read anything the OS user can read, regardless of its `-C` workspace; its read-only sandbox restricts writes, not reads.
+**Consequence: separation must be structural.** The arm key, placement secret, generation receipts and raw responses must be ABSENT from the machine's readable filesystem whenever a scorer or any other session that must stay blind runs: an encrypted volume that is unmounted (the pilot's Option A), or a different OS user or machine. This does not depend on any session choosing not to open a path.
+
+## 2. Principals
+Owner (attended operator, passphrase holder); release session (me: sees counts, hashes and pass/fail only, but technically same user); scorer P (Codex, reads anything); scorer S (work-account Claude, no tools, sees only its prompt); human reviewers (owner, Product UX: see packets and P/S verdicts, never the key); external model sessions (no learner data).
+
+## 3. Artifact table (from the operators' documentation; confirm each row at the attended export)
+| Artifact | Written by | May be read by | Location | Mode |
+|---|---|---|---|---|
+| Arm key (sealed) | `ExportOperator` (owner, key-free entry; writes the key) | keyed `FrbRunOperatorTest` and seal/lock operators, owner, attended only | **inside the encrypted volume** | 600 in dir 700 |
+| Placement secret and its sidecar commitment | `PlacementSecret.create` (owner-run) | export operator; sidecar equal protection (N8) | **inside the volume** | 600 |
+| **Generation receipts, raw responses, delivered outputs per arm** (carry model identity by design; export reads them; the largest leak surface) | the owner-run generation run | export operator only | **inside the volume, never copied out; the run directory itself lives in the volume** | 700 / 600 |
+| Seal, lock records, anchor notes, log heads, ledgers, cost report | seal/lock/anchor operators (owner) | anyone (hash-only records); anchors must be noted outside the repo | outside the volume is acceptable; they contain hashes and counts, no identity | 600 |
+| Manifests (class A, class B) | owner-assembled | not assumed owner-only (N8: blindness must hold even if a scorer holds them); they contain note text and fixtures, not arms | private folder, outside git | 444 |
+| Blind packets (Output A / Output B) | export operator | scorers P and S, human reviewers | OUTSIDE the volume, own directory, a fresh workspace per scorer | 600/700 |
+| Scorer outputs (P, S verdicts) and human findings | scorers, reviewers | humans; P must not be able to read S's output | outside the volume; written after each scorer finishes | 600 |
+| Evaluation results after key opening | keyed operator (owner) | owner | inside the volume until reviewed | 600 |
+| OpenAI API key (run) | owner, Keychain | the run only | Keychain, never a file, prompt or this session | n/a |
+
+## 4. Procedure by phase (mount discipline; the owner mounts and unmounts, I never use force)
+1. **Generation** (owner-attended, owner's key): the run directory and receipts are created inside the mounted volume. Release session sees only the run's printed counts and hashes.
+2. **Export** (owner-attended, volume mounted): `ExportOperator` reads receipts from the volume, writes the arm key into the volume and the blind packets to a packets directory OUTSIDE it. Run `inspect_custody.py --phase export`; record its output.
+3. **Unmount.** `hdiutil detach` (no force). Run `inspect_custody.py --phase scoring`: it FAILS if the volume is mounted or any private file is reachable.
+4. **Scoring** (volume unmounted): each scorer starts cold in a fresh workspace holding only its packet and the rubric (S: no tools; P: read-only Codex). P's slices all finish before S's output files exist on disk, so P cannot read S's verdicts. **P can read the rest of the user's home**, so nothing private (other pilots, manifests with other data) should be open to it; this is a residual exposure of manifests (not blind-critical by N8) and of the review artifacts.
+5. **Human review** (volume unmounted): reviewers see packets and the P/S verdicts for items under review, never the key.
+6. **Lock before attribution** (owner-attended): lock record hashed and the anchor and log heads noted OUTSIDE the repo before the key is opened.
+7. **Opening** (owner-attended, volume mounted, only through the keyed `FrbRunOperatorTest` entry point). Unmount again afterwards.
+**Stronger alternative if the owner wants it:** run P as a separate OS user or on a separate machine, so even a mounted volume would be unreadable to it. Not required if the mount discipline holds, but it is the only control that survives a mistake.
+
+## 5. Code-side guarantees (anchored)
+- **Key readers are allowlisted and none sits on a scorer or release-session path:** `ArmKeyReaderGuardTest.java:94-232` lists every direct reader (keyed operators `FrbRunOperatorTest`, `ArmSealOperatorTest`, `PilotEvaluationOperatorTest`, writers and fixtures); `:238-239` fails the build on an unlisted one, `:249-259` on a stale one. New readers need a stated retire condition.
+- **Keys open through one entry point:** `FrbRunOperator.java` KNOWN LIMITS (5): only `FrbRunOperatorTest` is the key-opening entry; an open elsewhere is undetectable by the driver (hence the allowlist). Opened keys are lock-bound and access-logged (`ArmKeyAccess.java` class doc).
+- **Boundary checks:** `ExportOperator.java:17-21` requires inputs and outputs outside the git working tree and packet-directory boundaries; it cannot check third-party exposure (this document's job). `ArmSealOperator` and `LockOperator` apply the same path rule.
+- **The FRB path is key-free** (`ArmKeyAccess.java`; N12 controls 1, 2 and 5 verified in the test tree).
+- Not covered by code: who can read the volume when it is mounted, backups, cloud sync, screen sharing: the checklist covers cloud-sync and git paths and Spotlight exclusion, and the procedure covers mount state.
+
+## 6. The checklist script (what it checks and what it cannot)
+Per private artifact: not a symlink, owned by the current user, no group or other bits, correct kind, outside the git tree, not under iCloud, Dropbox, Google Drive or OneDrive paths, single hard link. For every packet directory and scorer workspace: no symlinks, no file named like a key, secret, receipt, mapping or arm file, no hard link to a private file, no byte-identical copy of a private file (digests compared, never printed), and outside the git tree for packets. Volume: unmounted in the scoring and review phases; `.metadata_never_index` present when mounted. It prints only check names, PASS or FAIL and counts. **It cannot see:** processes running as the same user, Time Machine copies made while mounted (exclude the mount point), what a scorer can read at the moment it runs (the canary reach test above is the evidence; repeat it before the real run), or whether the volume passphrase has been shared. Tested on a synthetic layout: a clean layout passed 30 of 30; a layout with a group-readable secret, a hard link, a byte copy, a symlink and a receipt-named file failed exactly those checks.
+
+## 7. The pilot arrangement, by metadata only (nothing opened)
+The pilot volume is **unmounted** (`hdiutil info` lists no image); `pilot-fixtures` and `pilot-run` are 700; the sparsebundle directory is 755 (it is encrypted; the bundle's file names are visible); `handoff/*.private.txt` reply files are 600 and `pilot-run-scripts/` is 644 (scripts and logs, no keys read). **Recommendation: fresh directories and a fresh volume for the real run, not reuse.** Still owner items from the pilot: the two pilot OpenAI keys and their Keychain items, the handoff reply files, the review artifact.
+
+## 8. What remains before control 6 can be marked MET
+(1) Owner approves this design (including the questions below). (2) Repeat the canary reach test immediately before the real run. (3) At the attended export, run `inspect_custody.py` for the export, scoring and (at lock and open) the corresponding phases and record the PASS lines. (4) Record the result in the freeze record and Addendum 5's Part IV-C. Until then N12 control 6 is UNMET and FRB activation and any reserve launch stay blocked.
+
+## 9. Questions for the owner (decisions)
+1. **Who holds the volume passphrase:** the owner alone (as in the pilot) or a second person?
+2. **Receipts inside the volume:** I recommend yes (all arm-side material, including the run directory, lives in the volume).
+3. **A separate OS user (or machine) for scorer P:** required, recommended, or not wanted given the mount discipline?
+4. **Does the release session drive scoring again,** as in the pilot? If so, the design must not depend on my restraint; the unmounted volume is what makes that structural.
+
+## 10. Owner answers (2026-12-18) and the resulting decisions
+1. **Passphrase:** the owner alone. Consequence: the release session can never mount the volume; "volume unmounted" is therefore a state only the owner can change, which makes the separation structural for me too.
+2. **Receipts, raw responses and the run directory live inside the volume:** adopted as designed (section 3).
+3. **No separate OS user or machine is available.** Replaced by a second control, **tested 2026-12-18 with synthetic data and no API key:** scorer P runs under a macOS sandbox profile (`sandbox-exec`) that denies file reads of the private tree and the volume mount point. The same canary prompt that scorer P answered with the token in the unprotected run was answered `CANNOT_READ` under the profile, and Codex ran normally inside it. Template: `2026-12-18-control-6/scorer-p-deny.sb.template`. **Limits, stated plainly:** `sandbox-exec` is deprecated by Apple though still working; it protects only the processes launched under it (an operator who runs P without it removes the control); the deny list must name every private location; and one positive control per run is not proof. So the procedure keeps BOTH controls: the volume unmounted, AND the profile on P. The canary test is repeated, with the real paths substituted, immediately before the real run, and the check must show `CANNOT_READ` under the profile and the token without it.
+4. **Release session driving scoring (ENG decision, as the owner asked me to decide):** yes, it may run the scoring driver, but only under these conditions, so nothing depends on my restraint: (a) the volume is unmounted (only the owner can mount it); (b) `inspect_custody.py --phase scoring` prints ALL PASS before each batch; (c) P is always launched through the deny profile and S with no tools; (d) the run prints only counts and pass/fail, never packet or verdict text; (e) the release session never receives the passphrase or the OpenAI key. If any condition fails, the batch does not start.
+
+## 11. Status after the owner's answers
+Design approved in principle by the owner's answers (they have not given a separate "approved" word on the document as a whole; treat as pending until they do). **Control 6 remains UNMET** until the checklist and the two canary tests pass on the real files at the attended export. Nothing frozen, committed, spent or opened.
+
+**Update 2026-12-19:** `inspect_custody.py` now supports `existsFrom` per private item and requires the volume MOUNTED in the generation, export, lock and open phases whenever an inside-volume item is due (and UNMOUNTED in scoring and review). Re-tested on a real temporary APFS volume: generation (only the placement secret due) passed; export passed; scoring while still mounted FAILED as it must; scoring after detach passed; export while unmounted FAILED as it must.
