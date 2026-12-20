@@ -87,7 +87,8 @@ class ArmKeyReaderGuardTest {
             "QualityGateG5Test.java", "StageRunnerFreezeEntryTest.java", "ArmSealOperatorTest.java");
     private static final Set<String> NEW_OPERATOR_TESTS = Set.of("FrbRunOperatorTest.java",
             "PilotEvaluationOperatorTest.java", "PilotReviewSheetOperatorTest.java",
-            "PilotRatingsListConverterTest.java");
+            "PilotRatingsListConverterTest.java", "ClassBReviewSheetOperatorTest.java",
+            "ClassBScoreListConverterTest.java");
     /** ENG-45b: test files scanned even though they are not llm.benchmark operator entry points. */
     private static final Set<String> ALWAYS_SCANNED_TESTS = Set.of("PilotFixtureOperatorTest.java");
     private static final String PILOT_EVALUATION_RETIRE = "Retain while PilotEvaluationOperatorTest is the pilot keyed driver";
@@ -436,6 +437,34 @@ class ArmKeyReaderGuardTest {
         if (!entryFound.isEmpty()) fail("Pilot ratings entry point has reader: " + entryFound);
         if (Files.readString(dir.resolve(PILOT_RATINGS + "LogicTest.java")).contains("llm.benchmark"))
             fail("Pilot ratings logic test must not be an operator entry point");
+    }
+
+    @Test void theClassBReviewOperatorsAreKeyFreeAndTheirEntryPointsAreScanned() throws IOException {
+        Path dir = directory();
+        for (String name : List.of("ClassBReviewSheetOperator", "ClassBScoreListConverter", "ClassBReviewSupport")) {
+            String source = stripComments(Files.readString(dir.resolve(name + ".java")));
+            if (!scan(source).isEmpty()) fail("Class-B owner tool has a key reader: " + name);
+            for (String read : READ_FAMILY) {
+                int at = source.indexOf(read);
+                while (at >= 0) {
+                    int end = source.indexOf(';', at);
+                    String argument = source.substring(at + read.length(), end < 0 ? source.length() : end);
+                    if (argument.toLowerCase(java.util.Locale.ROOT).contains("key"))
+                        fail("Class-B owner tool reads a key-named path: " + name);
+                    at = source.indexOf(read, at + read.length());
+                }
+            }
+            if (name.equals("ClassBReviewSupport")) continue; // shared helper: key-reader scan only
+            for (String forbidden : List.of("ArmKeyAccess." + "open(", "Pilot" + "Key",
+                    "PlacementSidecar." + "load(", ".placement.json", "ClassBScoreAggregator",
+                    "ClassBAdjudicatedConverter", "FreezeRecord"))
+                if (source.contains(forbidden)) fail("Class-B owner tool calls forbidden reader: " + name);
+            String entry = Files.readString(dir.resolve(name + "Test.java"));
+            if (!operatorEntryPoint(entry) || !scan(entry).isEmpty())
+                fail("Class-B owner entry point escaped scan: " + name);
+            if (Files.readString(dir.resolve(name + "LogicTest.java")).contains("llm.benchmark"))
+                fail("Class-B logic test must not be an entry point: " + name);
+        }
     }
 
     @Test void noPackageFileReferencesTheKeyGateAsAMethodReference() throws IOException {

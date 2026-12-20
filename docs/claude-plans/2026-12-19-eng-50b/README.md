@@ -7,7 +7,7 @@ Status: corrected per the owner's rulings ENG-50b-1 to ENG-50b-4 (open-decisions
 |---|---|
 | `backend/src/test/resources/benchmark/classb-scorer-template-P.txt` (+ `.sha256`) | Scorer P template. sha256 `9bf31b5debcab856fe44fa7a46391dc6f39e97fa062429f231c376ba72083d86` |
 | `backend/src/test/resources/benchmark/classb-scorer-template-S.txt` (+ `.sha256`) | Scorer S template. sha256 `8374a462f5881d3dc572d50d246abb53b83ad413ab4852a19699a33f6b343d12` |
-| `backend/src/test/resources/benchmark/classb-human-instruction-v2.md` (+ `.sha256`) | Human instruction. sha256 `79889654d411f49fc944d6c8cdac3e468265762fa8b4137db23df11282125e49` |
+| `backend/src/test/resources/benchmark/classb-human-instruction-v2.md` (+ `.sha256`) | Human instruction. sha256 `4ec16fd5ebe8e081d9c67a809e97f355a20c9d23cda463ef2b15ea0aec34c400` (amended 2026-12-20, owner ruling D-52-1: item 3 of what you see lists output A, output B, then the comparison table last; the first approved text was `79889654...`) |
 | `docs/claude-plans/2026-12-19-eng-50b/classb-scorer-template-body.txt` | The one shared body (`@@ROLE@@` marks the only differences). |
 | `docs/claude-plans/2026-12-19-eng-50b/build_classb_templates.py` | Builds P and S and the sidecars into the resources folder. |
 | `docs/claude-plans/2026-12-19-eng-50b/prefreeze_instrument_check.py` | Key-free pre-freeze completeness check (Correction C). |
