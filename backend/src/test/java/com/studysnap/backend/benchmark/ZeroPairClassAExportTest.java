@@ -114,8 +114,8 @@ class ZeroPairClassAExportTest {
         ExportOperator.run(props, new PrintStream(bytes), Clock.systemUTC());
         String printed = bytes.toString(StandardCharsets.UTF_8);
         Path exclusions = output.resolve(EXCLUSIONS);
-        assertThat(printed).startsWith(ZERO_PAIR_STEP + "2 exclusionsSha256=" + FreezeRecord.sha256(exclusions) + " ")
-                .doesNotContain("PASS", "FAIL", "/", ".jsonl");
+        assertThat(printed).startsWith(ZERO_PAIR_STEP + "2 exclusions file written beside the key (hash it from inside the mounted volume) " )
+                .doesNotContain("PASS", "FAIL", "/", ".jsonl", FreezeRecord.sha256(exclusions));
         assertThat(printed.lines().count()).isEqualTo(1);
         assertThat(names(output)).containsExactly(EXCLUSIONS, EXCLUSIONS + ".sha256");
 
