@@ -44,6 +44,7 @@ final class FrbRunFixtures {
             String digest = FreezeRecord.sha256(file);
             Files.writeString(file.resolveSibling(name + ".sha256"), digest + "\n");
             entries.put(file.toString(), digest);
+            pins.put(name, digest);
         }
         for (String name : List.of(FreezeInstruments.P, FreezeInstruments.S)) {
             Path file = Files.writeString(classADir.resolve(name), "synthetic scorer SENTINEL_INSTRUMENT_BYTES " + name + "\n");
@@ -134,7 +135,7 @@ final class FrbRunFixtures {
         Files.write(built.run.parameters(), JSON.writeValueAsBytes(gates));
         Files.writeString(IntegritySupport.detached(built.run.parameters()), FreezeRecord.sha256(built.run.parameters()));
         Path repoParameters = built.run.repoRoot().resolve(
-                "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json");
+                "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json");
         Files.write(repoParameters, Files.readAllBytes(built.run.parameters()));
         Path freezeFile = built.run.freeze();
         FreezeRecord old = FreezeRecord.load(freezeFile);

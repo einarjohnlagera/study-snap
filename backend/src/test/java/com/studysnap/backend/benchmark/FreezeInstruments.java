@@ -19,6 +19,11 @@ final class FreezeInstruments {
     static final List<String> CLASS_B = List.of("classb-scorer-template-P.txt",
             "classb-scorer-template-S.txt", "classb-human-instruction-v2.md");
     static final Map<String, String> FROZEN_CLASS_A = Map.of(P, CLASS_A_P, S, CLASS_A_S);
+    static final Map<String, String> FROZEN_PINS = Map.of(
+            P, CLASS_A_P, S, CLASS_A_S,
+            "classb-scorer-template-P.txt", "9bf31b5debcab856fe44fa7a46391dc6f39e97fa062429f231c376ba72083d86",
+            "classb-scorer-template-S.txt", "8374a462f5881d3dc572d50d246abb53b83ad413ab4852a19699a33f6b343d12",
+            "classb-human-instruction-v2.md", "2f57bf0a56f593ce5c26e3d8ef90a607958a95ebb890a1fbf4030b520a9b543f");
     private static final String RESOURCE_DIR = "backend/src/test/resources/benchmark";
     private static final String PASS = "listed, digest matches";
     private static final String NOT_LISTED = "NOT LISTED in the freeze manifests";
@@ -36,26 +41,26 @@ final class FreezeInstruments {
     private FreezeInstruments() {}
 
     static List<Result> check(FreezeRecord freeze, Path repoRoot, Path classADir) {
-        return check(freeze, repoRoot, classADir, FROZEN_CLASS_A);
+        return check(freeze, repoRoot, classADir, FROZEN_PINS);
     }
 
     static List<Result> check(FreezeRecord freeze, Path repoRoot, Path classADir,
-                              Map<String, String> classAPins) {
+                              Map<String, String> pins) {
         if (freeze == null || freeze.manifests() == null || repoRoot == null || classADir == null
-                || classAPins == null || !classAPins.keySet().equals(FROZEN_CLASS_A.keySet()))
+                || pins == null || !pins.keySet().equals(FROZEN_PINS.keySet()))
             throw new InvalidInstrumentInventory("Instrument inputs incomplete");
         List<Result> results = new ArrayList<>();
         for (String name : CLASS_B)
             results.add(inspect("classB:" + name, repoRoot.resolve(RESOURCE_DIR).resolve(name),
-                    freeze.manifests(), true, null, repoRoot.isAbsolute()));
+                    freeze.manifests(), true, pins.get(name), repoRoot.isAbsolute()));
         for (String name : List.of(P, S))
             results.add(inspect("classA:" + name, classADir.resolve(name),
-                    freeze.manifests(), false, classAPins.get(name), classADir.isAbsolute()));
+                    freeze.manifests(), false, pins.get(name), classADir.isAbsolute()));
         return List.copyOf(results);
     }
 
     static void require(FreezeRecord freeze, Path repoRoot, Path classADir) {
-        require(freeze, repoRoot, classADir, FROZEN_CLASS_A);
+        require(freeze, repoRoot, classADir, FROZEN_PINS);
     }
 
     static void require(FreezeRecord freeze, Path repoRoot, Path classADir, Map<String, String> classAPins) {

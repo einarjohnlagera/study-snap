@@ -55,7 +55,7 @@ class RealShapedClassAChainTest {
         }
     }
     private record Scenario(Path freeze, Path parameters, Path mapping, Path manifest,
-                            Path miniPlan, Path paidPlan,
+                            Path miniPlan, Path paidPlan, Path sharedPlan,
                             Map<String, String> hashes, Source mini, Source paid, Source luna,
                             PlacementSecret miniSecret, PlacementSecret paidSecret) {}
     private record Assembled(ClassAAssembly evidence, ResultsPipeline.PrimaryExport provenance) {}
@@ -146,6 +146,16 @@ class RealShapedClassAChainTest {
         assertThat(Files.exists(packets)).isFalse();
     }
 
+    @Test void oneSharedPlanAssemblesBothBaselineExportsAgainstTheirOwnStems() throws Exception {
+        Scenario scenario = scenario();
+        Assembled mini = assemble(scenario, MINI, scenario.mini(), scenario.miniSecret(),
+                Set.of(MINI_GOOD, MINI_SHORT), Set.of(NOTE), scenario.sharedPlan());
+        Assembled paid = assemble(scenario, PAID, scenario.paid(), scenario.paidSecret(),
+                Set.of(PAID_ONE, PAID_TWO), Set.of(INTERVIEW), scenario.sharedPlan());
+        assertThat(mini.evidence().facts().requestedQuestionsByCaseId()).containsOnlyKeys(MINI_GOOD, MINI_SHORT);
+        assertThat(paid.evidence().facts().requestedQuestionsByCaseId()).containsOnlyKeys(PAID_ONE, PAID_TWO);
+    }
+
     private Scenario scenario() throws Exception {
         Path parameters = temp.resolve("parameters.json");
         ObjectNode gates = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(Path.of(
@@ -192,6 +202,13 @@ class RealShapedClassAChainTest {
         Files.writeString(manifest, String.join(NEWLINE, raw) + NEWLINE);
         Path miniPlan = spotPlan(temp.resolve("mini-plan.json"), NOTE);
         Path paidPlan = spotPlan(temp.resolve("paid-plan.json"), INTERVIEW);
+        Path sharedPlan = temp.resolve("shared-plan.json");
+        Files.writeString(sharedPlan, "{\"stems\":[{\"stem\":\"" + NOTE + "\",\"count\":1},"
+                + "{\"stem\":\"" + INTERVIEW + "\",\"count\":1}],\"expansion\":["
+                + "{\"workflow\":\"" + NOTE + "\",\"stemPriority\":[\"" + NOTE
+                + "\"],\"initialAllocation\":{\"" + NOTE + "\":3}},"
+                + "{\"workflow\":\"" + INTERVIEW + "\",\"stemPriority\":[\"" + INTERVIEW
+                + "\"],\"initialAllocation\":{\"" + INTERVIEW + "\":3}}]}");
         PlacementSecret miniSecret = PlacementSecretTest.fixed();
         byte[] otherSeed = new byte[32];
         for (int i = 0; i < otherSeed.length; i++) otherSeed[i] = (byte) (31 - i);
@@ -205,7 +222,8 @@ class RealShapedClassAChainTest {
         FreezeRecord freezeRecord = new FreezeRecord(HEAD, "b".repeat(64), FreezeRecord.sha256(parameters),
                 Map.of(manifest.toAbsolutePath().toString(), FreezeRecord.sha256(manifest),
                         miniPlan.toAbsolutePath().toString(), FreezeRecord.sha256(miniPlan),
-                        paidPlan.toAbsolutePath().toString(), FreezeRecord.sha256(paidPlan)),
+                        paidPlan.toAbsolutePath().toString(), FreezeRecord.sha256(paidPlan),
+                        sharedPlan.toAbsolutePath().toString(), FreezeRecord.sha256(sharedPlan)),
                 Map.of("synthetic-prompt", "d".repeat(64)),
                 Map.of(MINI, new FreezeRecord.Arm("synthetic-mini", List.of(NOTE, TIP)),
                         PAID, new FreezeRecord.Arm("synthetic-41", List.of(INTERVIEW, COMPANION)),
@@ -220,7 +238,7 @@ class RealShapedClassAChainTest {
         Source mini = source(MINI, "synthetic-mini", freezeHash, hashes);
         Source paid = source(PAID, "synthetic-41", freezeHash, hashes);
         Source luna = source(LUNA, "synthetic-luna", freezeHash, hashes);
-        return new Scenario(freeze, parameters, mapping, manifest, miniPlan, paidPlan,
+        return new Scenario(freeze, parameters, mapping, manifest, miniPlan, paidPlan, sharedPlan,
                 Map.copyOf(hashes), mini, paid,
                 luna, miniSecret, paidSecret);
     }
@@ -351,6 +369,12 @@ class RealShapedClassAChainTest {
 
     private Assembled assemble(Scenario scenario, String baseline, Source source,
             PlacementSecret secret, Set<String> expectedCases, Set<String> expectedStems) throws Exception {
+        return assemble(scenario, baseline, source, secret, expectedCases, expectedStems, null);
+    }
+
+    private Assembled assemble(Scenario scenario, String baseline, Source source,
+            PlacementSecret secret, Set<String> expectedCases, Set<String> expectedStems,
+            Path sharedPlan) throws Exception {
         Path root = Files.createDirectories(temp.resolve("export-" + baseline));
         String exportId = "CLASS_A:" + baseline + "-" + LUNA;
         var exported = ClassABlindPacketExport.exportScoped(source.arm(), scenario.luna().arm(),
@@ -382,7 +406,8 @@ class RealShapedClassAChainTest {
         }
         Path findings = Files.createDirectories(root.resolve("findings"));
         String stem = expectedStems.iterator().next();
-        Path plan = baseline.equals(MINI) ? scenario.miniPlan() : scenario.paidPlan();
+        Path plan = sharedPlan == null
+                ? baseline.equals(MINI) ? scenario.miniPlan() : scenario.paidPlan() : sharedPlan;
         Path freeze = scenario.freeze();
         Path registry = findings.resolve("seeds.json");
         Files.writeString(registry, "{\"seed\":\"synthetic-seed-123456789\",\"streams\":["
@@ -441,12 +466,14 @@ class RealShapedClassAChainTest {
                         "classA.spotCheckPlan", plan), export, draw, registry));
         // Release-session audit addition: the assembler's "stems differ" guard (ClassAEvidenceAssembler about 106) had
         // no test that reached it; the OTHER export's pinned spot plan carries the other baseline's stem.
-        Path otherPlan = baseline.equals(MINI) ? scenario.paidPlan() : scenario.miniPlan();
-        assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(new ClassASources(freeze, scenario.parameters(),
-                scenario.mapping(), Map.of("classA.primary", scenario.manifest(),
-                        "classA.spotCheckPlan", otherPlan), export, draw, registry)))
-                .isInstanceOf(InvalidClassAAssembly.class)
-                .hasMessageContaining("stems differ from sealed export");
+        if (sharedPlan == null) {
+            Path otherPlan = baseline.equals(MINI) ? scenario.paidPlan() : scenario.miniPlan();
+            assertThatThrownBy(() -> ClassAEvidenceAssembler.assemble(new ClassASources(freeze, scenario.parameters(),
+                    scenario.mapping(), Map.of("classA.primary", scenario.manifest(),
+                    "classA.spotCheckPlan", otherPlan), export, draw, registry)))
+                    .isInstanceOf(InvalidClassAAssembly.class)
+                    .hasMessageContaining("stems differ from sealed export");
+        }
         AdjudicatedLoaded converted = AdjudicatedConverter.classAWithDeclaredPending(opened,
                 evidence.statuses(), evidence.pairs(), sealed.workflowStems(), expectedCases,
                 new AdjudicatedConverter.Exclusions(exported.exclusions(), exported.exclusionsSha256()),

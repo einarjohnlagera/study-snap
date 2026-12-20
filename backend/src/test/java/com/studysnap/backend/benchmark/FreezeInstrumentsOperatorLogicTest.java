@@ -87,7 +87,7 @@ class FreezeInstrumentsOperatorLogicTest {
         } finally {
             System.setErr(oldStderr);
         }
-        assertThat(output.code()).isZero();
+        assertThat(output.code()).isEqualTo(1);
         assertThat(output.text()).doesNotContain("PRIVATE_INSTRUMENT_SENTINEL", "PRIVATE_FREEZE_TEXT_SENTINEL",
                 "PRIVATE_FILENAME_SENTINEL");
         assertThat(stderrBytes.toString(StandardCharsets.UTF_8)).isEmpty();

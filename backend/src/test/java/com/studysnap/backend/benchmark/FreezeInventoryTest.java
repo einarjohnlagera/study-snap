@@ -4,8 +4,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studysnap.backend.dto.CompanionContent;
+import com.studysnap.backend.dto.CompanionSection;
 import com.studysnap.backend.dto.QuickReviewIncorrectQuestionRequest;
 import com.studysnap.backend.entity.LearnerLevel;
+import com.studysnap.backend.service.model.CompanionGenerationContext;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
@@ -144,7 +146,7 @@ class FreezeInventoryTest {
     }
 
     private static List<String> defaultClassA() {
-        return List.of(classA("a-note", ClassACaseManifest.Workflow.NOTE_ADAPTIVE, null, ONE_SOURCE_NOTE),
+        List<String> templates = List.of(classA("a-note", ClassACaseManifest.Workflow.NOTE_ADAPTIVE, null, ONE_SOURCE_NOTE),
                 classA("a-plan", ClassACaseManifest.Workflow.PLAN_ADAPTIVE, null, ONE_SOURCE_NOTE),
                 classA("a-teacher", ClassACaseManifest.Workflow.TEACHER_QUIZ, null, ONE_SOURCE_NOTE),
                 classA("a-board", ClassACaseManifest.Workflow.BOARD_EXAM_DIRECT, null, ONE_SOURCE_NOTE),
@@ -155,15 +157,45 @@ class FreezeInventoryTest {
                 classA("a-long-b", ClassACaseManifest.Workflow.LONG_EXAM,
                         ClassACaseManifest.Subgroup.BOARD_EXAM_POOL, ONE_SOURCE_NOTE),
                 classA("a-interview", ClassACaseManifest.Workflow.INTERVIEW_PRACTICE, null, ONE_SOURCE_NOTE));
+        List<String> rows = new ArrayList<>();
+        for (int stem = 0; stem < templates.size(); stem++) {
+            int count = stem >= 4 && stem <= 6 ? 10 : 30;
+            for (int index = 0; index < count; index++)
+                rows.add(copyWithId(templates.get(stem), "caseId", "a-" + stem + "-" + index));
+        }
+        return List.copyOf(rows);
     }
 
     private static List<String> defaultClassBPrimary() {
-        return List.of(classB(tip("b-tip-1", false, "Question?")), classB(tip("b-tip-2", false, "Question?")),
-                classB(ask("b-ask-1", false)));
+        return classBRows(false);
     }
 
     private static List<String> defaultClassBReserve() {
-        return List.of(classB(tip("r-tip-1", true, "Question?")), classB(ask("r-ask-1", true)));
+        return classBRows(true);
+    }
+
+    private static List<String> classBRows(boolean reserve) {
+        String prefix = reserve ? "r" : "b";
+        List<ClassBCaseManifest.Case> templates = List.of(
+                tip(prefix + "-tip", reserve, "Question?"),
+                collection(prefix + "-collection", reserve), ask(prefix + "-ask", reserve),
+                critique(prefix + "-critique", reserve));
+        List<String> rows = new ArrayList<>();
+        int[] counts = reserve ? new int[] {30, 30, 30, 30} : new int[] {30, 12, 12, 12};
+        for (int role = 0; role < templates.size(); role++) {
+            String raw = classB(templates.get(role));
+            for (int index = 0; index < counts[role]; index++)
+                rows.add(copyWithId(raw, "fixtureId", prefix + "-" + role + "-" + index));
+        }
+        return List.copyOf(rows);
+    }
+
+    private static String copyWithId(String raw, String field, String id) {
+        try {
+            ObjectNode node = (ObjectNode) IntegritySupport.JSON.readTree(raw);
+            node.put(field, id);
+            return IntegritySupport.JSON.writeValueAsString(node);
+        } catch (Exception exception) { throw new IllegalStateException(exception); }
     }
 
     private static String classA(String id, ClassACaseManifest.Workflow workflow,
@@ -188,6 +220,21 @@ class FreezeInventoryTest {
                 null, null, null, null, companion, List.of(), "Current question?", true, null, null);
     }
 
+    private static ClassBCaseManifest.Case collection(String id, boolean reserve) {
+        var context = new CompanionGenerationContext("Collection", ONE_SOURCE_NOTE, "Program", List.of(),
+                List.of(new CompanionGenerationContext.CompanionContextItem("Note", ONE_SOURCE_NOTE)));
+        return new ClassBCaseManifest.Case(id, ClassBCaseManifest.Workflow.COLLECTION_COMPANION,
+                "synthetic", reserve, null, null, List.of(CompanionSection.OVERVIEW), context,
+                null, null, null, null, null, null);
+    }
+
+    private static ClassBCaseManifest.Case critique(String id, boolean reserve) {
+        var question = new ClassBCaseManifest.Question("Interview question?", List.of("A", "B", "C", "D"),
+                0, "Concept", "Explanation");
+        return new ClassBCaseManifest.Case(id, ClassBCaseManifest.Workflow.INTERVIEW_CRITIQUE,
+                "synthetic", reserve, null, null, null, null, null, null, null, null, question, 1);
+    }
+
     private static String classB(ClassBCaseManifest.Case row) { return json(row); }
 
     private static String json(Object row) {
@@ -197,16 +244,22 @@ class FreezeInventoryTest {
 
     private static String planText(List<String> stems) {
         StringBuilder rows = new StringBuilder();
-        StringBuilder initial = new StringBuilder();
-        StringBuilder priority = new StringBuilder();
+        Map<String, List<String>> byWorkflow = new LinkedHashMap<>();
         for (int index = 0; index < stems.size(); index++) {
             String comma = index == 0 ? "" : ",";
-            rows.append(comma).append("{\"stem\":\"").append(stems.get(index)).append("\",\"count\":1}");
-            priority.append(comma).append('"').append(stems.get(index)).append('"');
-            initial.append(comma).append('"').append(stems.get(index)).append("\":").append(index == 0 ? 3 : 0);
+            rows.append(comma).append("{\"stem\":\"").append(stems.get(index)).append("\",\"count\":")
+                    .append(stems.get(index).startsWith("LONG_EXAM_") ? 1 : 3).append('}');
+            String workflow = stems.get(index).startsWith("LONG_EXAM_") ? LONG_EXAM : stems.get(index);
+            byWorkflow.computeIfAbsent(workflow, ignored -> new ArrayList<>()).add(stems.get(index));
         }
-        return "{\"stems\":[" + rows + "],\"expansion\":[{\"workflow\":\"ALL\",\"stemPriority\":["
-                + priority + "],\"initialAllocation\":{" + initial + "}}]}";
+        List<String> expansion = new ArrayList<>();
+        byWorkflow.forEach((workflow, priority) -> {
+            Map<String, Integer> initial = new LinkedHashMap<>();
+            for (String stem : priority) initial.put(stem, stem.equals(priority.getFirst()) ? 3 : 0);
+            expansion.add("{\"workflow\":\"" + workflow + "\",\"stemPriority\":" + json(priority)
+                    + ",\"initialAllocation\":" + json(initial) + "}");
+        });
+        return "{\"stems\":[" + rows + "],\"expansion\":[" + String.join(",", expansion) + "]}";
     }
 
     private Built build(Spec spec) throws Exception {
@@ -261,6 +314,186 @@ class FreezeInventoryTest {
         catch (Exception exception) { throw new IllegalStateException(exception); }
     }
 
+    private static String changedField(String raw, String field, String value) throws Exception {
+        ObjectNode node = (ObjectNode) FREEZE_JSON.readTree(raw);
+        node.put(field, value);
+        return FREEZE_JSON.writeValueAsString(node);
+    }
+
+    private static String changedFlag(String raw, boolean reserve) throws Exception {
+        ObjectNode node = (ObjectNode) FREEZE_JSON.readTree(raw);
+        node.put("reserve", reserve);
+        return FREEZE_JSON.writeValueAsString(node);
+    }
+
+    @Test void freezeRejectsWrongPrimaryCountsForBothClasses() throws Exception {
+        Spec classA = new Spec();
+        classA.classAPrimary = new ArrayList<>(classA.classAPrimary);
+        classA.classAPrimary.removeFirst();
+        assertThatThrownBy(build(classA)::verify).hasMessageContaining("Manifest counts differ from frozen parameters: " + NOTE);
+        Spec classB = new Spec();
+        classB.classBPrimary = new ArrayList<>(classB.classBPrimary);
+        classB.classBPrimary.removeFirst();
+        assertThatThrownBy(build(classB)::verify).hasMessageContaining("Manifest counts differ from frozen parameters: " + STUDY_TIP);
+    }
+
+    @Test void freezeRejectsWrongLongExamSubgroupEvenWhenTheTotalIsCorrect() throws Exception {
+        Spec spec = new Spec();
+        List<String> rows = new ArrayList<>(spec.classAPrimary);
+        int index = java.util.stream.IntStream.range(0, rows.size())
+                .filter(i -> rows.get(i).contains("\"subgroup\":\"DIRECT\"")).findFirst().orElseThrow();
+        rows.set(index, changedField(rows.get(index), "subgroup", "BOARD_EXAM_POOL"));
+        spec.classAPrimary = rows;
+        assertThatThrownBy(build(spec)::verify).hasMessageContaining("Subgroup allocation differs from freeze: LONG_EXAM/DIRECT");
+    }
+
+    @Test void freezeRejectsWrongRoleFlagsAndDuplicateIdsWithoutExposingTheId() throws Exception {
+        Spec reserveFlag = new Spec();
+        List<String> reserveRows = new ArrayList<>(reserveFlag.classBReserve);
+        reserveRows.set(0, changedFlag(reserveRows.get(0), false));
+        reserveFlag.classBReserve = reserveRows;
+        assertThatThrownBy(build(reserveFlag)::verify).hasMessageContaining("reserve");
+        Spec primaryFlag = new Spec();
+        List<String> primaryRows = new ArrayList<>(primaryFlag.classBPrimary);
+        primaryRows.set(0, changedFlag(primaryRows.get(0), true));
+        primaryFlag.classBPrimary = primaryRows;
+        assertThatThrownBy(build(primaryFlag)::verify).hasMessageContaining("reserve");
+        Spec duplicate = new Spec();
+        List<String> repeated = new ArrayList<>(duplicate.classBReserve);
+        repeated.set(0, changedField(repeated.get(0), "fixtureId", "SENTINEL_PRIVATE_ID"));
+        primaryRows = new ArrayList<>(duplicate.classBPrimary);
+        primaryRows.set(0, changedField(primaryRows.get(0), "fixtureId", "SENTINEL_PRIVATE_ID"));
+        duplicate.classBPrimary = primaryRows;
+        duplicate.classBReserve = repeated;
+        assertThatThrownBy(build(duplicate)::verify).isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
+                .hasMessageContaining("Duplicate case across manifest roles")
+                .hasMessageNotContaining("SENTINEL_PRIVATE_ID").hasNoCause();
+    }
+
+    @Test void freezeRejectsSameClassBFileForBothRoles() throws Exception {
+        Built built = build(new Spec());
+        Map<String, Path> roles = new LinkedHashMap<>(built.manifests());
+        roles.put(ROLE_B_RESERVE, roles.get(ROLE_B_PRIMARY));
+        assertThatThrownBy(() -> FreezeInventory.verify(built.inventory(), built.inventoryDigest(), built.freeze(),
+                built.parameters(), roles, built.tree()))
+                .hasMessage("Class-B primary and reserve roles need different files and content");
+    }
+
+    @Test void freezeRejectsSameClassBContentAndReserveCountDrift() throws Exception {
+        Built identical = build(new Spec());
+        Path primary = identical.manifests().get(ROLE_B_PRIMARY);
+        Path reserve = identical.manifests().get(ROLE_B_RESERVE);
+        Files.write(reserve, Files.readAllBytes(primary));
+        rewriteFreeze(identical, node -> ((ObjectNode) node.path("manifests"))
+                .put(reserve.toAbsolutePath().toString(), digestOf(reserve)));
+        assertThatThrownBy(identical::verify)
+                .hasMessage("Class-B primary and reserve roles need different files and content");
+        Spec shortReserve = new Spec();
+        shortReserve.classBReserve = new ArrayList<>(shortReserve.classBReserve);
+        shortReserve.classBReserve.removeFirst();
+        assertThatThrownBy(build(shortReserve)::verify)
+                .hasMessageContaining("Manifest counts differ from frozen parameters: " + STUDY_TIP);
+    }
+
+    @Test void freezeRejectsDuplicateInsideOneRoleWithoutExposingTheCaseId() throws Exception {
+        Spec spec = new Spec();
+        List<String> rows = new ArrayList<>(spec.classBPrimary);
+        rows.set(0, changedField(rows.get(0), "fixtureId", "SENTINEL_PRIVATE_ID"));
+        rows.set(1, changedField(rows.get(1), "fixtureId", "SENTINEL_PRIVATE_ID"));
+        spec.classBPrimary = rows;
+        assertThatThrownBy(build(spec)::verify).isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
+                .hasMessageContaining("Duplicate case across manifest roles")
+                .hasMessageNotContaining("SENTINEL_PRIVATE_ID").hasNoCause();
+    }
+
+    @Test void freezeRequiresThePreregisteredSpotCountsAndExpansionShape() throws Exception {
+        assertThat(ClassAEvidenceAssembler.spotPlan(build(new Spec()).manifests().get(ROLE_PLAN)).stems()
+                .values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(18);
+        for (String stem : List.of(NOTE, STEM_DIRECT)) {
+            Spec spec = new Spec();
+            ObjectNode plan = (ObjectNode) FREEZE_JSON.readTree(planText(spec.planStems));
+            for (var row : plan.withArray("stems")) if (stem.equals(row.path("stem").asText()))
+                ((ObjectNode) row).put("count", stem.equals(NOTE) ? 1 : 3);
+            spec.planText = json(plan);
+            assertThatThrownBy(build(spec)::verify).hasMessageContaining("Spot-check count differs from preregistration: " + stem);
+        }
+        for (String mutation : List.of("workflow", "priority", "sum2", "sum4", "keys")) {
+            Spec spec = new Spec();
+            ObjectNode plan = (ObjectNode) FREEZE_JSON.readTree(planText(spec.planStems));
+            ObjectNode expansion = (ObjectNode) plan.withArray("expansion").get(0);
+            switch (mutation) {
+                case "workflow" -> expansion.put("workflow", "OTHER_WORKFLOW");
+                case "priority" -> ((ObjectNode) plan.withArray("expansion").get(4))
+                        .withArray("stemPriority").remove(0);
+                case "sum2" -> ((ObjectNode) expansion.path("initialAllocation")).put(NOTE, 2);
+                case "sum4" -> ((ObjectNode) expansion.path("initialAllocation")).put(NOTE, 4);
+                case "keys" -> {
+                    ((ObjectNode) expansion.path("initialAllocation")).remove(NOTE);
+                    ((ObjectNode) expansion.path("initialAllocation")).put("OTHER_STEM", 3);
+                }
+                default -> throw new IllegalStateException(mutation);
+            }
+            spec.planText = json(plan);
+            assertThatThrownBy(build(spec)::verify).isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
+                    .hasMessageContaining("Spot-check").hasMessageNotContaining("SENTINEL_PRIVATE_ID");
+        }
+    }
+
+    @Test void legacyParametersRemainRefusedByTheFrbInventory() throws Exception {
+        Built built = build(new Spec());
+        Path legacy = built.dir().resolve("legacy-parameters.json");
+        Files.copy(Path.of("src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json"), legacy);
+        Files.writeString(IntegritySupport.detached(legacy), FreezeRecord.sha256(legacy));
+        assertThatThrownBy(() -> FreezeInventory.verify(built.inventory(), built.inventoryDigest(), built.freeze(),
+                legacy, built.manifests(), built.tree()))
+                .hasMessage("Parameters are not an FRB file");
+    }
+
+    @Test void theOneEightStemPlanAllowsBothBaselineExportScopesAndRejectsWrongScopes() throws Exception {
+        Built built = build(new Spec());
+        FreezeRecord freeze = FreezeRecord.load(built.freeze());
+        Path primary = built.manifests().get(ROLE_A_PRIMARY);
+        Set<String> mini = Set.of(NOTE, PLAN_WORKFLOW, TEACHER, BOARD,
+                STEM_DIRECT, STEM_POOL, STEM_BOARD_POOL);
+        Set<String> paid = Set.of(INTERVIEW);
+        assertThat(ClassAEvidenceAssembler.spotPlan(built.manifests().get(ROLE_PLAN)).stems()).hasSize(8);
+        ClassAEvidenceAssembler.requireBaselineStemScope(primary, freeze, MINI, mini);
+        ClassAEvidenceAssembler.requireBaselineStemScope(primary, freeze, PAID, paid);
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.requireBaselineStemScope(primary, freeze,
+                MINI, Set.of(NOTE, PLAN_WORKFLOW, TEACHER, BOARD, STEM_DIRECT, STEM_POOL)))
+                .hasMessage("Export stems differ from frozen baseline scope");
+        assertThatThrownBy(() -> ClassAEvidenceAssembler.requireBaselineStemScope(primary, freeze,
+                PAID, Set.of(INTERVIEW, NOTE)))
+                .hasMessage("Export stems differ from frozen baseline scope");
+    }
+
+    @Test void oneSyntheticFrbFreezePassesBothGuardAndInventoryWithTheRealFrbFilename() throws Exception {
+        Built built = build(new Spec());
+        Path repoFrb = built.tree().resolve(
+                "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json");
+        Files.createDirectories(repoFrb.getParent());
+        Files.copy(built.parameters(), repoFrb);
+        Path prereg = built.tree().resolve(
+                "docs/claude-plans/2026-11-12-v0182-llm-migration-preregistration.md");
+        Files.createDirectories(prereg.getParent());
+        Files.writeString(prereg, "synthetic preregistration");
+        Path mapping = built.tree().resolve("backend/src/test/java/com/studysnap/backend/benchmark/evidence-mapping.json");
+        Files.writeString(mapping, "synthetic mapping");
+        String promptRole = "backend/src/main/resources/prompts/study-pack-v1/system.txt";
+        Path prompt = built.tree().resolve(promptRole);
+        Files.createDirectories(prompt.getParent());
+        Files.writeString(prompt, "synthetic prompt");
+        rewriteFreeze(built, node -> {
+            node.put("preregistrationSha256", digestOf(prereg));
+            node.put("evidenceMappingSha256", digestOf(mapping));
+            node.set("prompts", FREEZE_JSON.valueToTree(Map.of(promptRole, digestOf(prompt))));
+        });
+        FreezeGuard.verify(built.freeze(), built.tree(), LUNA, ARM_NEW, built.manifests(),
+                List.of(NOTE, PLAN_WORKFLOW, TEACHER, BOARD, LONG_EXAM, STUDY_TIP, INTERVIEW,
+                        COLLECTION, ASK_COMPANION, CRITIQUE), HEX_A);
+        assertThat(built.verify().exportIds()).hasSize(7);
+    }
+
     private static void rewriteFreeze(Built built, Consumer<ObjectNode> edit) throws Exception {
         ObjectNode node = (ObjectNode) FREEZE_JSON.readTree(built.freeze().toFile());
         edit.accept(node);
@@ -290,7 +523,7 @@ class FreezeInventoryTest {
         spec.arms.put(LUNA, new FreezeRecord.Arm(ARM_NEW, List.of(NOTE, PLAN_WORKFLOW, TEACHER, BOARD, LONG_EXAM,
                 STUDY_TIP, COLLECTION, ASK_COMPANION, CRITIQUE)));
         List<String> rows = new ArrayList<>(defaultClassA());
-        rows.removeLast();
+        rows.removeIf(row -> row.contains("\"workflow\":\"INTERVIEW_PRACTICE\""));
         spec.classAPrimary = rows;
         spec.planStems = DEFAULT_STEMS.subList(0, 7);
         List<String> ids = new ArrayList<>(SEVEN);
@@ -746,7 +979,7 @@ class FreezeInventoryTest {
         primary.set(0, "{\"fixtureId\":\"x\",\"unknownField\":\"" + LEAK_TEXT + "\"}");
         shaped.classBPrimary = primary;
         assertThatThrownBy(build(shaped)::verify).isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
-                .hasMessageNotContaining(PAID).hasMessageContaining("cannot be parsed");
+                .hasMessageNotContaining(PAID).hasMessageContaining("Invalid reserve flag");
     }
 
     @Test void refusesAClassARowOutsideTheClassASet() throws Exception {
@@ -919,23 +1152,22 @@ class FreezeInventoryTest {
                 .hasMessage("Export id not derived from the freeze: " + ID_A_PAID + " (extra in inventory)");
     }
 
-    @Test void noClassBWorkflowsDeriveOnlyTheClassAIds() throws Exception {
+    @Test void emptyClassBRolesCannotPretendToBeDistinctFrozenContent() throws Exception {
         Spec spec = new Spec();
         spec.parameterEdit = node -> ((ObjectNode) node.get(FRB)).putArray(CLASS_B_FIELD);
         spec.classBPrimary = List.of();
         spec.classBReserve = List.of();
         spec.commitments = commitmentsOf(List.of(ID_A_PAID, ID_A_MINI));
         spec.inventoryIds = List.of(ID_A_PAID, ID_A_MINI);
-        FreezeInventory.Verified verified = build(spec).verify();
-        assertThat(verified.exportIds()).containsExactly(ID_A_PAID, ID_A_MINI);
-        assertThat(verified.classBWorkflows()).isEmpty();
+        assertThatThrownBy(build(spec)::verify).isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
+                .hasMessageContaining("Class-B primary and reserve roles need different files and content");
         Spec extra = new Spec();
         extra.parameterEdit = spec.parameterEdit;
         extra.classBPrimary = List.of();
         extra.classBReserve = List.of();
         extra.commitments = commitmentsOf(List.of(ID_A_PAID, ID_A_MINI, ID_PRIMARY));
         assertThatThrownBy(build(extra)::verify).isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
-                .hasMessage("Export id not derived from the freeze: " + ID_PRIMARY + " (extra in freeze)");
+                .hasMessageContaining("Class-B primary and reserve roles need different files and content");
     }
 
     @Test void theFreezeIsComparedBeforeTheInventory() throws Exception {

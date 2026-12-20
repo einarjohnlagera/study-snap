@@ -43,7 +43,7 @@ final class WholeRunZeroPairFixtures {
     static final String CLASS_B_MANIFEST = "classB.primary";
     static final KeyDefectWorkload.Parameters WORKLOAD = new KeyDefectWorkload.Parameters(
             BigDecimal.valueOf(30), BigDecimal.ONE, BigDecimal.TEN, BigDecimal.valueOf(4));
-    private static final String PARAMS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json";
+    private static final String PARAMS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json";
     private static final String NEWLINE = "\n";
     private static final String SYNTHETIC = "synthetic";
     private static final String BIOLOGY = "Biology";
@@ -297,7 +297,7 @@ final class WholeRunZeroPairFixtures {
                 stems.append(',');
                 expansion.append(',');
             }
-            stems.append("{\"stem\":\"").append(workflow).append("\",\"count\":1}");
+            stems.append("{\"stem\":\"").append(workflow).append("\",\"count\":3}");
             expansion.append("{\"workflow\":\"").append(workflow).append("\",\"stemPriority\":[\"").append(workflow)
                     .append("\"],\"initialAllocation\":{\"").append(workflow).append("\":3}}");
         }

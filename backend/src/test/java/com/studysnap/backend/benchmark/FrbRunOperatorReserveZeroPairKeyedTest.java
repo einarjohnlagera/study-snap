@@ -675,7 +675,7 @@ class FrbRunOperatorReserveZeroPairKeyedTest {
     }
 
     @Test void aMatchingDigestWithAUsableReservePairFailsBeforeAnyKeyOpen() throws Exception {
-        FrbRunManifest.Manifest m = reserveDriverManifest(true);
+        FrbRunManifest.Manifest m = reserveDriverManifest(true, false, 30);
         AtomicInteger opens = new AtomicInteger();
         Path log = m.primaries().getFirst().accessLog();
         byte[] before = "previous access-log head\n".getBytes(StandardCharsets.UTF_8);
@@ -689,7 +689,7 @@ class FrbRunOperatorReserveZeroPairKeyedTest {
         assertThat(Files.readAllBytes(log)).isEqualTo(before);
     }
 
-    @Test void theSecondReserveDeclarationIsCheckedAfterTheGenuineFirstDeclaration() throws Exception {
+    @Test void aThreeRowReserveCannotReachTheKeyReader() throws Exception {
         FrbRunManifest.Manifest m = reserveDriverManifest(true, true);
         List<String> order = FrbRunOperator.declarations(m).stream()
                 .map(ZeroPairExports.Declaration::exportId)
@@ -709,11 +709,9 @@ class FrbRunOperatorReserveZeroPairKeyedTest {
         Path log = m.primaries().getFirst().accessLog();
         byte[] before = "unchanged access-log head\n".getBytes(StandardCharsets.UTF_8);
         Files.write(log, before);
-        String result = runToReserveStep(m, opens);
-        assertThat(result).contains(EXPORT_SET_PASS,
-                "STEP reserve-zero-pair FAIL InvalidZeroPair "
-                        + "Zero-pair reserve has a fixture with a usable output on both arms")
-                .doesNotContain("STEP locks ", "STEP open ");
+        assertThatThrownBy(() -> runToReserveStep(m, opens))
+                .isInstanceOf(FreezeInventory.InvalidFreezeInventory.class)
+                .hasMessageContaining("Manifest counts differ from frozen parameters: " + WORKFLOW);
         assertThat(opens.get()).isZero();
         assertThat(Files.readAllBytes(log)).isEqualTo(before);
     }

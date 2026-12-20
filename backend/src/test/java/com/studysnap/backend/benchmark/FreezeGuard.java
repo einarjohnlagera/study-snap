@@ -9,6 +9,7 @@ import java.util.Map;
 final class FreezeGuard {
     private static final String PREREGISTRATION = "docs/claude-plans/2026-11-12-v0182-llm-migration-preregistration.md";
     private static final String PARAMETERS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json";
+    private static final String FRB_PARAMETERS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json";
     private static final String EVIDENCE_MAPPING = "backend/src/test/java/com/studysnap/backend/benchmark/evidence-mapping.json";
     private static final String PROMPTS = "backend/src/main/resources/prompts/study-pack-v1/";
     private static final String RESOURCE_ROOT = "backend/src/main/resources/";
@@ -51,7 +52,7 @@ final class FreezeGuard {
             if (!head.equals(record.gitCommit()))
                 throw new FreezeRecord.InvalidFreeze("HEAD mismatch: " + record.gitCommit() + DIFFER + head);
             match(repoRoot, PREREGISTRATION, record.preregistrationSha256());
-            match(repoRoot, PARAMETERS, record.parametersSha256());
+            matchParameters(repoRoot, record.parametersSha256());
             match(repoRoot, EVIDENCE_MAPPING, record.evidenceMappingSha256());
             for (var entry : record.manifests().entrySet()) matchExternal(entry.getKey(), entry.getValue());
             for (var entry : record.prompts().entrySet()) {
@@ -96,6 +97,15 @@ final class FreezeGuard {
         if (!file.startsWith(root.normalize())) throw new FreezeRecord.InvalidFreeze("Pinned path escapes repository: " + relative);
         String actual = Files.exists(file) ? FreezeRecord.sha256(file) : MISSING;
         if (!expected.equals(actual)) throw new FreezeRecord.InvalidFreeze(relative + HASH_SEPARATOR + expected + DIFFER + actual);
+    }
+    private static void matchParameters(Path root, String expected) throws IOException {
+        for (String relative : new String[] {PARAMETERS, FRB_PARAMETERS}) {
+            Path file = root.resolve(relative).normalize();
+            if (!file.startsWith(root.normalize()))
+                throw new FreezeRecord.InvalidFreeze("Pinned parameters path escapes repository");
+            if (Files.isRegularFile(file) && expected.equals(FreezeRecord.sha256(file))) return;
+        }
+        throw new FreezeRecord.InvalidFreeze("Frozen parameters SHA-256 differs from repository files");
     }
     private static void matchExternal(String path, String expected) throws IOException {
         Path file = Path.of(path);

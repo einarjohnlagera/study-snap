@@ -148,6 +148,10 @@ class ClassBReviewSheetOperatorLogicTest {
             }
         }
         assertThat(ClassBReviewSheetOperator.TIME).contains("ESTIMATE","planning assumption");
+        assertThat(ClassBReviewSheetOperator.TIME).doesNotContain("3.3 hours");
+        assertThat(instruction).contains("Reserve pairs come in their own batch and their pages say \"Pair i of n\"")
+                .contains("record A's four answers before you read B")
+                .doesNotContain("whether the case is a primary or a reserve").doesNotContain("3.3 hours");
     }
 
     @Test void placementShapeMutantsRefuseWithoutOutputAndAReversedPacketStillRendersByPlacement() throws Exception {

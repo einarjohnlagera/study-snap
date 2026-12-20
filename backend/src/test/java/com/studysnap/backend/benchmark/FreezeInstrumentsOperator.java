@@ -10,7 +10,7 @@ final class FreezeInstrumentsOperator {
     private FreezeInstrumentsOperator() {}
 
     static int run(Map<String, String> properties, PrintStream out) {
-        return run(properties, out, FreezeInstruments.FROZEN_CLASS_A);
+        return run(properties, out, FreezeInstruments.FROZEN_PINS);
     }
 
     static int run(Map<String, String> properties, PrintStream out, Map<String, String> classAPins) {

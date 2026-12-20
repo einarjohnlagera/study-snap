@@ -35,8 +35,9 @@ import java.util.regex.Pattern;
  * freeze file is read twice (once by the freeze loader, once to digest it); a file swapped between
  * the two reads is not detected here. (5) Both this class and its audit sibling must be merged BEFORE
  * the freeze is cut: the freeze guard requires HEAD to equal the frozen commit with a clean benchmark
- * directory. (6) The frozen manifests are screened and the class-A spot-check plan stems are required
- * to equal the frozen class-A stems; nothing here proves the manifests are good evidence.
+ * directory. (6) Frozen manifests are screened, checked for declared counts and role shape, and
+ * the spot-check plan is checked for frozen stems, preregistered counts and expansion shape; none
+ * of these checks proves the rows are good evidence.
  *
  * <p>The parameters file passed to {@link #verify} is loaded through {@code FrozenGateParameters.load},
  * which derives its repository check from the WORKING DIRECTORY, ignores the {@code repoRoot} argument
@@ -79,6 +80,11 @@ final class FreezeInventory {
             ROLE_CLASS_B_PRIMARY, ROLE_CLASS_B_RESERVE);
     private static final ObjectMapper ROW_JSON = new ObjectMapper().findAndRegisterModules();
     private static final Rational PREDECLARED_ALPHA = Rational.of(1, 100);
+    // Preregistration sections 6 and 7.3: three spot pairs per non-Long workflow,
+    // one per Long Exam subgroup (18 pairs across the eight frozen stems).
+    static final int SPOT_PAIRS_PER_WORKFLOW = 3;
+    static final int SPOT_PAIRS_PER_LONG_SUBGROUP = 1;
+    static final int TOTAL_SPOT_PAIRS = 18;
 
     private FreezeInventory() {}
 
@@ -164,7 +170,7 @@ final class FreezeInventory {
     /**
      * Verifies the inventory against the freeze, the parameters and the pinned manifests, in order:
      * (1) the inventory file, (2) the freeze, (3) the Sol refusal, (4) the parameters, (5) the arm
-     * table, (6) the manifests (digests, empty class-A reserve, leak screen, spot-check plan stems),
+     * table, (6) the manifests (digests, role shape, counts, leak screen and spot-check plan),
      * (7) the derived set, (8) set equality against the freeze and the inventory. Writes nothing.
      *
      * @param manifests roles {@code classA.primary}, {@code classA.reserve}, {@code classB.primary},
@@ -173,12 +179,23 @@ final class FreezeInventory {
      */
     static Verified verify(Path inventoryFile, String expectedInventorySha256, Path freezeFile,
                            Path parametersFile, Map<String, Path> manifests, Path repoRoot) {
+        return verify(inventoryFile, expectedInventorySha256, freezeFile, parametersFile, manifests, repoRoot, true);
+    }
+
+    /** Historical audit fixtures contain miniature manifests and are not tests of manifest shape. */
+    static Verified verifySyntheticAuditFixture(Path inventoryFile, String expectedInventorySha256, Path freezeFile,
+                           Path parametersFile, Map<String, Path> manifests, Path repoRoot) {
+        return verify(inventoryFile, expectedInventorySha256, freezeFile, parametersFile, manifests, repoRoot, false);
+    }
+
+    private static Verified verify(Path inventoryFile, String expectedInventorySha256, Path freezeFile,
+                           Path parametersFile, Map<String, Path> manifests, Path repoRoot, boolean strictShape) {
         Inventory inventory = readInventory(inventoryFile, expectedInventorySha256, repoRoot);
         FreezeRecord freeze = loadFreeze(freezeFile);
         refuseUnsupportedArms(freeze);
         FrozenGateParameters parameters = loadParameters(parametersFile, freeze);
         requireArmTable(freeze, parameters);
-        requireManifests(freeze, parameters, manifests);
+        requireManifests(freeze, parameters, manifests, strictShape);
         Set<String> classAPairs = new TreeSet<>();
         Set<String> derived = derive(freeze, parameters, classAPairs);
         Set<String> committed = new TreeSet<>(freeze.placementCommitments().keySet());
@@ -260,18 +277,22 @@ final class FreezeInventory {
     }
 
     private static void requireManifests(FreezeRecord freeze, FrozenGateParameters parameters,
-                                         Map<String, Path> manifests) {
+                                         Map<String, Path> manifests, boolean strictShape) {
         if (manifests == null) throw new InvalidFreezeInventory("Manifest roles required");
         try {
             for (String role : MANIFEST_ROLES) requirePinned(freeze, manifests, role);
+            requireDistinctClassB(manifests);
             if (!Files.readAllLines(manifests.get(ROLE_CLASS_A_RESERVE), StandardCharsets.UTF_8).isEmpty())
                 throw new InvalidFreezeInventory("Class-A reserve manifest must be empty under FRB");
+            Map<String, List<ManifestShape.Row>> shape = ManifestShape.read(manifests, InvalidFreezeInventory::new);
+            ManifestShape.unique(shape, InvalidFreezeInventory::new, true);
             Map<String, ResultsPipeline.FrozenCase> frozen = ResultsPipeline.loadCases(manifests, freeze);
             ResultsPipeline.loadReserveCases(manifests, freeze);
             screenClassA(ROLE_CLASS_A_PRIMARY, manifests.get(ROLE_CLASS_A_PRIMARY), parameters);
             screenClassB(ROLE_CLASS_B_PRIMARY, manifests.get(ROLE_CLASS_B_PRIMARY), parameters);
             screenClassB(ROLE_CLASS_B_RESERVE, manifests.get(ROLE_CLASS_B_RESERVE), parameters);
-            requirePlanStems(freeze, parameters, manifests, frozen);
+            requirePlanStems(freeze, parameters, manifests, frozen, strictShape);
+            if (strictShape) ManifestShape.counts(parameters, shape, InvalidFreezeInventory::new, true);
         } catch (ResultsPipeline.InvalidInput exception) {
             throw new InvalidFreezeInventory("Frozen manifests cannot be loaded: " + exception.getMessage(), exception);
         } catch (com.fasterxml.jackson.core.JsonProcessingException exception) {
@@ -280,6 +301,14 @@ final class FreezeInventory {
         } catch (IOException exception) {
             throw new InvalidFreezeInventory("Cannot read a frozen manifest", exception);
         }
+    }
+
+    private static void requireDistinctClassB(Map<String, Path> manifests)
+            throws IOException {
+        Path primary = manifests.get(ROLE_CLASS_B_PRIMARY).toAbsolutePath().normalize();
+        Path reserve = manifests.get(ROLE_CLASS_B_RESERVE).toAbsolutePath().normalize();
+        if (primary.equals(reserve) || FreezeRecord.sha256(primary).equals(FreezeRecord.sha256(reserve)))
+            throw new InvalidFreezeInventory("Class-B primary and reserve roles need different files and content");
     }
 
     private static Path requirePinned(FreezeRecord freeze, Map<String, Path> manifests, String role)
@@ -353,23 +382,42 @@ final class FreezeInventory {
     /** The frozen spot-check plan stem set must EQUAL the frozen class-A stem set (workflow, or workflow_subgroup). */
     private static void requirePlanStems(FreezeRecord freeze, FrozenGateParameters parameters,
                                          Map<String, Path> manifests,
-                                         Map<String, ResultsPipeline.FrozenCase> frozen) throws IOException {
+                                         Map<String, ResultsPipeline.FrozenCase> frozen,
+                                         boolean strictShape) throws IOException {
         Set<String> stems = new TreeSet<>();
         for (ResultsPipeline.FrozenCase row : frozen.values())
             if (!parameters.frbClassBWorkflows.contains(row.workflow()))
                 stems.add(row.workflow() + (row.subgroup() == null ? "" : "_" + row.subgroup()));
         Path plan = requirePinned(freeze, manifests, ROLE_SPOT_PLAN);
-        Set<String> planned;
+        ClassAEvidenceAssembler.SpotPlan spot;
         try {
-            planned = new TreeSet<>(ClassAEvidenceAssembler.spotPlan(plan).stems().keySet());
+            spot = ClassAEvidenceAssembler.spotPlan(plan);
         } catch (InvalidClassAAssembly exception) {
-            throw new InvalidFreezeInventory("Spot-check plan cannot be read: " + exception.getMessage(), exception);
+            throw new InvalidFreezeInventory("Spot-check plan cannot be read");
         }
+        Set<String> planned = new TreeSet<>(spot.stems().keySet());
         for (String stem : stems)
             if (!planned.contains(stem)) throw new InvalidFreezeInventory("Spot-check plan lacks the frozen stem: " + stem);
         for (String stem : planned)
             if (!stems.contains(stem))
                 throw new InvalidFreezeInventory("Spot-check plan names a stem outside the frozen class-A set: " + stem);
+        if (!strictShape) return;
+        int total = 0;
+        for (var entry : spot.stems().entrySet()) {
+            int required = entry.getKey().startsWith("LONG_EXAM_")
+                    ? SPOT_PAIRS_PER_LONG_SUBGROUP : SPOT_PAIRS_PER_WORKFLOW;
+            if (entry.getValue() != required)
+                throw new InvalidFreezeInventory("Spot-check count differs from preregistration: " + entry.getKey());
+            total += entry.getValue();
+        }
+        if (stems.size() == 8 && total != TOTAL_SPOT_PAIRS)
+            throw new InvalidFreezeInventory("Spot-check total differs from preregistration");
+        try {
+            ExpansionObligation.validateShape(spot,
+                    ClassAEvidenceAssembler.workflowStems(manifests.get(ROLE_CLASS_A_PRIMARY), stems));
+        } catch (InvalidClassAAssembly exception) {
+            throw new InvalidFreezeInventory("Spot-check expansion shape differs from frozen workflows");
+        }
     }
 
     private static Set<String> derive(FreezeRecord freeze, FrozenGateParameters parameters, Set<String> pairs) {

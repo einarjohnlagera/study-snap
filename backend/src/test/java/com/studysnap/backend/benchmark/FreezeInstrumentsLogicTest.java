@@ -166,8 +166,24 @@ class FreezeInstrumentsLogicTest {
             Path committed = repo.resolve("backend/src/test/resources/benchmark").resolve(name);
             listed.put(committed.toString(), FreezeRecord.sha256(committed));
         }
-        assertThat(FreezeInstruments.check(rig.record(listed), repo, rig.classADir, rig.pins))
+        Map<String, String> pins = new LinkedHashMap<>(rig.pins);
+        FreezeInstruments.CLASS_B.forEach(name -> pins.put(name, FreezeInstruments.FROZEN_PINS.get(name)));
+        assertThat(FreezeInstruments.check(rig.record(listed), repo, rig.classADir, pins))
                 .allSatisfy(result -> assertThat(result.passed()).as(result.role()).isTrue());
+        for (String name : FreezeInstruments.CLASS_B)
+            assertThat(FreezeRecord.sha256(repo.resolve("backend/src/test/resources/benchmark").resolve(name)))
+                    .isEqualTo(FreezeInstruments.FROZEN_PINS.get(name));
+    }
+
+    @ParameterizedTest @ValueSource(ints = {0, 1, 2})
+    void changedClassBBytesWithUpdatedSidecarAndFreezeStillFailOwnerPin(int index) throws Exception {
+        var rig = rig();
+        String name = FreezeInstruments.CLASS_B.get(index);
+        Path file = rig.files.get("classB:" + name);
+        Files.writeString(file, "SENTINEL_CHANGED_INSTRUMENT");
+        Files.writeString(file.resolveSibling(name + ".sha256"), FreezeRecord.sha256(file));
+        oneFailure(check(rig, rig.allListed()), "classB:" + name,
+                "differs from the digest the owner froze for this instrument");
     }
 
     @Test void pythonAndJavaAgreeOnClassBRolesAcrossCompleteAndFiveOmissions() throws Exception {

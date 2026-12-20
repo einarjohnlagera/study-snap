@@ -32,6 +32,7 @@ final class FreezeInstrumentsFixtures {
             Files.writeString(file, "synthetic instrument " + name + "\n", StandardCharsets.UTF_8);
             Files.writeString(file.resolveSibling(name + ".sha256"), FreezeRecord.sha256(file) + "\n");
             files.put("classB:" + name, file);
+            pins.put(name, FreezeRecord.sha256(file));
         }
         for (String name : List.of(FreezeInstruments.P, FreezeInstruments.S)) {
             Path file = classADir.resolve(name);

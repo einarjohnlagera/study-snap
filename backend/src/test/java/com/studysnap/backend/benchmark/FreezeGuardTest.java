@@ -21,6 +21,7 @@ class FreezeGuardTest {
     private static final String WORKFLOW = "NOTE_ADAPTIVE";
     private static final String PREREG = "docs/claude-plans/2026-11-12-v0182-llm-migration-preregistration.md";
     private static final String PARAMETERS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json";
+    private static final String FRB_PARAMETERS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json";
     private static final String MAPPING = "backend/src/test/java/com/studysnap/backend/benchmark/evidence-mapping.json";
     private static final String PROMPT = "backend/src/main/resources/prompts/study-pack-v1/system.txt";
     private static final String CHANGED = "changed";
@@ -107,8 +108,35 @@ class FreezeGuardTest {
         Fixture f = fixture();
         Files.writeString(f.parameters(), CHANGED);
         assertThatThrownBy(() -> verify(f)).isInstanceOf(FreezeRecord.InvalidFreeze.class)
-                .hasMessageContaining(PARAMETERS).hasMessageContaining(SHA);
+                .hasMessage("Frozen parameters SHA-256 differs from repository files");
         assertThat(Files.exists(f.ledger())).isFalse();
+    }
+
+    @Test void frbParametersAtTheirRealNamePassAndAnUnknownDigestFails() throws Exception {
+        Fixture f = fixture();
+        Path frb = write(f.root().resolve(FRB_PARAMETERS), "synthetic FRB bytes");
+        var json = new ObjectMapper().findAndRegisterModules();
+        var record = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(f.record().toFile());
+        record.put("parametersSha256", FreezeRecord.sha256(frb));
+        byte[] bytes = json.writeValueAsBytes(record);
+        Files.write(f.record(), bytes);
+        Files.writeString(temp.resolve(HASH_FILE), FreezeRecord.sha256(bytes));
+        assertThat(verify(f).head()).isEqualTo(HEAD);
+        record.put("parametersSha256", "0".repeat(64));
+        bytes = json.writeValueAsBytes(record);
+        Files.write(f.record(), bytes);
+        Files.writeString(temp.resolve(HASH_FILE), FreezeRecord.sha256(bytes));
+        assertThatThrownBy(() -> verify(f)).isInstanceOf(FreezeRecord.InvalidFreeze.class)
+                .hasMessage("Frozen parameters SHA-256 differs from repository files");
+    }
+
+    @Test void dirtyBenchmarkParametersFailTheGitGuard() throws Exception {
+        Fixture f = fixture();
+        new ProcessBuilder("git", "init", "-q").directory(f.root().toFile()).start().waitFor();
+        assertThatThrownBy(() -> FreezeGuard.verify(f.record(), f.root(), ARM, MODEL,
+                Map.of(MANIFEST_KEY, f.manifest()), List.of(WORKFLOW)))
+                .isInstanceOf(FreezeRecord.InvalidFreeze.class)
+                .hasMessage("Production or benchmark working tree differs from pinned commit");
     }
 
     @Test void changedEvidenceMappingRefusesBeforeLedger() throws Exception {

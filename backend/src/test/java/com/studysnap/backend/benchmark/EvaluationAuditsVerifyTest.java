@@ -229,7 +229,7 @@ class EvaluationAuditsVerifyTest {
         Path inventory = dir.resolve("inventory.json");
         Files.writeString(inventory, FreezeInventory.render(new FreezeInventory.Inventory(1,
                 new ArrayList<>(new TreeSet<>(SEVEN)))));
-        FreezeInventory.Verified verified = FreezeInventory.verify(inventory, digestOf(inventory), freeze,
+        FreezeInventory.Verified verified = FreezeInventory.verifySyntheticAuditFixture(inventory, digestOf(inventory), freeze,
                 parameters, manifests, tree);
         return new Rig(dir, tree, freeze, FreezeRecord.sha256(bytes), manifests, secrets, verified, aMini, aPaid,
                 bPrimary, bReserve);

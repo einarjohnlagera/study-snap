@@ -184,7 +184,7 @@ final class FrbRunOperator {
         Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
                 OperatorRun operator, ProvenanceCheck provenance, KeyOpener opener) {
             this(repoRoot, clock, synthetic, freezeCheck, operator, provenance, opener,
-                    synthetic ? FrbRunFixtures.instrumentPins(repoRoot) : FreezeInstruments.FROZEN_CLASS_A);
+                    synthetic ? FrbRunFixtures.instrumentPins(repoRoot) : FreezeInstruments.FROZEN_PINS);
         }
         Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
                 OperatorRun operator, ProvenanceCheck provenance) {
@@ -202,7 +202,7 @@ final class FrbRunOperator {
 
     static Environment real(Path repoRoot, Clock clock, KeyOpener opener) {
         return new Environment(repoRoot, clock, false, REAL_FREEZE_CHECK, FrbOperator::run, REAL_PROVENANCE,
-                opener, FreezeInstruments.FROZEN_CLASS_A);
+                opener, FreezeInstruments.FROZEN_PINS);
     }
 
     // ------------------------------------------------------------------ driver surface
