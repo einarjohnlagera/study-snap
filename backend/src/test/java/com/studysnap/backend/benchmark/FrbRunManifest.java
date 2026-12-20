@@ -44,7 +44,7 @@ final class FrbRunManifest {
         InvalidFrbRunManifest(String message) { super(message); }
     }
 
-    static final int SCHEMA = 1;
+    static final int SCHEMA = 2;
     static final String CLASS_A = "CLASS_A";
     static final String CLASS_B_PRIMARY = "CLASS_B_PRIMARY";
     static final List<String> ROLES = List.of(FreezeInventory.ROLE_CLASS_A_PRIMARY,
@@ -90,7 +90,8 @@ final class FrbRunManifest {
      */
     record Manifest(int schema, Path freeze, Path parameters, Path mapping, Path inventory,
             String inventorySha256, Map<String, Path> manifests, Arm baselineMini, Arm baseline41, Arm candidate,
-            Map<String, ReserveArms> reserves, Path compatibilityReports, String headCommitTime,
+            Map<String, ReserveArms> reserves, Path compatibilityReports, Path classAInstrumentsDir,
+            String headCommitTime,
             Path ownerDispositions, Path report, Path auditDirectory, Path notedHeads, String notedHeadsSha256,
             Path costReport, String costReportSha256, Assumptions costAssumptions, Path budgetManifest,
             String budgetManifestSha256, List<CostLedger> costLedgers, Facts owner, List<ZeroPair> zeroPairs,
@@ -131,6 +132,7 @@ final class FrbRunManifest {
             "ResultsPipeline.FrbRunInput.candidate=candidate",
             "ResultsPipeline.FrbRunInput.reserves=reserves",
             "ResultsPipeline.FrbRunInput.compatibilityReports=compatibilityReports",
+            "FrbRunManifest.Manifest.classAInstrumentsDir=owner-supplied external class-A instrument directory",
             "ResultsPipeline.FrbRunInput.headCommitTime=headCommitTime",
             "ResultsPipeline.FrbRunInput.ownerDispositions=ownerDispositions",
             "ResultsPipeline.FrbRunInput.report=report",
@@ -382,6 +384,8 @@ final class FrbRunManifest {
             boolean exempt = path.equals(manifest.compatibilityReports()) && path.equals(surefire);
             requireCanonical(path, root, exempt);
         }
+        if (manifest.classAInstrumentsDir() == null || !Files.isDirectory(manifest.classAInstrumentsDir()))
+            throw refuse(REFUSED_PATH);
         List<String> digests = new ArrayList<>(List.of(manifest.inventorySha256()));
         if (manifest.notedHeadsSha256() != null) digests.add(manifest.notedHeadsSha256());
         if (manifest.costReportSha256() != null) digests.add(manifest.costReportSha256());

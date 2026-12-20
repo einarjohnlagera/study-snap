@@ -58,7 +58,7 @@ class FrbRunManifestTest {
 
         assertThat(parsed).isEqualTo(manifest);
         assertThat(FrbRunManifest.render(parsed)).isEqualTo(text);
-        assertThat(text).doesNotContain("\n").startsWith("{\"schema\":1,\"freeze\":");
+        assertThat(text).doesNotContain("\n").startsWith("{\"schema\":2,\"freeze\":");
         FrbRunManifest.validate(parsed, repo);
     }
 
@@ -66,13 +66,13 @@ class FrbRunManifestTest {
         String text = FrbRunManifest.render(manifest);
 
         refusedByParse(text + "\n");
-        refusedByParse(text.replace("{\"schema\":1,", "{ \"schema\":1,"));
-        refusedByParse(text.replace("{\"schema\":1,", "{\"schema\":1,\"extra\":1,"));
-        refusedByParse(text.replace("\"schema\":1,", ""));
-        refusedByParse(text.replace("\"schema\":1", "\"schema\":\"1\""));
-        refusedByParse(text.replace("\"schema\":1", "\"schema\":1.0"));
+        refusedByParse(text.replace("{\"schema\":2,", "{ \"schema\":2,"));
+        refusedByParse(text.replace("{\"schema\":2,", "{\"schema\":2,\"extra\":1,"));
+        refusedByParse(text.replace("\"schema\":2,", ""));
+        refusedByParse(text.replace("\"schema\":2", "\"schema\":\"2\""));
+        refusedByParse(text.replace("\"schema\":2", "\"schema\":2.0"));
         refusedByParse(text.replaceFirst("\"freeze\":\"[^\"]*\"", "\"freeze\":null"));
-        refusedByParse(text.replaceFirst("\"inventorySha256\":", "\"schema\":1,\"inventorySha256\":"));
+        refusedByParse(text.replaceFirst("\"inventorySha256\":", "\"schema\":2,\"inventorySha256\":"));
         refusedByParse("");
         refusedByParse("[]");
         refusedByParse("{");
@@ -119,6 +119,26 @@ class FrbRunManifestTest {
                 .isInstanceOf(FrbRunManifest.InvalidFrbRunManifest.class);
         assertThatThrownBy(() -> FrbRunManifest.load(file, digest, null))
                 .isInstanceOf(FrbRunManifest.InvalidFrbRunManifest.class);
+    }
+
+    @Test void classAInstrumentDirectoryIsRequiredAbsoluteExternalAndAnExistingDirectory() throws Exception {
+        String canonical = FrbRunManifest.render(manifest);
+        String missing = canonical.replaceFirst(",\\\"classAInstrumentsDir\\\":\\\"[^\\\"]*\\\"", "");
+        refusedByParse(missing);
+        Path file = temp.resolve("invalid-directory-manifest.json");
+        Files.writeString(file, missing);
+        assertThatThrownBy(() -> FrbRunManifest.load(file, FreezeRecord.sha256(file), repo))
+                .isInstanceOf(FrbRunManifest.InvalidFrbRunManifest.class);
+        refusedByValidate(with(manifest, "classAInstrumentsDir", Path.of("relative/class-a")));
+        refusedByValidate(with(manifest, "classAInstrumentsDir", temp.resolve("absent-class-a")));
+        refusedByValidate(with(manifest, "classAInstrumentsDir", manifest.freeze()));
+        refusedByValidate(with(manifest, "classAInstrumentsDir", repo.resolve("inside-class-a")));
+        for (Path directory : List.of(Path.of("relative/class-a"), temp.resolve("absent-class-a"),
+                manifest.freeze())) {
+            FrbRunFixtures.write(file, with(manifest, "classAInstrumentsDir", directory));
+            assertThatThrownBy(() -> FrbRunManifest.load(file, FreezeRecord.sha256(file), repo))
+                    .isInstanceOf(FrbRunManifest.InvalidFrbRunManifest.class);
+        }
     }
 
     // ---------------------------------------------------------------- paths
@@ -169,7 +189,7 @@ class FrbRunManifestTest {
         Map<String, Path> six = new TreeMap<>(five);
         six.put("extra.role", five.get(FrbRunManifest.ROLES.get(0)));
 
-        refusedByValidate(with(manifest, "schema", 2));
+        refusedByValidate(with(manifest, "schema", 1));
         refusedByValidate(with(manifest, "manifests", four));
         refusedByValidate(with(manifest, "manifests", six));
     }
@@ -269,6 +289,7 @@ class FrbRunManifestTest {
             for (RecordComponent component : type.getRecordComponents())
                 actual.add(qualified(type) + "." + component.getName());
         }
+        actual.add("FrbRunManifest.Manifest.classAInstrumentsDir");
 
         assertThat(tableKeys).isEqualTo(actual);
     }
@@ -280,7 +301,7 @@ class FrbRunManifestTest {
         String table = FrbRunManifest.SOURCE_TABLE;
 
         for (String field : List.of("freeze", "parameters", "mapping", "manifests", "baselineMini", "baseline41",
-                "candidate", "reserves", "compatibilityReports", "headCommitTime", "ownerDispositions", "report",
+                "candidate", "reserves", "compatibilityReports", "classAInstrumentsDir", "headCommitTime", "ownerDispositions", "report",
                 "reserveRecord", "verification", "zeroPairs", "primaries", "reserveExports", "costLedgers",
                 "costReport", "notedHeads"))
             assertThat(fields).contains(field);
