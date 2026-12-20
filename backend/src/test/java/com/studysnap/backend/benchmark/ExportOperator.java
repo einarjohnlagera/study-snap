@@ -46,6 +46,8 @@ final class ExportOperator {
     private static final String FAILURE = "do not reuse the packet directory or key path after failure";
     private static final String LEAK = "private leak report exists beside the key";
     private static final String NEXT = "seal the key and packets next";
+    private static final String EXCLUSIONS_LOCATION =
+            "exclusions file written beside the key (hash it from inside the mounted volume)";
     private static final String ZERO_PAIR_NEXT = "no key, packets, seal, lock, scores or decision exist for this "
             + "export; record the digest and declare the export id at the evaluation run";
     private static final String RESERVE_ZERO_PAIR_NEXT =
@@ -95,9 +97,9 @@ final class ExportOperator {
                         arms[0], arms[1], packets, armKey, freezeFile, manifest, exportId, secret);
                 if (result.itemCount() == 0)
                     out.println(step + " ZERO_PAIR excluded=" + result.excluded().size()
-                            + " exclusionsSha256=" + result.exclusionsSha256() + " " + ZERO_PAIR_NEXT);
+                            + " " + EXCLUSIONS_LOCATION + " " + ZERO_PAIR_NEXT);
                 else out.println(step + " PASS items=" + result.itemCount() + " excluded="
-                        + result.excluded().size() + " exclusionsSha256=" + result.exclusionsSha256()
+                        + result.excluded().size() + " " + EXCLUSIONS_LOCATION
                         + " " + NEXT);
             } else {
                 Map<String, ClassBScoreAggregator.Arm> labels = new HashMap<>();
@@ -128,22 +130,20 @@ final class ExportOperator {
                             packets, armKey, freezeFile, manifest, secret, workflow, record);
                     if (result.export().manifest().isEmpty())
                         out.println(step + " ZERO_PAIR excluded=" + result.excludedArmsByCaseId().size()
-                                + " exclusionsSha256=" + result.exclusionsSha256() + " " + RESERVE_ZERO_PAIR_NEXT);
+                                + " " + EXCLUSIONS_LOCATION + " " + RESERVE_ZERO_PAIR_NEXT);
                     else out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
                             + result.excludedArmsByCaseId().size() + " pairs="
-                            + result.export().manifest().size() / 2 + " exclusionsSha256="
-                            + result.exclusionsSha256() + " " + NEXT);
+                            + result.export().manifest().size() / 2 + " " + EXCLUSIONS_LOCATION + " " + NEXT);
                 } else {
                     called = true;
                     var result = ClassBBlindPacketExport.exportScoped(sources, labels,
                             packets, armKey, freezeFile, manifest, secret);
                     if (result.export().manifest().isEmpty())
                         out.println(step + " ZERO_PAIR excluded=" + result.excludedArmsByCaseId().size()
-                                + " exclusionsSha256=" + result.exclusionsSha256() + " " + ZERO_PAIR_NEXT);
+                                + " " + EXCLUSIONS_LOCATION + " " + ZERO_PAIR_NEXT);
                     else out.println(step + " PASS items=" + result.export().manifest().size() + " excluded="
                             + result.excludedArmsByCaseId().size() + " pairsByWorkflow="
-                            + pairsByWorkflow(result.export()) + " exclusionsSha256="
-                            + result.exclusionsSha256() + " " + NEXT);
+                            + pairsByWorkflow(result.export()) + " " + EXCLUSIONS_LOCATION + " " + NEXT);
                 }
             }
         } catch (Exception failure) {

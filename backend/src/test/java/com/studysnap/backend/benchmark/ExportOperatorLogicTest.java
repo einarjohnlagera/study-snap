@@ -47,6 +47,7 @@ class ExportOperatorLogicTest {
     private static final String CASE_P = "case-p";
     private static final String BASE = "backend/src/test/java/com/studysnap/backend/benchmark/";
     private static final String EXCLUSIONS = ".exclusions.jsonl";
+    private static final String EXCLUSIONS_LOCATION = "exclusions file written beside the key (hash it from inside the mounted volume)";
     @TempDir Path temp;
 
     private record Fixture(Map<String, String> props, Path root, Path freeze, Path manifest,
@@ -216,6 +217,8 @@ class ExportOperatorLogicTest {
         return output;
     }
     private static void assertSafe(Fixture f, String output) {
+        assertThat(Pattern.compile("\\b[0-9a-fA-F]{64}\\b").matcher(output).find()).isFalse();
+        assertThat(output).doesNotContain("exclusionsSha256=");
         assertThat(output).doesNotContain(f.root().toString(), f.secret().hex(), "Scoped export",
                 "Scoped class", "Scoped receipt", "Packet would", "Written packet", CASE_A, CASE_B, CASE_P,
                 "tip-a", "ask-a", "/", ".jsonl");
@@ -247,7 +250,7 @@ class ExportOperatorLogicTest {
         Fixture f = classA();
         String output = run(f.props());
         String emptyFileDigest = FreezeRecord.sha256(new byte[0]);
-        assertThat(output).contains("class-a PASS items=2 excluded=0 exclusionsSha256=" + emptyFileDigest + " ");
+        assertThat(output).contains("class-a PASS items=2 excluded=0 " + EXCLUSIONS_LOCATION);
         Path emptyExclusions = f.key().resolveSibling(f.key().getFileName() + EXCLUSIONS);
         assertThat(Files.size(emptyExclusions)).isZero();
         assertThat(IntegritySupport.detachedHash(emptyExclusions)).isEqualTo(emptyFileDigest);
@@ -269,14 +272,14 @@ class ExportOperatorLogicTest {
         assertThat(output).doesNotContain(MINI, LUNA);
     }
 
-    @Test void classAOneExcludedFixtureCountsAndPrintsTheExactExclusionsDigest() throws Exception {
+    @Test void classAOneExcludedFixtureCountsWithoutPrintingTheExclusionsDigest() throws Exception {
         Fixture f = classA(ASpec.single().with(
                 new ACase(CASE_B, ClassACaseManifest.Workflow.NOTE_ADAPTIVE, true)));
         String output = run(f.props());
         Path exclusions = f.key().resolveSibling(f.key().getFileName() + EXCLUSIONS);
         assertThat(Files.isRegularFile(exclusions)).isTrue();
-        assertThat(output).contains("class-a PASS items=2 excluded=1 exclusionsSha256="
-                + IntegritySupport.detachedHash(exclusions) + " ");
+        assertThat(output).contains("class-a PASS items=2 excluded=1 " + EXCLUSIONS_LOCATION)
+                .doesNotContain(IntegritySupport.detachedHash(exclusions), MINI, LUNA);
         assertThat(items(f.packets())).isEqualTo(2);
         assertSafe(f, output);
     }
@@ -285,14 +288,14 @@ class ExportOperatorLogicTest {
         Fixture whole = classA(ASpec.single().with(
                 new ACase(CASE_P, ClassACaseManifest.Workflow.PLAN_ADAPTIVE, true)));
         String output = run(whole.props());
-        assertThat(output).contains("class-a PASS items=2 excluded=1 exclusionsSha256=");
+        assertThat(output).contains("class-a PASS items=2 excluded=1 " + EXCLUSIONS_LOCATION);
         assertSafe(whole, output);
         Fixture none = classA(new ASpec(List.of(
                 new ACase(CASE_A, ClassACaseManifest.Workflow.NOTE_ADAPTIVE, true)), false, true, null));
         // ENG-25c-1a: a class-A export in which no case is paired is no longer refused; it writes only the
         // exclusions file and detached hash and prints ZERO_PAIR (never PASS).
         String zero = run(none.props());
-        assertThat(zero).contains("class-a ZERO_PAIR excluded=1 exclusionsSha256=").doesNotContain("PASS");
+        assertThat(zero).contains("class-a ZERO_PAIR excluded=1 " + EXCLUSIONS_LOCATION).doesNotContain("PASS");
         Path exclusions = none.key().resolveSibling(none.key().getFileName() + EXCLUSIONS);
         assertThat(Files.isRegularFile(exclusions)).isTrue();
         assertThat(Files.exists(none.key())).isFalse();
@@ -435,13 +438,14 @@ class ExportOperatorLogicTest {
 
     // ---------------------------------------------------------------- class B
 
-    @Test void classBUsesManyToOneLabelsAndPrintsExclusionDigestAndPairCounts() throws Exception {
+    @Test void classBUsesManyToOneLabelsAndPrintsOnlyExclusionAndPairCounts() throws Exception {
         Fixture f = classB(Map.of(LUNA, Map.of(ScopedClassBFixtureBuilder.TIP_A,
                 ScopedClassBFixtureBuilder.Spec.failed())));
         String output = run(f.props());
         assertThat(output).contains("class-b-primary PASS items=6 excluded=1 pairsByWorkflow={ASK_COMPANION=1, STUDY_TIP=2}");
-        assertThat(output).contains("exclusionsSha256=" + IntegritySupport.detachedHash(
-                f.key().resolveSibling(f.key().getFileName() + EXCLUSIONS)) + " ");
+        assertThat(output).contains(EXCLUSIONS_LOCATION)
+                .doesNotContain(IntegritySupport.detachedHash(
+                        f.key().resolveSibling(f.key().getFileName() + EXCLUSIONS)), MINI, PAID, LUNA);
         assertThat(items(f.packets())).isEqualTo(6);
         assertSafe(f, output);
         assertThat(output).doesNotContain(MINI, PAID, LUNA);
@@ -460,7 +464,7 @@ class ExportOperatorLogicTest {
         // ENG-25c-2a: a class-B export in which no fixture is paired is no longer refused; it writes only the
         // exclusions file and detached hash and prints ZERO_PAIR (never PASS).
         String zero = run(none.props());
-        assertThat(zero).contains("class-b-primary ZERO_PAIR excluded=4 exclusionsSha256=").doesNotContain("PASS");
+        assertThat(zero).contains("class-b-primary ZERO_PAIR excluded=4 " + EXCLUSIONS_LOCATION).doesNotContain("PASS");
         Path exclusions = none.key().resolveSibling(none.key().getFileName() + EXCLUSIONS);
         assertThat(Files.isRegularFile(exclusions)).isTrue();
         assertThat(Files.exists(IntegritySupport.detached(exclusions))).isTrue();
@@ -477,8 +481,8 @@ class ExportOperatorLogicTest {
                                 IntegritySupport.JSON.getNodeFactory().textNode("recovered answer")),
                         ScopedClassBFixtureBuilder.RepeatSpec.bad()))));
         String output = run(f.props());
-        assertThat(output).contains("items=8 excluded=0 pairsByWorkflow={ASK_COMPANION=1, STUDY_TIP=3} exclusionsSha256="
-                + FreezeRecord.sha256(new byte[0]) + " ");
+        assertThat(output).contains("items=8 excluded=0 pairsByWorkflow={ASK_COMPANION=1, STUDY_TIP=3} " + EXCLUSIONS_LOCATION)
+                .doesNotContain(FreezeRecord.sha256(new byte[0]));
         assertThat(Files.size(f.key().resolveSibling(f.key().getFileName() + EXCLUSIONS))).isZero();
         assertThat(Files.readString(f.packets().resolve(TIP + ".jsonl"))).contains("recovered answer");
         Fixture omitted = classB(Map.of(LUNA, Map.of(ScopedClassBFixtureBuilder.TIP_A,
@@ -631,7 +635,7 @@ class ExportOperatorLogicTest {
         try { ExportOperator.run(reserve, new PrintStream(reserveOutput, true, StandardCharsets.UTF_8), Clock.systemUTC()); }
         catch (AssertionError error) { throw new AssertionError(reserveOutput.toString(StandardCharsets.UTF_8), error); }
         assertThat(reserveOutput.toString(StandardCharsets.UTF_8))
-                .contains("class-b-reserve PASS items=", "pairs=", "exclusionsSha256=", "seal the key and packets next")
+                .contains("class-b-reserve PASS items=", "pairs=", EXCLUSIONS_LOCATION, "seal the key and packets next")
                 .doesNotContain("FAIL", "CLASS_B_RESERVE_SCOPED_EXPORT_NOT_AVAILABLE");
         assertThat(Files.isRegularFile(reserveRoot.resolve("arm.jsonl"))).isTrue();
         Map<String, String> mismatch = new HashMap<>(reserve);

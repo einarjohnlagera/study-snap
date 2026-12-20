@@ -32,11 +32,11 @@ class ZeroPairClassBNoReserveTest {
         var built = ZeroPairClassBFixtures.build(temp, 3, ZeroPairClassBFixtures.FRESH_FAILS);
         Path out = built.root.resolve("operator-out");
         String output = run(built.operatorProperties(out));
-        assertThat(output).contains("class-b-primary ZERO_PAIR excluded=3 exclusionsSha256=")
+        assertThat(output).contains("class-b-primary ZERO_PAIR excluded=3 exclusions file written beside the key (hash it from inside the mounted volume)")
                 .doesNotContain("PASS").doesNotContain(built.root.toString());
         Path exclusions = out.resolve("arm.jsonl.exclusions.jsonl");
         assertThat(Files.isRegularFile(exclusions)).isTrue();
-        assertThat(output).contains(IntegritySupport.detachedHash(exclusions));
+        assertThat(output).doesNotContain(IntegritySupport.detachedHash(exclusions));
         assertThat(Files.exists(out.resolve("arm.jsonl"))).isFalse();
         assertThat(Files.exists(PlacementSidecar.beside(out.resolve("arm.jsonl")))).isFalse();
         assertThat(Files.exists(out.resolve("packets"))).isFalse();
