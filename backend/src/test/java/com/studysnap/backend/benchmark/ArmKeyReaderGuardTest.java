@@ -88,7 +88,7 @@ class ArmKeyReaderGuardTest {
     private static final Set<String> NEW_OPERATOR_TESTS = Set.of("FrbRunOperatorTest.java",
             "PilotEvaluationOperatorTest.java", "PilotReviewSheetOperatorTest.java",
             "PilotRatingsListConverterTest.java", "ClassBReviewSheetOperatorTest.java",
-            "ClassBScoreListConverterTest.java");
+            "ClassBScoreListConverterTest.java", "FreezeInstrumentsOperatorTest.java");
     /** ENG-45b: test files scanned even though they are not llm.benchmark operator entry points. */
     private static final Set<String> ALWAYS_SCANNED_TESTS = Set.of("PilotFixtureOperatorTest.java");
     private static final String PILOT_EVALUATION_RETIRE = "Retain while PilotEvaluationOperatorTest is the pilot keyed driver";
@@ -465,6 +465,33 @@ class ArmKeyReaderGuardTest {
             if (Files.readString(dir.resolve(name + "LogicTest.java")).contains("llm.benchmark"))
                 fail("Class-B logic test must not be an entry point: " + name);
         }
+    }
+
+    @Test void freezeInstrumentCheckAndOperatorAreKeyFreeAndTheirEntryPointIsScanned() throws IOException {
+        Path dir = directory();
+        for (String name : List.of("FreezeInstruments", "FreezeInstrumentsOperator")) {
+            String source = stripComments(Files.readString(dir.resolve(name + ".java")));
+            if (!scan(source).isEmpty()) fail("Freeze instrument class has a key reader: " + name);
+            for (String read : READ_FAMILY) {
+                int at = source.indexOf(read);
+                while (at >= 0) {
+                    int end = source.indexOf(';', at);
+                    String argument = source.substring(at + read.length(), end < 0 ? source.length() : end);
+                    if (argument.toLowerCase(java.util.Locale.ROOT).contains("key"))
+                        fail("Freeze instrument class reads a key-named path: " + name);
+                    at = source.indexOf(read, at + read.length());
+                }
+            }
+            for (String forbidden : List.of("ArmKeyAccess." + "open(", "Pilot" + "Key",
+                    "PlacementSidecar." + "load(", ".placement.json", "ClassBScoreAggregator"))
+                if (source.contains(forbidden)) fail("Freeze instrument class calls forbidden reader: " + name);
+        }
+        String entry = Files.readString(dir.resolve("FreezeInstrumentsOperatorTest.java"));
+        if (!operatorEntryPoint(entry) || !scan(entry).isEmpty())
+            fail("Freeze instrument entry point escaped scan");
+        for (String name : List.of("FreezeInstrumentsLogicTest", "FreezeInstrumentsOperatorLogicTest"))
+            if (Files.readString(dir.resolve(name + ".java")).contains("llm.benchmark"))
+                fail("Freeze instrument logic test must not be an entry point: " + name);
     }
 
     @Test void noPackageFileReferencesTheKeyGateAsAMethodReference() throws IOException {
