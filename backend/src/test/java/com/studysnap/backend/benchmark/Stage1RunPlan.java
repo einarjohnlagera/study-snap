@@ -432,7 +432,7 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                 throw new InvalidRunPlan("Case identifier must be opaque and short: " + file);
             String workflow = json.path("workflow").asText();
             workflow = workflowName(workflow);
-            if (json.path(RESERVE).asBoolean(!reserve) != reserve || !ids.add(id))
+            if (!ManifestShape.validFlag(json, key) || !ids.add(id))
                 throw new InvalidRunPlan("Invalid reserve flag or duplicate case in " + file);
             List<BlindLeakRules.Hit> hits = isA
                     ? BlindLeakRules.screenClassAFrozenInput(JSON.readValue(line, ClassACaseManifest.Case.class))
@@ -457,30 +457,17 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
     }
 
     private void validateCounts(Map<String, List<Row>> byFile) throws IOException {
-        Set<String> ids = new HashSet<>();
-        for (String key : FILE_ORDER) for (Row row : byFile.get(key))
-            if (!ids.add(row.id())) throw new InvalidRunPlan("Duplicate case across manifests: " + row.id());
-        for (var entry : parameters.workflows.entrySet()) {
-            String workflow = entry.getKey();
-            int primary = byFile.get(CLASS_A_PRIMARY).stream().filter(row -> workflow.equals(row.workflow())).toList().size()
-                    + byFile.get(CLASS_B_PRIMARY).stream().filter(row -> workflow.equals(row.workflow())).toList().size();
-            int reserve = byFile.get(CLASS_A_RESERVE).stream().filter(row -> workflow.equals(row.workflow())).toList().size()
-                    + byFile.get(CLASS_B_RESERVE).stream().filter(row -> workflow.equals(row.workflow())).toList().size();
-            boolean classAUnderFrb = parameters.frbEnabled && !parameters.frbClassBWorkflows.contains(workflow);
-            int expectedReserve = classAUnderFrb ? 0 : parameters.reserveSize;
-            if (primary != entry.getValue().primarySize() || reserve != expectedReserve)
-                throw new InvalidRunPlan("Manifest counts differ from frozen parameters: " + workflow);
-            if (!entry.getValue().subgroups().isEmpty()) {
-                for (var subgroup : entry.getValue().subgroups().entrySet()) {
-                    int primarySubgroup = subgroupCount(byFile.get(CLASS_A_PRIMARY), workflow, subgroup.getKey());
-                    int reserveSubgroup = subgroupCount(byFile.get(CLASS_A_RESERVE), workflow, subgroup.getKey());
-                    if (primarySubgroup != subgroup.getValue()
-                            || reserveSubgroup != (classAUnderFrb ? 0 : subgroup.getValue()))
-                        throw new InvalidRunPlan("Subgroup allocation differs from freeze: "
-                                + workflow + "/" + subgroup.getKey());
-                }
+        Map<String, List<ManifestShape.Row>> shape = new LinkedHashMap<>();
+        for (String role : FILE_ORDER) {
+            List<ManifestShape.Row> rows = new ArrayList<>();
+            for (Row row : byFile.get(role)) {
+                JsonNode json = JSON.readTree(row.raw());
+                rows.add(new ManifestShape.Row(row.id(), row.workflow(),
+                        json.path("subgroup").isTextual() ? json.path("subgroup").asText() : null));
             }
+            shape.put(role, rows);
         }
+        ManifestShape.counts(parameters, shape, InvalidRunPlan::new, false);
         Map<String, List<Row>> aWorkflows = new HashMap<>();
         for (Row row : byFile.get(CLASS_A_PRIMARY))
             aWorkflows.computeIfAbsent(row.workflow(), ignored -> new ArrayList<>()).add(row);
@@ -501,14 +488,6 @@ final class Stage1RunPlan implements StageRunner.RunPlanProvider {
                 throw new InvalidRunPlan("Class-A level or stratum allocation differs from preregistration: "
                         + entry.getKey());
         }
-    }
-
-    private static int subgroupCount(List<Row> rows, String workflow, String subgroup) throws IOException {
-        int count = 0;
-        for (Row row : rows)
-            if (workflow.equals(row.workflow()) && subgroup.equals(JSON.readTree(row.raw()).path("subgroup").asText()))
-                count++;
-        return count;
     }
 
     private static Config readConfig() {

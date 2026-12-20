@@ -39,7 +39,7 @@ class FrbPipelineTest {
     private static final String HEAD = "a".repeat(40);
     private static final String PREREG = "docs/claude-plans/2026-11-12-v0182-llm-migration-preregistration.md";
     private static final String PROMPT = "backend/src/main/resources/prompts/study-pack-v1/system.txt";
-    private static final String PARAMS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates.json";
+    private static final String PARAMS = "backend/src/test/java/com/studysnap/backend/benchmark/frozen-route-gates-frb.json";
     private static final String MAPPING = "backend/src/test/java/com/studysnap/backend/benchmark/evidence-mapping.json";
     private static final Map<String, ClassBScoreFiles.ScorerKind> SCORERS =
             Map.of(HUMAN, ClassBScoreFiles.ScorerKind.HUMAN);
@@ -121,11 +121,11 @@ class FrbPipelineTest {
         Path aReserve = write(temp.resolve("a-reserve.jsonl"), "");
         List<String> bRows = new ArrayList<>();
         for (String id : primaryBIds)
-            bRows.add(JSON.writeValueAsString(Map.of("fixtureId", id, "workflow", TIP)));
+            bRows.add(JSON.writeValueAsString(Map.of("fixtureId", id, "workflow", TIP, "reserve", false)));
         Path bPrimary = write(temp.resolve("b-primary.jsonl"), String.join("\n", bRows) + "\n");
         List<String> reserveRows = new ArrayList<>();
         for (int i = 0; i < 30; i++) reserveRows.add(JSON.writeValueAsString(
-                Map.of("fixtureId", "reserve-" + i, "workflow", TIP)));
+                Map.of("fixtureId", "reserve-" + i, "workflow", TIP, "reserve", true)));
         Path bReserve = write(temp.resolve("b-reserve.jsonl"), String.join("\n", reserveRows) + "\n");
         Map<String, Path> manifests = Map.of("classA.primary", aPrimary, "classA.reserve", aReserve,
                 "classB.primary", bPrimary, "classB.reserve", bReserve);

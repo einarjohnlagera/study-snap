@@ -35,7 +35,7 @@ class FrbRunOperatorKeyedTest {
         FrbRunOperator.Environment environment = new FrbRunOperator.Environment(temp, CLOCK, false,
                 FrbRunOperator.REAL_FREEZE_CHECK, FrbOperator::run, FrbRunOperator.REAL_PROVENANCE,
                 FrbRunOperator.REFUSING_OPENER);
-        assertThat(environment.instrumentPins()).isEqualTo(FreezeInstruments.FROZEN_CLASS_A);
+        assertThat(environment.instrumentPins()).isEqualTo(FreezeInstruments.FROZEN_PINS);
     }
 
     @Test void theRealEnvironmentUsesTheRealChecksAndTheSuppliedOpener() {
@@ -46,7 +46,7 @@ class FrbRunOperatorKeyedTest {
         assertThat(environment.freezeCheck()).isSameAs(FrbRunOperator.REAL_FREEZE_CHECK);
         assertThat(environment.provenance()).isSameAs(FrbRunOperator.REAL_PROVENANCE);
         assertThat(environment.opener()).isSameAs(opener);
-        assertThat(environment.instrumentPins()).isEqualTo(FreezeInstruments.FROZEN_CLASS_A);
+        assertThat(environment.instrumentPins()).isEqualTo(FreezeInstruments.FROZEN_PINS);
         assertThat(FrbRunOperator.real(temp, CLOCK).opener()).isSameAs(FrbRunOperator.REFUSING_OPENER);
     }
 
@@ -116,7 +116,7 @@ class FrbRunOperatorKeyedTest {
             PairMap pairs = PairMap.fromPackets(files.resolve("packets"));
             PairSampler.draw(SeedStreamRegistry.load(seed), new DrawLog(draw), pairs, "NOTE_ADAPTIVE",
                     SeedStreamRegistry.SPOT_CHECK, 1,
-                    pairs.pairs().stream().map(PairMap.Pair::id).toList(), 1, "2026-11-16T00:00:30Z");
+                    pairs.pairs().stream().map(PairMap.Pair::id).toList(), 3, "2026-11-16T00:00:30Z");
             if (corruptFinding != null) {
                 Path corrupt = switch (corruptFinding) {
                     case "p" -> p;
@@ -249,7 +249,7 @@ class FrbRunOperatorKeyedTest {
             DrawLog.Entry entry = PairSampler.draw(SeedStreamRegistry.load(registry), new DrawLog(draw), pairs,
                     workflow, SeedStreamRegistry.SPOT_CHECK, 1,
                     pairs.pairs().stream().map(PairMap.Pair::id)
-                            .filter(id -> workflow.equals(pairs.workflowOf(id))).toList(), 1,
+                            .filter(id -> workflow.equals(pairs.workflowOf(id))).toList(), 3,
                     "2026-11-16T00:00:30Z");
             selected.addAll(entry.selectedPairIds());
         }

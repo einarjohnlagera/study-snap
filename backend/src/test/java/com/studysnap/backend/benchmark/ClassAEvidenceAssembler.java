@@ -155,7 +155,12 @@ final class ClassAEvidenceAssembler {
                         presentWorkflowStems, Set.of(decisionFile));
                 digests.file(ROLE_EXPANSION_DECISION, decisionFile, () -> null);
             }
-            Scope scope = scope(all, freeze, export.key(), plan.stems().keySet());
+            Set<String> excludedScopeIds = export.key().placement() != null
+                    ? export.key().placement().excluded().stream().map(PlacementSidecar.Excluded::caseId)
+                            .collect(java.util.stream.Collectors.toSet())
+                    : AdjudicatedConverter.exclusions(export.exclusionsFileOrNull(),
+                            export.expectedExclusionsSha256OrNull()).keySet();
+            Scope scope = scope(all, freeze, export.key(), stems, excludedScopeIds);
             if (export.exclusionsFileOrNull() != null)
                 digests.file(ROLE_EXCLUSIONS, export.exclusionsFileOrNull(), () -> null);
             AdjudicatedLoaded facts = AdjudicatedConverter.classAWithDeclaredPending(export.key(), Map.copyOf(statuses), pairs,
@@ -352,6 +357,28 @@ final class ClassAEvidenceAssembler {
         return result;
     }
 
+    /** Narrow, key-free baseline scope check; the production call also accounts for sealed exclusions. */
+    static void requireBaselineStemScope(Path manifestFile, FreezeRecord freeze,
+                                         String baseline, Set<String> stems) throws IOException {
+        requireBaselineStemScope(manifest(manifestFile), freeze, baseline, stems, Set.of());
+    }
+
+    private static void requireBaselineStemScope(Map<String, FrozenRow> all, FreezeRecord freeze,
+                                                  String baseline, Set<String> stems, Set<String> excludedIds) {
+        Set<String> expected = new HashSet<>();
+        Set<String> accounted = new HashSet<>(stems);
+        for (String id : excludedIds) {
+            FrozenRow row = all.get(id);
+            if (row != null) accounted.add(row.stem());
+        }
+        all.values().forEach(row -> {
+            String mapped = freeze.arms().get(PAID).workflows().contains(row.workflow()) ? PAID : MINI;
+            if (mapped.equals(baseline)) expected.add(row.stem());
+        });
+        if (expected.isEmpty() || !expected.equals(accounted))
+            throw new InvalidClassAAssembly("Export stems differ from frozen baseline scope");
+    }
+
     static Map<String, Set<String>> workflowStems(Path manifestFile, Set<String> stems) throws IOException {
         return workflowStems(manifest(manifestFile), stems);
     }
@@ -420,7 +447,7 @@ final class ClassAEvidenceAssembler {
     }
 
     private static Scope scope(Map<String, FrozenRow> all, FreezeRecord freeze,
-            ArmKeyAccess.OpenedKey opened, Set<String> stems) {
+            ArmKeyAccess.OpenedKey opened, Set<String> stems, Set<String> excluded) {
         Set<String> labels = new HashSet<>();
         opened.rows().forEach(row -> labels.add(row.arm()));
         String baseline = labels.contains(PAID) ? PAID : MINI;
@@ -431,17 +458,14 @@ final class ClassAEvidenceAssembler {
             throw new InvalidClassAAssembly("Export arm is absent from freeze");
         Set<String> ids = new LinkedHashSet<>();
         Map<String, Integer> widths = new LinkedHashMap<>();
-        Set<String> expectedStems = new HashSet<>();
         all.forEach((id, row) -> {
             String mapped = freeze.arms().get(PAID).workflows().contains(row.workflow()) ? PAID : MINI;
             if (mapped.equals(baseline)) {
                 ids.add(id);
                 widths.put(id, row.width());
-                expectedStems.add(row.stem());
             }
         });
-        if (ids.isEmpty() || !expectedStems.equals(stems))
-            throw new InvalidClassAAssembly("Export stems differ from frozen baseline scope");
+        requireBaselineStemScope(all, freeze, baseline, stems, excluded);
         return new Scope(Set.copyOf(ids), Map.copyOf(widths));
     }
 

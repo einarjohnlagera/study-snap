@@ -28,6 +28,26 @@ final class ExpansionObligation {
     }
     private ExpansionObligation() {}
 
+    /** Source-free part of the obligation, also enforced before any evidence is generated. */
+    static void validateShape(ClassAEvidenceAssembler.SpotPlan plan, Map<String, Set<String>> workflowStems) {
+        if (plan == null || workflowStems == null || !plan.expansion().keySet().equals(workflowStems.keySet()))
+            throw new InvalidClassAAssembly("Expansion plan workflows differ from export");
+        for (var workflow : workflowStems.entrySet()) {
+            ClassAEvidenceAssembler.ExpansionPlan frozen = plan.expansion().get(workflow.getKey());
+            if (frozen == null || !new HashSet<>(frozen.stemPriority()).equals(workflow.getValue())
+                    || frozen.stemPriority().size() != workflow.getValue().size()
+                    || !frozen.initialAllocation().keySet().equals(workflow.getValue()))
+                throw new InvalidClassAAssembly("Expansion plan stems differ from export: " + workflow.getKey());
+            Map<String, Integer> capacity = new LinkedHashMap<>();
+            for (String stem : workflow.getValue()) capacity.put(stem, K_REQ);
+            try {
+                ExpansionAllocation.allocate(frozen.initialAllocation(), frozen.stemPriority(), capacity, K_REQ);
+            } catch (InvalidExpansionAllocation exception) {
+                throw new InvalidClassAAssembly("Invalid expansion plan allocation");
+            }
+        }
+    }
+
     static Map<String, Disclosure> verify(ClassAEvidenceAssembler.SpotPlan plan,
             Map<String, Set<String>> workflowStems, PairMap pairs, ReviewSets sets,
             Map<String, QuestionStatus> statuses, List<DrawLog.Entry> entries, SeedStreamRegistry registry) {
@@ -41,8 +61,7 @@ final class ExpansionObligation {
         if (plan == null || workflowStems == null || pairs == null || sets == null
                 || statuses == null || entries == null || registry == null || absentStems == null)
             throw new InvalidClassAAssembly("Expansion obligation inputs required");
-        if (!plan.expansion().keySet().equals(workflowStems.keySet()))
-            throw new InvalidClassAAssembly("Expansion plan workflows differ from export");
+        validateShape(plan, workflowStems);
         Set<String> spotSelections = new HashSet<>();
         for (DrawLog.Entry entry : entries) if (entry.purpose().equals(SeedStreamRegistry.SPOT_CHECK))
             spotSelections.addAll(entry.selectedPairIds());
@@ -51,10 +70,6 @@ final class ExpansionObligation {
         for (var workflow : workflowStems.entrySet()) {
             String name = workflow.getKey();
             ClassAEvidenceAssembler.ExpansionPlan frozen = plan.expansion().get(name);
-            if (frozen == null || !new HashSet<>(frozen.stemPriority()).equals(workflow.getValue())
-                    || frozen.stemPriority().size() != workflow.getValue().size()
-                    || !frozen.initialAllocation().keySet().equals(workflow.getValue()))
-                throw new InvalidClassAAssembly("Expansion plan stems differ from export: " + name);
             Map<String, Integer> capacity = new LinkedHashMap<>();
             for (String stem : frozen.stemPriority()) {
                 Set<String> frame = sets.frameByStem().get(stem);
