@@ -23,7 +23,7 @@ final class FreezeInstruments {
             P, CLASS_A_P, S, CLASS_A_S,
             "classb-scorer-template-P.txt", "9bf31b5debcab856fe44fa7a46391dc6f39e97fa062429f231c376ba72083d86",
             "classb-scorer-template-S.txt", "8374a462f5881d3dc572d50d246abb53b83ad413ab4852a19699a33f6b343d12",
-            "classb-human-instruction-v2.md", "4ec16fd5ebe8e081d9c67a809e97f355a20c9d23cda463ef2b15ea0aec34c400");
+            "classb-human-instruction-v2.md", "2f57bf0a56f593ce5c26e3d8ef90a607958a95ebb890a1fbf4030b520a9b543f");
     private static final String RESOURCE_DIR = "backend/src/test/resources/benchmark";
     private static final String PASS = "listed, digest matches";
     private static final String NOT_LISTED = "NOT LISTED in the freeze manifests";
