@@ -28,10 +28,41 @@ final class FrbRunFixtures {
     static final String RESERVE_ID = "CLASS_B_RESERVE:STUDY_TIP";
     private static final String TIP = WholeRunZeroPairFixtures.TIP;
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
+    private static final Map<Path, Map<String, String>> INSTRUMENT_PINS = new java.util.concurrent.ConcurrentHashMap<>();
     private FrbRunFixtures() {}
 
+    record Instruments(Path classADir, Map<String, String> entries, Map<String, String> pins) {}
+
+    /** Five synthetic scorer files and their separate, pre-mutation class-A pins. */
+    static Instruments instruments(Path repoRoot, Path ownerRoot) throws IOException {
+        Path classADir = Files.createDirectories(ownerRoot.resolve("class-a-instruments"));
+        Path classBDir = Files.createDirectories(repoRoot.resolve("backend/src/test/resources/benchmark"));
+        Map<String, String> entries = new LinkedHashMap<>();
+        Map<String, String> pins = new LinkedHashMap<>();
+        for (String name : FreezeInstruments.CLASS_B) {
+            Path file = Files.writeString(classBDir.resolve(name), "synthetic scorer SENTINEL_INSTRUMENT_BYTES " + name + "\n");
+            String digest = FreezeRecord.sha256(file);
+            Files.writeString(file.resolveSibling(name + ".sha256"), digest + "\n");
+            entries.put(file.toString(), digest);
+        }
+        for (String name : List.of(FreezeInstruments.P, FreezeInstruments.S)) {
+            Path file = Files.writeString(classADir.resolve(name), "synthetic scorer SENTINEL_INSTRUMENT_BYTES " + name + "\n");
+            String digest = FreezeRecord.sha256(file);
+            entries.put(file.toString(), digest);
+            pins.put(name, digest);
+        }
+        INSTRUMENT_PINS.put(repoRoot, Map.copyOf(pins));
+        return new Instruments(classADir, Map.copyOf(entries), Map.copyOf(pins));
+    }
+
+    static Map<String, String> instrumentPins(Path repoRoot) {
+        Map<String, String> pins = INSTRUMENT_PINS.get(repoRoot);
+        if (pins == null) throw new IllegalStateException("Synthetic instrument pins missing");
+        return pins;
+    }
+
     record Whole(WholeRunZeroPairFixtures.Built built, WholeRunZeroPairFixtures.Exports exports, Path inventory,
-            String inventorySha256, Path exportsDirectory) {
+            String inventorySha256, Path exportsDirectory, Instruments instruments) {
         Map<String, Path> five() {
             Map<String, Path> five = new HashMap<>(built.run.manifests());
             return Collections.unmodifiableMap(five);
@@ -45,6 +76,7 @@ final class FrbRunFixtures {
     static Whole whole(Path temp, WholeRunZeroPairFixtures.Plan plan) throws Exception {
         WholeRunZeroPairFixtures.Built built = WholeRunZeroPairFixtures.build(temp,
                 new WholeRunZeroPairFixtures.Sizes(10, 10, 10), true, true, plan);
+        Instruments instruments = instruments(built.run.repoRoot(), built.root);
         Path freezeFile = built.run.freeze();
         FreezeRecord old = FreezeRecord.load(freezeFile);
         Map<String, FreezeRecord.Arm> arms = new LinkedHashMap<>(old.arms());
@@ -57,7 +89,7 @@ final class FrbRunFixtures {
         Map<String, String> commitments = new LinkedHashMap<>(old.placementCommitments());
         commitments.put(RESERVE_ID, new PlacementSecret(new byte[32]).commitment());
         FreezeRecord updated = new FreezeRecord(old.gitCommit(), old.preregistrationSha256(), old.parametersSha256(),
-                old.manifests(), old.prompts(), arms, old.baselineModelsByRoute(), old.ownerApprovalDate(),
+                withInstruments(old.manifests(), instruments), old.prompts(), arms, old.baselineModelsByRoute(), old.ownerApprovalDate(),
                 old.recheckEligibleFailureClasses(), old.evidenceMappingSha256(), old.compatibilitySuites(),
                 old.costForecastUsdPerDeliveredCase(), commitments);
         Files.write(freezeFile, JSON.writeValueAsBytes(updated));
@@ -72,12 +104,12 @@ final class FrbRunFixtures {
         Collections.sort(ids);
         Path inventory = built.root.resolve("inventory.json");
         Files.writeString(inventory, FreezeInventory.render(new FreezeInventory.Inventory(1, ids)));
-        return new Whole(built, exports, inventory, FreezeRecord.sha256(inventory), exportsDirectory);
+        return new Whole(built, exports, inventory, FreezeRecord.sha256(inventory), exportsDirectory, instruments);
     }
 
     /** Freeze, receipts and inventory for a mixed fixture; no key or exporter is touched here. */
     record MixedBase(WholeRunZeroPairFixtures.Built built, Path inventory, String inventorySha256,
-            Path exportsDirectory) {}
+            Path exportsDirectory, Instruments instruments) {}
 
     static MixedBase mixedBase(Path temp) throws Exception {
         return mixedBase(temp, false);
@@ -89,6 +121,7 @@ final class FrbRunFixtures {
                 : WholeRunZeroPairFixtures.Kind.GOOD;
         WholeRunZeroPairFixtures.Built built = WholeRunZeroPairFixtures.build(temp,
                 new WholeRunZeroPairFixtures.Sizes(10, 10, 10), true, true, plan);
+        Instruments instruments = instruments(built.run.repoRoot(), built.root);
         ObjectNode gates = (ObjectNode) JSON.readTree(built.run.parameters().toFile());
         ((ObjectNode) gates.path("workflows").path(WholeRunZeroPairFixtures.TEACHER))
                 .put("route", WholeRunZeroPairFixtures.ROUTE);
@@ -117,7 +150,7 @@ final class FrbRunFixtures {
         commitments.remove(built.paidId);
         FreezeRecord updated = new FreezeRecord(old.gitCommit(), old.preregistrationSha256(),
                 FreezeRecord.sha256(built.run.parameters()),
-                old.manifests(), old.prompts(), arms, old.baselineModelsByRoute(), old.ownerApprovalDate(),
+                withInstruments(old.manifests(), instruments), old.prompts(), arms, old.baselineModelsByRoute(), old.ownerApprovalDate(),
                 old.recheckEligibleFailureClasses(), old.evidenceMappingSha256(), old.compatibilitySuites(),
                 old.costForecastUsdPerDeliveredCase(), commitments);
         Files.write(freezeFile, JSON.writeValueAsBytes(updated));
@@ -131,7 +164,13 @@ final class FrbRunFixtures {
         Collections.sort(ids);
         Path inventory = built.root.resolve("inventory.json");
         Files.writeString(inventory, FreezeInventory.render(new FreezeInventory.Inventory(1, ids)));
-        return new MixedBase(built, inventory, FreezeRecord.sha256(inventory), out);
+        return new MixedBase(built, inventory, FreezeRecord.sha256(inventory), out, instruments);
+    }
+
+    private static Map<String, String> withInstruments(Map<String, String> original, Instruments instruments) {
+        Map<String, String> listed = new LinkedHashMap<>(original);
+        listed.putAll(instruments.entries());
+        return listed;
     }
 
     private static void rehome(ResultsPipeline.ArmFiles mini, ResultsPipeline.ArmFiles paid, String freezeHash)
@@ -255,9 +294,10 @@ final class FrbRunFixtures {
         Collections.sort(referenceArms);
         FrbRunManifest.Facts facts = new FrbRunManifest.Facts("30", "1", "10", "4",
                 List.of(whole.built().freshArm), referenceArms);
-        return new FrbRunManifest.Manifest(1, run.freeze(), run.parameters(), run.mapping(), whole.inventory(),
+        return new FrbRunManifest.Manifest(FrbRunManifest.SCHEMA, run.freeze(), run.parameters(), run.mapping(), whole.inventory(),
                 whole.inventorySha256(), new TreeMap<>(run.manifests()), arm(run.baselineMini()),
                 arm(run.baseline41()), arm(run.candidate()), new TreeMap<>(), run.compatibilityReports(),
+                whole.instruments().classADir(),
                 run.headCommitTime().toString(), run.ownerDispositions(), run.report(), root.resolve("audits"),
                 root.resolve("noted-heads.json"), notedHeadsSha256, root.resolve("cost-report.json"),
                 costReportSha256, null, budget, rendered.sha256(), List.of(), facts, zeroPairs, null, null,

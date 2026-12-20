@@ -30,8 +30,9 @@ import java.util.function.Function;
  * key-free precondition passes. The three preparatory modes never open a key. A whole run opens none; its shape
  * is decided by {@code FrbProvenance.keyless}, never by a manifest flag.
  *
- * <p>The key-free phase refuses, before any file is written: the freeze guard, the freeze inventory, the budget
- * checks, the export-set and role rules (d), every lock binding and the time rule, the anchors and the exact
+ * <p>The key-free phase refuses, before any file is written: the freeze guard, the freeze inventory, the scorer
+ * instruments, the budget checks, the export-set and role rules (d), every lock binding and the time rule,
+ * the anchors and the exact
  * access-log head, the ledgers and the noted heads, the cost report digest, and any output that already exists.
  * Driver refusals are INTEGRITY-ONLY: nothing requires an opener call, a non-empty note map, a reserve record or an
  * eligible outcome; when every step completed the classifications are printed even if they FAIL.
@@ -90,6 +91,7 @@ final class FrbRunOperator {
         UNKNOWN_MODE("The mode is not one of check, heads, cost-report, run"),
         PROPERTY("A required property is missing or invalid"),
         ARM_NOT_FROZEN("The run arm is not in the freeze"),
+        INSTRUMENTS("The freeze does not pin all five scorer instruments"),
         COMPATIBILITY_DIRECTORY("The compatibility reports directory does not exist"),
         BUDGET("The run is not within the recorded budget"),
         EXPORT_SET("The sealed and declared exports do not cover the inventory exactly"),
@@ -178,7 +180,12 @@ final class FrbRunOperator {
      * uses {@link #real}, which passes false and the real freeze guard; a logic test passes true.
      */
     record Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
-            OperatorRun operator, ProvenanceCheck provenance, KeyOpener opener) {
+            OperatorRun operator, ProvenanceCheck provenance, KeyOpener opener, Map<String, String> instrumentPins) {
+        Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
+                OperatorRun operator, ProvenanceCheck provenance, KeyOpener opener) {
+            this(repoRoot, clock, synthetic, freezeCheck, operator, provenance, opener,
+                    synthetic ? FrbRunFixtures.instrumentPins(repoRoot) : FreezeInstruments.FROZEN_CLASS_A);
+        }
         Environment(Path repoRoot, Clock clock, boolean synthetic, FreezeCheck freezeCheck,
                 OperatorRun operator, ProvenanceCheck provenance) {
             this(repoRoot, clock, synthetic, freezeCheck, operator, provenance, REFUSING_OPENER);
@@ -195,7 +202,7 @@ final class FrbRunOperator {
 
     static Environment real(Path repoRoot, Clock clock, KeyOpener opener) {
         return new Environment(repoRoot, clock, false, REAL_FREEZE_CHECK, FrbOperator::run, REAL_PROVENANCE,
-                opener);
+                opener, FreezeInstruments.FROZEN_CLASS_A);
     }
 
     // ------------------------------------------------------------------ driver surface
@@ -360,6 +367,15 @@ final class FrbRunOperator {
                     m.freeze(), m.parameters(), manifests, env.repoRoot());
             FreezeInventory.requireFreezeUnchanged(m.freeze(), verified.freezeSha256());
             return verified;
+        });
+        session.step("instruments", () -> {
+            try {
+                FreezeInstruments.require(FreezeRecord.load(m.freeze()), env.repoRoot(),
+                        m.classAInstrumentsDir(), env.instrumentPins());
+            } catch (FreezeInstruments.InvalidInstrumentInventory exception) {
+                throw new InvalidFrbRun(Reason.INSTRUMENTS);
+            }
+            return null;
         });
         session.step("compatibility-reports", () -> {
             if (!Files.isDirectory(m.compatibilityReports())) throw new InvalidFrbRun(Reason.COMPATIBILITY_DIRECTORY);

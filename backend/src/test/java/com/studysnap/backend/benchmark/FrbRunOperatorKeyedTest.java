@@ -31,6 +31,13 @@ class FrbRunOperatorKeyedTest {
 
     record Result(int code, String text) {}
 
+    @Test void aNonSyntheticEnvironmentBuiltWithoutExplicitPinsStillUsesTheOwnerFrozenPins() {
+        FrbRunOperator.Environment environment = new FrbRunOperator.Environment(temp, CLOCK, false,
+                FrbRunOperator.REAL_FREEZE_CHECK, FrbOperator::run, FrbRunOperator.REAL_PROVENANCE,
+                FrbRunOperator.REFUSING_OPENER);
+        assertThat(environment.instrumentPins()).isEqualTo(FreezeInstruments.FROZEN_CLASS_A);
+    }
+
     @Test void theRealEnvironmentUsesTheRealChecksAndTheSuppliedOpener() {
         FrbRunOperator.KeyOpener opener = (request, instant) -> null;
         FrbRunOperator.Environment environment = FrbRunOperator.real(temp, CLOCK, opener);
@@ -39,6 +46,7 @@ class FrbRunOperatorKeyedTest {
         assertThat(environment.freezeCheck()).isSameAs(FrbRunOperator.REAL_FREEZE_CHECK);
         assertThat(environment.provenance()).isSameAs(FrbRunOperator.REAL_PROVENANCE);
         assertThat(environment.opener()).isSameAs(opener);
+        assertThat(environment.instrumentPins()).isEqualTo(FreezeInstruments.FROZEN_CLASS_A);
         assertThat(FrbRunOperator.real(temp, CLOCK).opener()).isSameAs(FrbRunOperator.REFUSING_OPENER);
     }
 
@@ -220,7 +228,7 @@ class FrbRunOperatorKeyedTest {
                 new ZeroPairExports.Declaration(WholeRunZeroPairFixtures.CLASS_B_ID, classB.exclusionsFile(),
                         classB.exclusionsSha256()));
         FrbRunFixtures.Whole whole = new FrbRunFixtures.Whole(built, declarations, base.inventory(),
-                base.inventorySha256(), out);
+                base.inventorySha256(), out, base.instruments());
         Rig rig = new Rig(whole, false);
         Path exportRoot = miniExport.armKey().getParent();
         rig.key = miniExport.armKey();

@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Logic tests of the key-free run driver (5r-3b-1). The WHOLE RUN (three zero-pair exports, no seal, no lock, no
@@ -44,8 +45,10 @@ class FrbRunOperatorLogicTest {
     private static final String RESULT_FAIL = "RESULT FAIL";
     private static final String RESULT_PASS = "RESULT PASS";
     private static final String ZEROS = "0".repeat(64);
+    private static final String FREEZE_SENTINEL = "SENTINEL_FREEZE_TEXT";
+    private static final String INSTRUMENT_SENTINEL = "SENTINEL_INSTRUMENT_BYTES";
     private static final List<String> RUN_STEPS = List.of("manifest", "freeze-guard", "inventory",
-            "compatibility-reports", "budget", "export-set", "locks", "blind-findings",
+            "instruments", "compatibility-reports", "budget", "export-set", "locks", "blind-findings",
             "reserve-receipts", "owner-dispositions", "anchors", "ledgers", "cost-report",
             "open-plan", "outputs-absent", "shape", "audits", "verify-summary", "assemble", "provenance",
             "cross-check", "freeze-unchanged-before", "frb", "outcome-bound", "freeze-unchanged-after");
@@ -111,6 +114,99 @@ class FrbRunOperatorLogicTest {
     }
 
     // ---------------------------------------------------------------- the whole run, end to end
+
+    private static Path instrument(Rig rig, int index) {
+        if (index < FreezeInstruments.CLASS_B.size())
+            return rig.env.repoRoot().resolve("backend/src/test/resources/benchmark")
+                    .resolve(FreezeInstruments.CLASS_B.get(index));
+        return rig.manifest.classAInstrumentsDir().resolve(index == 3 ? FreezeInstruments.P : FreezeInstruments.S);
+    }
+
+    private static void changeFreeze(Rig rig, int index, boolean remove) throws Exception {
+        Path file = rig.manifest.freeze();
+        ObjectNode json = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(file));
+        ObjectNode listed = (ObjectNode) json.get("manifests");
+        String path = instrument(rig, index).toString();
+        if (remove) listed.remove(path);
+        else listed.put(path, ZEROS);
+        ((ObjectNode) json.get("prompts")).put(FREEZE_SENTINEL, ZEROS);
+        Files.write(file, IntegritySupport.JSON.writeValueAsBytes(json));
+        Files.writeString(IntegritySupport.detached(file), FreezeRecord.sha256(file));
+    }
+
+    private static void assertInstrumentFailure(Rig rig, String mode) {
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        PrintStream previous = System.err;
+        Result result;
+        try {
+            System.setErr(new PrintStream(stderr, true, StandardCharsets.UTF_8));
+            result = rig.go(mode);
+        } finally {
+            System.setErr(previous);
+        }
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.lines()).containsExactly("STEP manifest PASS", "STEP freeze-guard PASS",
+                "STEP inventory PASS", "STEP instruments FAIL InvalidFrbRun "
+                        + FrbRunOperator.Reason.INSTRUMENTS.text(), RESULT_FAIL);
+        assertThat(result.text()).doesNotContain(FREEZE_SENTINEL, INSTRUMENT_SENTINEL,
+                rig.manifest.classAInstrumentsDir().toString(), rig.env.repoRoot().toString());
+        assertThat(stderr.toString(StandardCharsets.UTF_8))
+                .doesNotContain(FREEZE_SENTINEL, INSTRUMENT_SENTINEL);
+        assertThat(rig.manifest.report()).doesNotExist();
+        assertThat(rig.manifest.auditDirectory()).doesNotExist();
+    }
+
+    /** Kills five mutants that omit one required role from the binding check. */
+    @ParameterizedTest @ValueSource(ints = {0, 1, 2, 3, 4})
+    void eachOmittedInstrumentRefusesCheckBeforeLaterSteps(int index) throws Exception {
+        Rig rig = new Rig();
+        changeFreeze(rig, index, true);
+        assertInstrumentFailure(rig, "check");
+    }
+
+    /** Kills five mutants that accept one listed but incorrect digest. */
+    @ParameterizedTest @ValueSource(ints = {0, 1, 2, 3, 4})
+    void eachWrongInstrumentDigestRefusesRunBeforeLaterSteps(int index) throws Exception {
+        Rig rig = new Rig();
+        changeFreeze(rig, index, false);
+        assertInstrumentFailure(rig, "run");
+    }
+
+    /** Kills a missing-sidecar bypass and a mismatching-sidecar bypass. */
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void classBSidecarMustExistAndMatch(boolean missing) throws Exception {
+        Rig rig = new Rig();
+        Path sidecar = instrument(rig, 0).resolveSibling(FreezeInstruments.CLASS_B.getFirst() + ".sha256");
+        if (missing) Files.delete(sidecar);
+        else Files.writeString(sidecar, ZEROS);
+        assertInstrumentFailure(rig, "check");
+    }
+
+    /** Kills the mutant that trusts the freeze entry without the injected class-A owner pin. */
+    @Test void classABytesMustMatchThePinEvenWhenTheFreezeListsTheirNewDigest() throws Exception {
+        Rig rig = new Rig();
+        Path file = instrument(rig, 3);
+        Files.writeString(file, "changed synthetic class A\n");
+        Path freeze = rig.manifest.freeze();
+        ObjectNode json = (ObjectNode) IntegritySupport.JSON.readTree(Files.readAllBytes(freeze));
+        ((ObjectNode) json.get("manifests")).put(file.toString(), FreezeRecord.sha256(file));
+        Files.write(freeze, IntegritySupport.JSON.writeValueAsBytes(json));
+        Files.writeString(IntegritySupport.detached(freeze), FreezeRecord.sha256(freeze));
+        assertInstrumentFailure(rig, "run");
+    }
+
+    /** Kills the mutant that moves the instrument check ahead of inventory. */
+    @Test void inventoryFailureWinsWhenTheFreezeAlsoOmitsAnInstrument() throws Exception {
+        Rig rig = new Rig();
+        changeFreeze(rig, 0, true);
+        rig.manifest = FrbRunFixtures.with(rig.manifest, "inventorySha256", ZEROS);
+        rig.publish();
+        Result result = rig.go("check");
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.lines()).contains("STEP manifest PASS", "STEP freeze-guard PASS")
+                .anyMatch(line -> line.startsWith("STEP inventory FAIL"))
+                .noneMatch(line -> line.startsWith("STEP instruments "));
+    }
 
     @Test void wholeRunCompletesThroughTheOperatorWithZeroOpenerCalls() throws Exception {
         Rig rig = new Rig();
