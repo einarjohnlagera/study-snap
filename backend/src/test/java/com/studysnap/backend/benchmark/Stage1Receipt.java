@@ -181,6 +181,22 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                         && row.manifestRowSha256() != null && !row.attempt1BodyHashes().isEmpty());
     }
 
+    boolean coversPlannedCases() {
+        return !unreconciled && !cases.isEmpty() && cases.stream().allMatch(row -> {
+            if (row.manifestRowSha256() == null || row.attempt1BodyHashes() == null
+                    || row.attempt1BodyHashes().isEmpty()) return false;
+            if (row.state() == CaseArmOutcome.State.COMPLETE) return row.finalSuccess();
+            if (row.state() != CaseArmOutcome.State.FAILED || row.finalSuccess()
+                    || row.failureClass() == null) return false;
+            try {
+                validateFailureEvidence(row.state(), row.failureClass(), row.failureEvidence);
+                return true;
+            } catch (InvalidFailureEvidence invalid) {
+                return false;
+            }
+        });
+    }
+
     void write(Path output) throws IOException {
         Path repo = StageRunner.findRepo(Path.of("").toAbsolutePath().normalize());
         LlmModelBenchmark.Config.rejectInsideRepoForTest(output, repo);
@@ -212,7 +228,7 @@ record Stage1Receipt(String head, String freezeSha256, String arm, String model,
                                          String freezeHash, String head) {
         Map<String, String> covered = new LinkedHashMap<>();
         for (Stage1Receipt receipt : baselines) {
-            if (!receipt.arm().startsWith("BASELINE") || !receipt.complete()
+            if (!receipt.arm().startsWith("BASELINE") || !receipt.coversPlannedCases()
                     || !caseSetSha256.equals(receipt.caseSetSha256())
                     || !freezeHash.equals(receipt.freezeSha256()) || !head.equals(receipt.head())
                     || !freeze.arms().containsKey(receipt.arm())

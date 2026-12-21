@@ -172,7 +172,7 @@ class Stage1ReceiptTest {
                 ArmAssertingInterceptor.digest(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 
-    @Test void lunaNeedsCompleteMatchingBaselineCoverage() {
+    @Test void lunaNeedsMatchingBaselineCoverage() {
         Stage1Receipt baseline = receipt(BASELINE_MINI, MINI, HASH);
         var freeze = new FreezeRecord(HEAD, HASH, HASH, Map.of(), Map.of(),
                 Map.of(BASELINE_MINI, new FreezeRecord.Arm(MINI, List.of(WORKFLOW))),
@@ -188,6 +188,100 @@ class Stage1ReceiptTest {
                 hashes, freeze, FREEZE, HEAD))
                 .isInstanceOf(Stage1Receipt.ProtocolDeviation.class);
         Stage1Receipt.requireCompleteBaselines(one, CASE_SET, hashes, freeze, FREEZE, HEAD);
+    }
+
+    private Stage1Receipt.CaseRow coverageRow(String id, CaseArmOutcome.State state,
+            boolean success, String failure) {
+        return new Stage1Receipt.CaseRow(id, WORKFLOW, HASH, state, success, success,
+                failure, BigDecimal.ONE, BigDecimal.ONE,
+                List.of(new Stage1Receipt.Signal(failure == null ? "SUCCESS" : failure, 1, 4)),
+                List.of(HASH), null, null,
+                failure == null ? null : "thrown=none;terminals=" + failure + ":1;rule=R1;delivered=0/1");
+    }
+
+    private Stage1Receipt coverageReceipt(String arm, String model, List<Stage1Receipt.CaseRow> rows,
+            boolean unreconciled, String head, String freezeHash) {
+        return new Stage1Receipt(head, freezeHash, arm, model, StageCapLedger.Stage.STAGE_1,
+                Instant.EPOCH, Instant.EPOCH, rows.size(), unreconciled, CASE_SET, rows, Map.of());
+    }
+
+    private FreezeRecord coverageFreeze() {
+        return new FreezeRecord(HEAD, HASH, HASH, Map.of(), Map.of(),
+                Map.of(BASELINE_MINI, new FreezeRecord.Arm(MINI, List.of(WORKFLOW)),
+                        "BASELINE_41", new FreezeRecord.Arm("gpt-4.1", List.of(WORKFLOW))),
+                Map.of(WORKFLOW, MINI), java.time.LocalDate.of(2026, 11, 14));
+    }
+
+    private void requireCoverage(List<Stage1Receipt> receipts, Map<String, String> planned) {
+        Stage1Receipt.requireCompleteBaselines(receipts, CASE_SET, planned, coverageFreeze(), FREEZE, HEAD);
+    }
+
+    @Test void completeAndFailedParseAndTimeoutCoverPlannedCasesWithoutChangingComplete() {
+        List<Stage1Receipt.CaseRow> rows = List.of(
+                coverageRow("ok", CaseArmOutcome.State.COMPLETE, true, null),
+                coverageRow("parse", CaseArmOutcome.State.FAILED, false, "SCHEMA_OR_PARSE"),
+                coverageRow("timeout", CaseArmOutcome.State.FAILED, false, "TIMEOUT"));
+        Stage1Receipt baseline = coverageReceipt(BASELINE_MINI, MINI, rows, false, HEAD, FREEZE);
+        assertThat(baseline.complete()).isFalse();
+        assertThat(baseline.coversPlannedCases()).isTrue();
+        requireCoverage(List.of(baseline), Map.of("ok", HASH, "parse", HASH, "timeout", HASH));
+    }
+
+    @Test void failedBaselineComparisonMatchesFrozenInputOnly() {
+        Stage1Receipt failed = coverageReceipt(BASELINE_MINI, MINI,
+                List.of(coverageRow(CASE, CaseArmOutcome.State.FAILED, false, "TIMEOUT")),
+                false, HEAD, FREEZE);
+        Stage1Receipt candidate = receipt(LUNA_ARM, LUNA, HASH);
+        Stage1Receipt.CaseComparison comparison = Stage1Receipt.compare(failed, candidate).getFirst();
+        assertThat(comparison.result()).isEqualTo(Stage1Receipt.Comparison.MATCH);
+        assertThat(comparison.deviation()).isNull();
+    }
+
+    @Test void inconclusiveAndUnreconciledReceiptsNeverCoverPlannedCases() {
+        Stage1Receipt.CaseRow inconclusive = coverageRow(CASE, CaseArmOutcome.State.INCONCLUSIVE,
+                false, "TIMEOUT");
+        Stage1Receipt badState = coverageReceipt(BASELINE_MINI, MINI, List.of(inconclusive), false, HEAD, FREEZE);
+        Stage1Receipt unreconciled = coverageReceipt(BASELINE_MINI, MINI,
+                List.of(coverageRow(CASE, CaseArmOutcome.State.FAILED, false, "TIMEOUT")), true, HEAD, FREEZE);
+        for (Stage1Receipt baseline : List.of(badState, unreconciled)) {
+            assertThat(baseline.coversPlannedCases()).isFalse();
+            assertThatThrownBy(() -> requireCoverage(List.of(baseline), Map.of(CASE, HASH)))
+                    .isInstanceOf(Stage1Receipt.ProtocolDeviation.class)
+                    .hasMessage("LUNA requires complete matching baseline receipt");
+        }
+    }
+
+    @Test void failedRowRequiresFailureClassAndFalseFinalSuccess() {
+        Stage1Receipt.CaseRow missingClass = coverageRow(CASE, CaseArmOutcome.State.FAILED, false, null);
+        Stage1Receipt.CaseRow success = coverageRow(CASE, CaseArmOutcome.State.FAILED, true, "TIMEOUT");
+        for (Stage1Receipt.CaseRow row : List.of(missingClass, success)) {
+            Stage1Receipt baseline = coverageReceipt(BASELINE_MINI, MINI, List.of(row), false, HEAD, FREEZE);
+            assertThatThrownBy(() -> requireCoverage(List.of(baseline), Map.of(CASE, HASH)))
+                    .isInstanceOf(Stage1Receipt.ProtocolDeviation.class);
+        }
+    }
+
+    @Test void coverageStillRequiresThePlannedSetAndNoDuplicateAcrossReceipts() {
+        Stage1Receipt baseline = coverageReceipt(BASELINE_MINI, MINI,
+                List.of(coverageRow(CASE, CaseArmOutcome.State.FAILED, false, "TIMEOUT")), false, HEAD, FREEZE);
+        assertThatThrownBy(() -> requireCoverage(List.of(baseline), Map.of(CASE, HASH, "missing", HASH)))
+                .isInstanceOf(Stage1Receipt.ProtocolDeviation.class)
+                .hasMessage("LUNA baseline receipts do not cover the planned case set");
+        Stage1Receipt second = coverageReceipt("BASELINE_41", "gpt-4.1", baseline.cases(), false, HEAD, FREEZE);
+        assertThatThrownBy(() -> requireCoverage(List.of(baseline, second), Map.of(CASE, HASH)))
+                .isInstanceOf(Stage1Receipt.ProtocolDeviation.class)
+                .hasMessage("Duplicate baseline case " + CASE);
+    }
+
+    @Test void coverageStillRequiresMatchingHeadFreezeAndModel() {
+        Stage1Receipt.CaseRow row = coverageRow(CASE, CaseArmOutcome.State.FAILED, false, "TIMEOUT");
+        for (Stage1Receipt baseline : List.of(
+                coverageReceipt(BASELINE_MINI, MINI, List.of(row), false, "wrong", FREEZE),
+                coverageReceipt(BASELINE_MINI, MINI, List.of(row), false, HEAD, "wrong"),
+                coverageReceipt(BASELINE_MINI, "wrong", List.of(row), false, HEAD, FREEZE)))
+            assertThatThrownBy(() -> requireCoverage(List.of(baseline), Map.of(CASE, HASH)))
+                    .isInstanceOf(Stage1Receipt.ProtocolDeviation.class)
+                    .hasMessage("LUNA requires complete matching baseline receipt");
     }
 
     @Test void receiptContainsRequiredProvenanceAndNoPrivateMarkers() throws Exception {

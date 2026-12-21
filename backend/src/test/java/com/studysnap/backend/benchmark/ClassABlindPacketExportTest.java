@@ -172,6 +172,15 @@ class ClassABlindPacketExportTest {
         String freezeHash = FreezeRecord.sha256(freeze);
         ClassABlindPacketExport.ArmSource baseline = scopedSource(root, BASELINE, freezeHash, hashes);
         ClassABlindPacketExport.ArmSource candidate = scopedSource(root, CANDIDATE, freezeHash, hashes);
+        Stage1Receipt.CaseRow failedBaseline = baseline.receipt().cases().stream()
+                .filter(row -> row.id().equals("failed-2")).findFirst().orElseThrow();
+        assertThat(failedBaseline.state()).isEqualTo(CaseArmOutcome.State.FAILED);
+        assertThat(failedBaseline.failureClass()).isEqualTo("SCHEMA_OR_PARSE");
+        assertThat(DeliveredOutputs.read(baseline.deliveredOutputs(), baseline.receipt()).stream()
+                .filter(line -> line.caseId().equals("failed-2")).findFirst().orElseThrow()
+                .content().isNull()).isTrue();
+        assertThat(candidate.receipt().cases().stream().filter(row -> row.id().equals("failed-2"))
+                .findFirst().orElseThrow().finalSuccess()).isTrue();
         var exported = ClassABlindPacketExport.exportScoped(baseline, candidate, BASELINE, CANDIDATE,
                 root.resolve("packets"), root.resolve("arm.jsonl"), freeze, manifest, exportId, secret);
         assertThat(exported.excluded()).containsExactlyInAnyOrderEntriesOf(Map.of(
@@ -195,8 +204,8 @@ class ClassABlindPacketExportTest {
         List<String> lines = new ArrayList<>();
         List<Stage1Receipt.CaseRow> rows = new ArrayList<>();
         for (String id : List.of("ok-1", "failed-2", "short-3")) {
-            String failure = CANDIDATE.equals(arm) && !"ok-1".equals(id)
-                    ? ("short-3".equals(id) ? "SHORT_DELIVERY" : "SCHEMA_OR_PARSE") : null;
+            String failure = BASELINE.equals(arm) && "failed-2".equals(id) ? "SCHEMA_OR_PARSE"
+                    : CANDIDATE.equals(arm) && "short-3".equals(id) ? "SHORT_DELIVERY" : null;
             CaseArmOutcome.State state = failure == null
                     ? CaseArmOutcome.State.COMPLETE : CaseArmOutcome.State.FAILED;
             JsonNode content = failure == null
