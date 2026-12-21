@@ -147,6 +147,34 @@ class T1MixedOutcomesTest {
         return report.workflows().get(NOTE);
     }
 
+    @Test void frbCandidateRejectionAgainstFailedParseOrTimeoutBaselineIsNotCandidateOnlyT1() throws Exception {
+        FrozenGateParameters p = parameters(true);
+        assertThat(p.frbEnabled).isTrue();
+        for (String failure : List.of("SCHEMA_OR_PARSE", TIMEOUT)) {
+            var records = cases(p, INTERACTIVE);
+            var baseline = new RouteVerdictCalculator.ArmResult(RouteVerdictCalculator.Evidence.UNSCORABLE,
+                    Set.of(), false, failure, List.of(), false, false, 0, 0);
+            set(records, NOTE + ZERO_SUFFIX, baseline,
+                    rejection(true, List.of(check(SAME_REJECTION), check(SAME_REJECTION))));
+            var report = run(p, INTERACTIVE, records, Map.of());
+            assertThat(workflow(report).candidateOnlyT1()).as(failure).isZero();
+            assertThat(workflow(report).failedTiers()).as(failure).doesNotContain(RouteVerdictCalculator.Tier.T1);
+            assertThat(workflow(report).inconclusiveTiers()).as(failure).contains(RouteVerdictCalculator.Tier.T1);
+        }
+    }
+
+    @Test void legacyCandidateRejectionAgainstNonRejectedFailedBaselineAddsT1KnownLimitation() throws Exception {
+        // Frozen FRB parameters cannot reach this legacy branch; record its existing behavior only.
+        FrozenGateParameters p = parameters(false);
+        assertThat(p.frbEnabled).isFalse();
+        var records = cases(p, INTERACTIVE);
+        var baseline = new RouteVerdictCalculator.ArmResult(RouteVerdictCalculator.Evidence.UNSCORABLE,
+                Set.of(), false, TIMEOUT, List.of(), false, false, 0, 0);
+        set(records, NOTE + ZERO_SUFFIX, baseline, rejection(true, List.of()));
+        assertThat(workflow(run(p, INTERACTIVE, records, Map.of())).failedTiers())
+                .contains(RouteVerdictCalculator.Tier.T1);
+    }
+
     @Test void allTwentyFiveOrderedPairsHaveExactlyOneDisposition() throws Exception {
         FrozenGateParameters p = parameters(true);
         int counted = 0;

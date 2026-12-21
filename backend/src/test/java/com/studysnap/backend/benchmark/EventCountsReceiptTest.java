@@ -356,8 +356,9 @@ class EventCountsReceiptTest {
             assertThat(baselineOutcome(List.of(completePopulated), wrong))
                     .isEqualTo(baselineOutcome(List.of(stripped(completePopulated)), wrong))
                     .isNotEqualTo("accepted");
+        // Recorded final failures still cover their planned cases; event counts remain irrelevant.
         assertThat(baselineOutcome(List.of(pair.populated()), hashes()))
-                .isEqualTo(baselineOutcome(List.of(pair.stripped()), hashes())).isNotEqualTo("accepted");
+                .isEqualTo(baselineOutcome(List.of(pair.stripped()), hashes())).isEqualTo("accepted");
     }
 
     @Test void recheckPlanBuildIgnoresTheCounts() throws Exception {

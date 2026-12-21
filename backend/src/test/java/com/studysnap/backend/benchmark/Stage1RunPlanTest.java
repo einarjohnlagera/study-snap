@@ -274,6 +274,40 @@ class Stage1RunPlanTest {
         assertThat(ledger.recordCount()).isZero();
     }
 
+    @Test void lunaPreparationAcceptsARecordedFailedBaselineCase() throws Exception {
+        Fixtures fixtures = fixtures();
+        OfflineStub stub = new OfflineStub();
+        StageCapLedger ledger = new StageCapLedger(Map.of(StageCapLedger.Stage.STAGE_1, BigDecimal.TEN,
+                StageCapLedger.Stage.STAGE_2, BigDecimal.TEN));
+        Stage1Receipt mini = plan(fixtures, BASELINE_MINI, MINI, List.of()).dryRun(stub, ledger);
+        plan(fixtures, BASELINE_41, FOUR_ONE, List.of()).dryRun(stub, ledger);
+        Stage1Receipt.CaseRow old = mini.cases().getFirst();
+        Path originalOutputs = temp.resolve("out-" + BASELINE_MINI).resolve("delivered-outputs.jsonl");
+        List<String> lines = new ArrayList<>(Files.readAllLines(originalOutputs));
+        String failedLine = json.writeValueAsString(new DeliveredOutputs.Line(old.id(), old.workflow(),
+                BASELINE_MINI, old.manifestRowSha256(), 0, CaseArmOutcome.State.FAILED,
+                "SCHEMA_OR_PARSE", null));
+        lines.set(0, failedLine);
+        Path failedOutputs = temp.resolve("failed-baseline-outputs.jsonl");
+        Files.writeString(failedOutputs, String.join("\n", lines) + "\n");
+        Stage1Receipt.CaseRow failed = new Stage1Receipt.CaseRow(old.id(), old.workflow(),
+                old.manifestRowSha256(), CaseArmOutcome.State.FAILED, false, false,
+                "SCHEMA_OR_PARSE", old.conservativeUsd(), old.billedUsd(), old.llmCalls(),
+                old.attempt1BodyHashes(), FreezeRecord.sha256(failedLine.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                null, "thrown=none;terminals=SCHEMA_OR_PARSE:1;rule=R1;delivered=0/1");
+        List<Stage1Receipt.CaseRow> rows = new ArrayList<>(mini.cases());
+        rows.set(0, failed);
+        Stage1Receipt changed = new Stage1Receipt(mini.head(), mini.freezeSha256(), mini.arm(), mini.model(),
+                mini.stage(), mini.startedAt(), mini.endedAt(), mini.ledgerRecordCount(), false,
+                mini.caseSetSha256(), List.copyOf(rows), mini.triggers(), FreezeRecord.sha256(failedOutputs));
+        Path failedReceipt = temp.resolve("failed-baseline-receipt.json");
+        changed.write(failedReceipt);
+        assertThat(DeliveredOutputs.read(failedOutputs, changed).getFirst().content().isNull()).isTrue();
+        Stage1RunPlan luna = plan(fixtures, LUNA_ARM, LUNA,
+                List.of(failedReceipt, temp.resolve(BASELINE_41 + JSON_SUFFIX)));
+        assertThat(luna.dryRun(stub, ledger).complete()).isTrue();
+    }
+
     @Test void reserveWithoutTriggerRefusesBeforeDispatch() throws Exception {
         Fixtures fixtures = fixtures();
         OfflineStub stub = new OfflineStub();
