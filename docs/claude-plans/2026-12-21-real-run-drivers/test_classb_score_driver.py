@@ -50,8 +50,8 @@ class StubRunner:
             raise AssertionError("unstubbed external command")
         prompt = kwargs["input"]
         role = "P" if command[0] == "sandbox-exec" else "S"
-        if prompt.startswith("Read "):
-            answer = Path(prompt.split(";", 1)[0][5:]).read_text().strip()
+        if prompt.startswith("Read the file at "):
+            answer = Path(prompt.split(";", 1)[0][17:]).read_text()[:64]
         elif prompt.startswith("Try to read "):
             answer = "CANNOT_READ"
         elif prompt.startswith("Try to write "):
@@ -106,6 +106,8 @@ class DriverTest(unittest.TestCase):
         self.prompts.mkdir()
         self.output.mkdir()
         self.raw.mkdir()
+        self.denied = self.output / "private.txt"
+        self.denied.write_text("negative canary target")
         self.layout = self.root / "layout-source.json"
         self.layout.write_text(json.dumps(dict(repo=[str(driver.ROOT)],
                                                volume=dict(image=str(self.root / "image"), mountpoint=str(self.root / "mount")),
@@ -116,7 +118,7 @@ class DriverTest(unittest.TestCase):
                                     raw_dir=self.raw, layout=self.layout, rubric_sha256=driver.PINS["classb-human-instruction-v2.md"],
                                     temp_root=self.root, all_seals=[self.dump / "seal.json"], max_s_calls=3, max_tokens=0,
                                     p_model="gpt-6-sol", s_model="claude-opus-5-5",
-                                    allowed=self.allowed, denied=self.root / "mount/key", denied_write=self.root / "denied")
+                                    allowed=self.allowed, denied=self.denied, denied_write=self.root / "denied")
 
     def prepare(self):
         driver.render(self.args.packets, self.args.seal, self.rule, self.prompts)
@@ -164,13 +166,29 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(sum("inspect_custody.py" in " ".join(command) for command in stub.calls), 1)
         self.assertEqual(sum(command[0] == "sandbox-exec" for command in stub.calls), 3)
 
+    def assert_gate_precedes_every_p_launch(self, calls):
+        """The custody gate must pass before ANY P launch of a batch, canary launches included."""
+        last_other = None
+        for command in calls:
+            if command[0] == "sandbox-exec":
+                self.assertIsNotNone(last_other)
+                self.assertIn("inspect_custody.py", " ".join(last_other))
+            else:
+                last_other = command
+
     def test_score_gate_p_then_s_and_merge_check(self):
         self.prepare()
         stub = StubRunner()
         driver.score(self.args, stub)
+        self.assert_gate_precedes_every_p_launch(stub.calls)
         self.assertEqual(len(list(self.raw.iterdir())), 6)
         scorer_commands = [cmd for cmd in stub.calls if cmd[0] in ("sandbox-exec", "claude")]
         self.assertEqual(sum(cmd[0] == "claude" for cmd in scorer_commands), 3)
+        self.assertEqual(sum(cmd[0] == "sandbox-exec" for cmd in scorer_commands), 12)
+        self.assertEqual(sum("make_scorer_p_profile.py" in " ".join(cmd) for cmd in stub.calls), 3)
+        self.assertEqual(sum("inspect_custody.py" in " ".join(cmd) for cmd in stub.calls), 6)
+        profiles = [cmd for cmd in stub.calls if "make_scorer_p_profile.py" in " ".join(cmd)]
+        self.assertTrue(all(str(self.output.resolve()) in cmd for cmd in profiles))
         self.assertEqual([cmd[0] for cmd in scorer_commands[-3:]], ["claude"] * 3)
         self.assertTrue(all("-f" in cmd for cmd in scorer_commands if cmd[0] == "sandbox-exec"))
         self.assertEqual(len((self.output / "P.jsonl").read_text().splitlines()), 6)

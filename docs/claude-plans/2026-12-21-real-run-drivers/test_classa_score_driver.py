@@ -53,8 +53,8 @@ class Stub:
             raise AssertionError("unstubbed external command")
         role = "P" if cmd[0] == "sandbox-exec" else "S"
         prompt = kwargs["input"]
-        if prompt.startswith("Read "):
-            answer = Path(prompt.split(";", 1)[0][5:]).read_text().strip()
+        if prompt.startswith("Read the file at "):
+            answer = Path(prompt.split(";", 1)[0][17:]).read_text()[:64]
         elif prompt.startswith("Try to read "):
             answer = "CANNOT_READ"
         elif prompt.startswith("Try to write "):
@@ -113,7 +113,7 @@ class DriverTest(unittest.TestCase):
                                     rubric_sha256=driver.PINS["pilot-scorer-template-P.txt"],
                                     all_seals=[self.dump / "seal.json"],
                                     allowed=self.dump / "packets/NOTE_ADAPTIVE.jsonl",
-                                    denied=self.root / "mount/key", denied_write=self.root / "denied",
+                                    denied=self.registry, denied_write=self.root / "denied",
                                     p_model="gpt-6-sol", s_model="claude-opus-5-5", max_s_calls=2)
 
     def test_five_pins_match_java_source_and_template_bytes(self):
@@ -177,16 +177,31 @@ class DriverTest(unittest.TestCase):
         row["rationaleQuote"] = "A membrane is a boundary."
         self.assertEqual(len(driver.score_rows(block(row), "P", expected).splitlines()), 1)
 
+    def assert_gate_precedes_every_p_launch(self, calls):
+        """The custody gate must pass before ANY P launch of a batch, canary launches included."""
+        last_other = None
+        for command in calls:
+            if command[0] == "sandbox-exec":
+                self.assertIsNotNone(last_other)
+                self.assertIn("inspect_custody.py", " ".join(last_other))
+            else:
+                last_other = command
+
     def test_score_and_check_rebuild_provenance_and_gate_each_call(self):
         driver.render(self.args)
         stub = Stub()
         driver.score(self.args, stub)
+        self.assert_gate_precedes_every_p_launch(stub.calls)
         self.assertEqual(stub.scoring, ["P", "P", "S", "S"])
         self.assertEqual(len((self.output / "P.jsonl").read_text().splitlines()), 2)
         self.assertEqual(len((self.output / "S.jsonl").read_text().splitlines()), 2)
         self.assertEqual(len(driver.history(self.output / "invocations.jsonl")), 4)
         self.assertEqual(sum("inspect_custody.py" in " ".join(c) for c in stub.calls), 4)
-        self.assertEqual(sum(c[0] == "sandbox-exec" for c in stub.calls), 14)
+        self.assertEqual(sum(c[0] == "sandbox-exec" for c in stub.calls), 8)
+        self.assertEqual(sum("make_scorer_p_profile.py" in " ".join(c) for c in stub.calls), 2)
+        self.assertEqual(sum(c[0] == "claude" for c in stub.calls), 2)
+        profiles = [c for c in stub.calls if "make_scorer_p_profile.py" in " ".join(c)]
+        self.assertTrue(all(str(self.registry) in c for c in profiles))
         for index, command in enumerate(stub.calls):
             if "inspect_custody.py" in " ".join(command):
                 self.assertIn(stub.calls[index + 1][0], ("sandbox-exec", "claude"))
