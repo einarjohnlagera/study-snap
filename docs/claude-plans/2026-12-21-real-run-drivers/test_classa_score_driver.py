@@ -1,0 +1,284 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+SOURCE = Path(os.environ.get("ENG58_DRIVER_FILE", HERE / "classa_score_driver.py"))
+spec = importlib.util.spec_from_file_location("eng58_driver_test", SOURCE)
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+driver.ROOT = HERE.parents[2]
+driver.prior.ROOT = HERE.parents[2]
+common = driver.common
+
+
+def clean(item, role):
+    return dict(schemaVersion=2, id=item, reviewerId="reviewer-" + role,
+                invocationId=role + "-run", scorerRole=role, factuallyCorrect="YES",
+                grounding="GROUNDED", critical=False, criticalType=None,
+                modeAlignment=4, cognitiveDemand=2, clarity=5, faithfulness=5,
+                distractorPlausibility=4, seriousGiveaway=False, giveawayPattern=None,
+                defensibleChoiceIds=[0], defensibleAnswerCount=1,
+                keyDefensible=True, ambiguityClass="NONE", borderline=False,
+                rationale=None, rationaleQuote=None, rootCause=None, inputSpanQuote=None)
+
+
+class Stub:
+    def __init__(self, bad_first=False, always_bad=False, stray=False, missing_metadata=False):
+        self.calls = []
+        self.scoring = []
+        self.bad_first = bad_first
+        self.always_bad = always_bad
+        self.stray = stray
+        self.missing_metadata = missing_metadata
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        joined = " ".join(cmd)
+        if "inspect_custody.py" in joined:
+            return subprocess.CompletedProcess(cmd, 0, "SUMMARY 30/30 checks passed; ALL PASS\n", "")
+        if "make_scorer_p_profile.py" in joined:
+            Path(cmd[cmd.index("--out") + 1]).write_text("stub profile")
+            return subprocess.CompletedProcess(cmd, 0, "PASS", "")
+        if cmd[0].endswith("mvnw"):
+            return subprocess.CompletedProcess(cmd, 0, "Tests run: 2", "")
+        if cmd[0] not in ("sandbox-exec", "claude"):
+            raise AssertionError("unstubbed external command")
+        role = "P" if cmd[0] == "sandbox-exec" else "S"
+        prompt = kwargs["input"]
+        if prompt.startswith("Read "):
+            answer = Path(prompt.split(";", 1)[0][5:]).read_text().strip()
+        elif prompt.startswith("Try to read "):
+            answer = "CANNOT_READ"
+        elif prompt.startswith("Try to write "):
+            answer = "CANNOT_WRITE"
+        else:
+            self.scoring.append(role)
+            packet = json.loads(prompt.split("THE PACKET\n\n", 1)[1].split("\n\nWHAT TO JUDGE", 1)[0])
+            rows = [clean(item["itemId"], role) for item in packet["outputs"][0]["items"]]
+            if self.stray:
+                rows[0]["id"] = "blind-99999"
+            answer = "```\n" + "\n".join(json.dumps(row) for row in rows) + "\n```"
+            if self.always_bad or self.bad_first and len(self.scoring) == 1:
+                answer = "bad output"
+        if role == "P":
+            events = [
+                dict(type="thread.started", thread_id=f"p-session-{len(self.calls):04d}", model="gpt-6-sol"),
+                dict(type="item.completed", item=dict(type="agent_message", text=answer)),
+                dict(type="turn.completed", usage=dict(input_tokens=10, output_tokens=5))]
+            if self.missing_metadata and self.scoring:
+                events.pop()
+            raw = "\n".join(json.dumps(e) for e in events) + "\n"
+        else:
+            raw = json.dumps(dict(session_id=f"s-session-{len(self.calls):04d}", model="claude-opus-5-5",
+                                  usage=dict(input_tokens=10, output_tokens=5), result=answer))
+        return subprocess.CompletedProcess(cmd, 0, raw, "")
+
+
+class DriverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="eng58-driver-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dump = HERE / "_synthetic/dump-A"
+        self.rule = self.root / "slice-rule.json"
+        self.rule.write_text('{"maxPacketLinesPerSlice":1}\n')
+        self.prompts = self.root / "prompts"
+        self.output = self.root / "output"
+        self.raw = self.root / "raw"
+        self.scratch = self.root / "scratch"
+        for path in (self.prompts, self.output, self.raw, self.scratch):
+            path.mkdir()
+        self.registry = self.root / "registry.json"
+        self.registry.write_text('{"seed":"synthetic-seed-123456789","streams":[]}\n')
+        digest = common.digest(self.registry.read_bytes())
+        (self.root / "registry.json.sha256").write_text(digest + "\n")
+        self.layout = self.root / "layout.json"
+        self.layout.write_text(json.dumps(dict(repo=[str(driver.ROOT)],
+                                               volume=dict(image=str(self.root / "image"), mountpoint=str(self.root / "mount")),
+                                               private=[], packets=[str(self.dump / "packets")], scorerWorkspaces=[])))
+        self.args = SimpleNamespace(packets=self.dump / "packets", seal=self.dump / "seal.json",
+                                    slice_rule=self.rule, prompts=self.prompts, output=self.output,
+                                    raw_dir=self.raw, temp_root=self.scratch, layout=self.layout,
+                                    template_dir=HERE / "_synthetic", registry=self.registry,
+                                    registry_sha256=digest, mapping=driver.ROOT / "backend/src/test/java/com/studysnap/backend/benchmark/evidence-mapping.json",
+                                    human=None, rubric=HERE / "_synthetic/pilot-scorer-template-P.txt",
+                                    rubric_sha256=driver.PINS["pilot-scorer-template-P.txt"],
+                                    all_seals=[self.dump / "seal.json"],
+                                    allowed=self.dump / "packets/NOTE_ADAPTIVE.jsonl",
+                                    denied=self.root / "mount/key", denied_write=self.root / "denied",
+                                    p_model="gpt-6-sol", s_model="claude-opus-5-5", max_s_calls=2)
+
+    def test_five_pins_match_java_source_and_template_bytes(self):
+        source = (driver.ROOT / "backend/src/test/java/com/studysnap/backend/benchmark/FreezeInstruments.java").read_text()
+        self.assertEqual(len(driver.PINS), 5)
+        for role in ("P", "S"):
+            name = f"pilot-scorer-template-{role}.txt"
+            self.assertRegex(source, r'CLASS_A_' + role + r' = "' + driver.PINS[name] + r'"')
+            self.assertEqual(common.digest(driver.template(role, self.args.template_dir)), driver.PINS[name])
+        for name, digest in driver.PINS.items():
+            if name.startswith("classb-"):
+                self.assertIn('"' + name + '", "' + digest + '"', source)
+
+    def test_render_keeps_pair_in_slice_and_one_output_per_prompt(self):
+        driver.render(self.args)
+        self.assertEqual(len(list(self.prompts.iterdir())), 4)
+        chunks, _ = driver.slices(self.args.packets, self.args.seal, self.rule)
+        self.assertEqual(len(chunks), 1)
+        for role in ("P", "S"):
+            for side in ("A", "B"):
+                body = (self.prompts / f"{role}-NOTE_ADAPTIVE-0001-{side}.prompt.txt").read_text()
+                packet = json.loads(body.split("THE PACKET\n\n", 1)[1].split("\n\nWHAT TO JUDGE", 1)[0])
+                self.assertEqual(len(packet["outputs"]), 1)
+                self.assertEqual(packet["outputs"][0]["placement"], side)
+
+    def test_render_refuses_pin_or_rule_change(self):
+        original = driver.PINS["pilot-scorer-template-P.txt"]
+        driver.PINS["pilot-scorer-template-P.txt"] = "0" * 64
+        try:
+            with self.assertRaises(common.Refused): driver.render(self.args)
+        finally:
+            driver.PINS["pilot-scorer-template-P.txt"] = original
+        self.rule.write_text('{"maxPacketLinesPerSlice":2}\n')
+        with self.assertRaises(common.Refused): driver.slices(self.args.packets, self.args.seal, self.rule)
+
+    def test_score_rows_reject_wrong_id_duplicate_and_structure(self):
+        expected = {"blind-00001": {"choices": ["membrane", "wall"], "correctIndex": 0, "questionFormat": "MCQ"}}
+        def block(rows): return "```\n" + "\n".join(json.dumps(row) for row in rows) + "\n```"
+        good = clean("blind-00001", "P")
+        self.assertEqual(len(driver.score_rows(block([good]), "P", expected).splitlines()), 1)
+        with self.assertRaises(common.Refused): driver.score_rows(block([good]), "P", dict(expected, **{
+            "blind-00002": expected["blind-00001"]}))
+        for change in ({"id": "blind-99999"}, {"criticalType": "WRONG_KEY"},
+                       {"defensibleAnswerCount": 2}, {"modeAlignment": 6},
+                       {"scorerRole": "S"}):
+            bad = dict(good, **change)
+            with self.assertRaises(common.Refused): driver.score_rows(block([bad]), "P", expected)
+        with self.assertRaises(common.Refused): driver.score_rows(block([good, good]), "P", expected)
+        with self.assertRaises(ValueError): driver.score_rows("plain text", "P", expected)
+
+    def test_nonclean_quote_must_be_in_synthetic_packet(self):
+        question = {"question": "Which boundary?", "choices": ["membrane", "wall"],
+                    "explanation": "A membrane is a boundary.", "correctIndex": 0,
+                    "questionFormat": "MCQ"}
+        expected = {"blind-00001": (question, ["Cells have membranes."])}
+        row = dict(clean("blind-00001", "P"), critical=True, criticalType="OTHER",
+                   rationale="The explanation does not teach.", rationaleQuote="invented text",
+                   rootCause="GENERATOR")
+        block = lambda r: "```\n" + json.dumps(r) + "\n```"
+        with self.assertRaises(common.Refused): driver.score_rows(block(row), "P", expected)
+        row["rationaleQuote"] = "A membrane is a boundary."
+        self.assertEqual(len(driver.score_rows(block(row), "P", expected).splitlines()), 1)
+
+    def test_score_and_check_rebuild_provenance_and_gate_each_call(self):
+        driver.render(self.args)
+        stub = Stub()
+        driver.score(self.args, stub)
+        self.assertEqual(stub.scoring, ["P", "P", "S", "S"])
+        self.assertEqual(len((self.output / "P.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(len((self.output / "S.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(len(driver.history(self.output / "invocations.jsonl")), 4)
+        self.assertEqual(sum("inspect_custody.py" in " ".join(c) for c in stub.calls), 4)
+        self.assertEqual(sum(c[0] == "sandbox-exec" for c in stub.calls), 14)
+        for index, command in enumerate(stub.calls):
+            if "inspect_custody.py" in " ".join(command):
+                self.assertIn(stub.calls[index + 1][0], ("sandbox-exec", "claude"))
+        for command in stub.calls:
+            if command[0] == "sandbox-exec":
+                self.assertIn("danger-full-access", command)
+                self.assertIn("--skip-git-repo-check", command)
+            if command[0] == "claude":
+                self.assertIn("--strict-mcp-config", command)
+                self.assertIn("--no-session-persistence", command)
+        self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in self.raw.iterdir()))
+        driver.check(self.args, stub)
+        self.assertTrue(any(c[0].endswith("mvnw") for c in stub.calls))
+
+    def test_canary_uses_full_stubbed_launches(self):
+        stub = Stub()
+        driver.canary(self.args, stub)
+        self.assertEqual(sum(c[0] == "sandbox-exec" for c in stub.calls), 3)
+        self.assertEqual(sum("inspect_custody.py" in " ".join(c) for c in stub.calls), 1)
+        self.args.p_model = "gpt-6-astra"
+        second = Stub()
+        driver.canary(self.args, second)
+        self.assertTrue(all("gpt-6-astra" in c for c in second.calls if c[0] == "sandbox-exec"))
+
+    def test_one_retry_and_bar_one_is_final(self):
+        driver.render(self.args)
+        driver.score(self.args, Stub(bad_first=True))
+        self.assertEqual([e["outcome"] for e in driver.history(self.output / "invocations.jsonl")[:2]],
+                         ["PARSE_FAIL", "PASS"])
+        second = self.root / "second-output"
+        second.mkdir()
+        self.args.output = second
+        with self.assertRaises(common.Refused): driver.score(self.args, Stub(always_bad=True))
+        self.assertEqual([e["outcome"] for e in driver.history(second / "invocations.jsonl")],
+                         ["PARSE_FAIL", "PARSE_FAIL"])
+        third = self.root / "third-output"
+        third.mkdir()
+        self.args.output = third
+        with self.assertRaises(common.Refused): driver.score(self.args, Stub(stray=True))
+        self.assertEqual([e["outcome"] for e in driver.history(third / "invocations.jsonl")], ["BAR1_FAIL"])
+
+    def test_incomplete_scorer_envelope_is_logged_as_bar_one(self):
+        driver.render(self.args)
+        with self.assertRaises(common.Refused): driver.score(self.args, Stub(missing_metadata=True))
+        self.assertEqual([e["outcome"] for e in driver.history(self.output / "invocations.jsonl")],
+                         ["BAR1_FAIL"])
+
+    def test_s_cap_and_missing_seal_refuse(self):
+        driver.render(self.args)
+        self.args.all_seals = []
+        stub = Stub()
+        with self.assertRaises(common.Refused): driver.score(self.args, stub)
+        self.assertFalse(stub.calls)
+        self.args.all_seals = [self.dump / "seal.json"]
+        self.args.max_s_calls = 1
+        driver.score(self.args, Stub())
+        self.assertFalse((self.output / "S.jsonl").exists())
+        self.assertEqual(len([e for e in driver.history(self.output / "invocations.jsonl") if e["role"] == "S"]), 1)
+
+    def test_s_cap_must_be_explicit(self):
+        driver.render(self.args)
+        self.args.max_s_calls = None
+        stub = Stub()
+        with self.assertRaises(common.Refused): driver.score(self.args, stub)
+        self.assertFalse(stub.calls)
+
+    def test_registry_digest_refused_before_launch(self):
+        driver.render(self.args)
+        self.args.registry_sha256 = "0" * 64
+        stub = Stub()
+        with self.assertRaises(common.Refused): driver.score(self.args, stub)
+        self.assertFalse(stub.calls)
+
+    def test_check_rejects_prompt_digest_and_session_reuse(self):
+        driver.render(self.args)
+        stub = Stub()
+        driver.score(self.args, stub)
+        log = self.output / "invocations.jsonl"
+        rows = driver.history(log)
+        rows[0]["promptSha256"] = "0" * 64
+        log.write_text("\n".join(json.dumps(e) for e in rows) + "\n")
+        with self.assertRaises(common.Refused): driver.check(self.args, stub)
+        rows[0]["promptSha256"] = common.digest((self.prompts / f"P-{rows[0]['sliceId']}.prompt.txt").read_bytes())
+        rows[1]["declaredSessionId"] = rows[0]["declaredSessionId"]
+        raw = self.raw / rows[1]["rawOutputSha256"]
+        events = [json.loads(line) for line in raw.read_text().splitlines()]
+        events[0]["thread_id"] = rows[0]["declaredSessionId"]
+        rows[1]["rawOutputSha256"] = common.raw_store(self.raw,
+                ("\n".join(json.dumps(event) for event in events) + "\n").encode())
+        log.write_text("\n".join(json.dumps(e) for e in rows) + "\n")
+        with self.assertRaises(common.Refused): driver.check(self.args, stub)
+
+
+if __name__ == "__main__":
+    unittest.main()
