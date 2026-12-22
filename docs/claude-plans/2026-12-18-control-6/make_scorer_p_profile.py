@@ -23,6 +23,16 @@ def real(path):
     return os.path.realpath(path)
 
 
+def private_item(path, mountpoint):
+    """Scoring runs with the volume unmounted, so private items on it do not exist. Accept a missing item only
+    strictly beneath the mountpoint, which is denied as a whole subtree; any other missing item is refused."""
+    if isinstance(path, str) and os.path.isabs(path) and not os.path.lexists(path):
+        resolved = os.path.realpath(path)
+        if resolved != mountpoint and _schema.under(resolved, mountpoint):
+            return resolved
+    return real(path)
+
+
 def rule(action, path):
     # Literal covers files; subpath covers the root and descendants of directories.
     kind = "subpath" if os.path.isdir(path) else "literal"
@@ -40,13 +50,14 @@ def generate(layout_path, packets, workspace, denied, home, out,
         output_path = os.path.realpath(out)
         if not os.path.isabs(out) or os.path.lexists(out) or any(_schema.under(output_path, p) for p in data["repo"]):
             raise Refused("profile refused")
-        private_paths = [real(item["path"]) for item in data["private"]]
+        mountpoint = real(data["volume"]["mountpoint"])
+        private_paths = [private_item(item["path"], mountpoint) for item in data["private"]]
         if not private_paths:
             raise Refused("profile refused")
         private_root = os.path.commonpath(private_paths)
         if len(private_paths) == 1 and os.path.isfile(private_root):
             private_root = os.path.dirname(private_root)
-        deny_paths = private_paths + [private_root, real(data["volume"]["mountpoint"]),
+        deny_paths = private_paths + [private_root, mountpoint,
                                       real(data["volume"]["image"]), real(volumes_root),
                                       real(os.path.join(home_path, ".claude")),
                                       real(os.path.join(home_path, ".claude-work")),
@@ -61,6 +72,10 @@ def generate(layout_path, packets, workspace, denied, home, out,
                  ";; macOS Seatbelt uses the last matching rule here: explicit packet and workspace allows follow denies."]
         lines.extend(rule("deny", path) for path in dict.fromkeys(deny_paths))
         lines.extend((rule("allow", packet_path), rule("allow", workspace_path)))
+        # Codex must be able to stat ~/.codex/sessions to create today's folder and save its session file, which is
+        # the only place the scorer's model id is recorded. Metadata only: old sessions stay unreadable and unlistable.
+        sessions = real(os.path.join(home_path, ".codex", "sessions")).replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'(allow file-read-metadata (subpath "{sessions}"))')
         # Codex runs with -s danger-full-access under this profile (its own sandbox cannot nest), so writes are
         # restricted here too: no write to private data, the volume, any Claude config (scorer S loads it), scorer S
         # outputs, the repositories or the sealed packets. ~/.codex/sessions stays writable: Codex needs it.

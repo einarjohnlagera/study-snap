@@ -185,14 +185,14 @@ def parse_envelope(role, raw):
         starts = [event for event in events if event.get("type") == "thread.started"]
         messages = [event["item"].get("text") for event in events if event.get("type") == "item.completed" and event.get("item", {}).get("type") == "agent_message"]
         ends = [event for event in events if event.get("type") == "turn.completed"]
-        if len(starts) != 1 or len(messages) != 1 or len(ends) != 1:
+        if len(starts) != 1 or not messages or len(ends) != 1:
             raise common.Refused("P envelope incomplete")
         session = starts[0].get("thread_id")
         model = starts[0].get("model") or ends[0].get("model") or rollout_model(session)
         usage = ends[0].get("usage", {})
         input_tokens = usage.get("input_tokens")
         output_tokens = usage.get("output_tokens")
-        answer = messages[0]
+        answer = messages[-1]  # an earlier message is commentary; score_rows still requires one exact block
     if not all(isinstance(v, str) and v for v in (session, model, answer)) or not all(type(v) is int and v >= 0 for v in (input_tokens, output_tokens)):
         raise common.Refused("scorer metadata incomplete")
     return answer, session, model, input_tokens, output_tokens

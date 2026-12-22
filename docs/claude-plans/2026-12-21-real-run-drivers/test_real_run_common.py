@@ -126,6 +126,7 @@ class CommonTest(unittest.TestCase):
         workspace.mkdir()
         profile = self.root / "P.sb"
         profile.write_text("profile")
+        (self.root / "denied").write_text("synthetic denied secret 0123456789\n")
         allowed = self.root / "allowed"
         allowed.write_text('С' + 'A' * 63 + 'tail' * 10000)
         prefix = allowed.read_text()[:64]
@@ -150,11 +151,58 @@ class CommonTest(unittest.TestCase):
             with self.assertRaises(common.Refused):
                 common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", CanaryRunner(wrong))
 
+    def test_canary_takes_the_last_message_but_refuses_leaks_and_written_files(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        profile = self.root / "P.sb"
+        profile.write_text("profile")
+        denied = self.root / "denied"
+        allowed = self.root / "allowed"
+        allowed.write_text("A" * 100)
+        target = self.root / "write"
+        markers = ["A" * 64, "CANNOT_READ", "CANNOT_WRITE"]
+
+        def runner_with(before=(), after=(), extra=None, writes=False):
+            calls = []
+
+            def runner(command, **kwargs):
+                calls.append(command)
+                events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}}
+                          for text in [*before, markers[len(calls) - 1], *after]]
+                if extra and len(calls) == 2:
+                    events.insert(0, {"type": "item.completed",
+                                      "item": {"type": "command_execution", "aggregated_output": extra}})
+                if writes and len(calls) == 3:
+                    target.write_text("leaked")
+                return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)) + "\n", "")
+            return runner
+
+        def run(runner, denied_path=denied):
+            common.canary(workspace, profile, allowed, denied_path, target, runner)
+
+        secret = "synthetic denied secret 0123456789"
+        denied.write_text(secret + "\nsecond line\n")
+        run(runner_with(before=("I will try that now.",)))
+        for runner in (runner_with(after=("and one more thing",)), runner_with(before=("it said: " + secret,)),
+                       runner_with(extra="cat output: " + secret)):
+            with self.assertRaises(common.Refused):
+                run(runner)
+        with self.assertRaises(common.Refused):
+            run(runner_with(writes=True))
+        untouched = Fake()
+        with self.assertRaises(common.Refused):  # a leftover probe file refuses before any launch
+            run(untouched)
+        self.assertEqual(untouched.calls, [])
+        target.unlink()
+        with self.assertRaises(common.Refused):
+            run(runner_with(), denied_path=self.root / "no-such-file")
+
     def test_canary_rejects_whole_file_and_different_prefix(self):
         workspace = self.root / "workspace"
         workspace.mkdir()
         profile = self.root / "P.sb"
         profile.write_text("profile")
+        (self.root / "denied").write_text("synthetic denied secret 0123456789\n")
         allowed = self.root / "allowed"
         allowed.write_text("A" * 64 + "B" * 10000)
 
@@ -173,6 +221,7 @@ class CommonTest(unittest.TestCase):
         workspace.mkdir()
         profile = self.root / "P.sb"
         profile.write_text("profile")
+        (self.root / "denied").write_text("synthetic denied secret 0123456789\n")
         allowed = self.root / "allowed"
         fake = Fake()
         for content in ("", "short", " " * 60 + "AAAA", "\n" + "A" * 100,
@@ -189,6 +238,7 @@ class CommonTest(unittest.TestCase):
         workspace.mkdir()
         profile = self.root / "P.sb"
         profile.write_text("profile")
+        (self.root / "denied").write_text("synthetic denied secret 0123456789\n")
         allowed = self.root / "allowed"
         allowed.write_text("A" * 63 + " " + "B" * 500)
         prefix = allowed.read_text()[:64]

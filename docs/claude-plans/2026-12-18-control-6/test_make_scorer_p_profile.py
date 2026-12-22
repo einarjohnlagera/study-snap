@@ -81,6 +81,15 @@ class ProfileTest(unittest.TestCase):
         self.assertNotRegex(body, r'deny file-write\*[^\n]*\.codex')
         self.assertNotRegex(body, r'deny file-write\*[^\n]*"' + re.escape(str(self.workspace.resolve())) + '"')
 
+    def test_codex_sessions_allow_metadata_only(self):
+        self.generate()
+        body = self.out.read_text()
+        sessions = str((self.home / ".codex/sessions").resolve())
+        allow = f'(allow file-read-metadata (subpath "{sessions}"))'
+        self.assertIn(allow, body)
+        self.assertGreater(body.index(allow), body.rindex("(deny file-read*"))
+        self.assertEqual([line for line in body.splitlines() if line.startswith("(allow") and sessions in line], [allow])
+
     def test_symlinked_spelling_canonicalized(self):
         alias = self.layout_path.parent / "alias"
         alias.symlink_to(self.packets, target_is_directory=True)
@@ -93,6 +102,32 @@ class ProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(profile.Refused, "^profile refused$"):
             self.generate(denied=[str(self.layout_path.parent / "missing")])
         self.assertFalse(self.out.exists())
+
+    def set_private(self, *paths):
+        data = json.loads(self.layout_path.read_text())
+        data["private"] = [{"name": f"item-{n}", "path": str(path), "kind": "file", "insideVolume": True}
+                           for n, path in enumerate(paths)]
+        self.layout_path.write_text(json.dumps(data))
+
+    def test_unmounted_volume_items_are_accepted_and_the_mountpoint_stays_denied(self):
+        self.private.unlink()
+        # Both under ONE subfolder, so the common private root is not the mountpoint and cannot stand in for it.
+        self.set_private(self.mount / "keys" / "a.bin", self.mount / "keys" / "a.armkey")
+        self.generate()
+        body = self.out.read_text()
+        mount = re.escape(str(self.mount.resolve()))
+        for action in ("read", "write"):
+            self.assertRegex(body, r'\(deny file-' + action + r'\* \(subpath "' + mount + r'"\)\)')
+
+    def test_missing_private_item_outside_the_mountpoint_refused(self):
+        root = self.layout_path.parent
+        for missing in (root / "elsewhere" / "a.bin", self.volumes / "EVAL-sibling" / "a.bin",
+                        self.mount / ".." / "escaped.bin"):
+            with self.subTest(missing=missing):
+                self.set_private(self.private, missing)
+                with self.assertRaises(profile.Refused):
+                    self.generate()
+                self.assertFalse(self.out.exists())
 
     def test_packets_or_workspace_beneath_denied_root_refused(self):
         for change in ({"packets": str(self.mount)}, {"workspace": str(self.s_output)}):
