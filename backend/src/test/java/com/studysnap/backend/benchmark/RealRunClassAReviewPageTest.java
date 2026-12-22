@@ -92,6 +92,31 @@ class RealRunClassAReviewPageTest {
         assertTrue(page.contains("Instruction SHA-256"));
     }
 
+    @Test void pageShowsWorkingSolutionEscapedWithDoNotQuoteLabel() throws Exception {
+        Map<String,String> props=inputs();
+        Path copy=temp.resolve("solution-dump"); Files.createDirectory(copy);
+        Path packets=copy.resolve("packets"); Files.createDirectory(packets);
+        ObjectNode line=(ObjectNode)IntegritySupport.JSON.readTree(
+                Files.readString(Path.of(props.get("packets")).resolve("NOTE_ADAPTIVE.jsonl")).strip());
+        ((ObjectNode)line.path("outputs").get(0).path("items").get(0).path("question"))
+                .put("workingSolution","Step <one> of the solution");
+        ((ObjectNode)line.path("outputs").get(1).path("items").get(0).path("question"))
+                .put("workingSolution","  ");
+        Path packet=packets.resolve("NOTE_ADAPTIVE.jsonl");
+        Files.writeString(packet,line+"\n");
+        ObjectNode seal=(ObjectNode)IntegritySupport.JSON.readTree(Files.readString(Path.of(props.get("seal"))));
+        ((ObjectNode)seal.path("packetFiles").get(0)).put("sha256",FreezeRecord.sha256(packet));
+        Path sealFile=copy.resolve("seal.json"); Files.writeString(sealFile,seal.toString());
+        Files.writeString(copy.resolve("seal.json.sha256"),FreezeRecord.sha256(sealFile)+"\n");
+        props.put("packets",packets.toString()); props.put("seal",sealFile.toString());
+        props.put("sealSha256",FreezeRecord.sha256(sealFile));
+        RealRunClassAReviewSheetOperator.render(props);
+        String page=Files.readString(Path.of(props.get("out")).resolve("review.html"));
+        assertTrue(page.contains("Step &lt;one&gt; of the solution"));
+        assertFalse(page.contains("Step <one>"));
+        assertEquals(1,page.split("do not quote from this field",-1).length-1);
+    }
+
     @Test void pageRefusesExistingAndRepositoryOutput() throws Exception {
         Map<String,String> props=inputs();
         props.put("out",RealRunClassAFixtures.dump().resolve("forbidden-review").toString());

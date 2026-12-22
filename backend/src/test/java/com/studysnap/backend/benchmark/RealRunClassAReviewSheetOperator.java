@@ -108,6 +108,11 @@ final class RealRunClassAReviewSheetOperator {
             if (value != null && !value.isNull()) html.append("<p><strong>").append(field).append("</strong></p><pre>")
                     .append(esc(value.isTextual()?value.asText():value.toString())).append("</pre>");
         }
+        JsonNode solution = q.get("workingSolution");
+        if (solution != null && solution.isTextual() && !solution.asText().isBlank()) {
+            html.append("<p><strong>workingSolution (for reference; do not quote from this field)</strong></p><pre>")
+                    .append(esc(solution.asText())).append("</pre>");
+        }
     }
     private static void verdict(StringBuilder html,String role,ClassAScoreFilesV2.Slot slot,EvidenceMapping mapping) {
         if(slot.status()!=ClassAScoreFilesV2.Status.OK) {

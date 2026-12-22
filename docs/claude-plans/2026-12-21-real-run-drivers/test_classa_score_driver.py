@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
@@ -41,6 +42,7 @@ class Stub:
         self.prompts = []
         self.fail_canary = False
         self.fail_scoring = set()  # 1-based scoring call numbers that fail like a usage limit
+        self.bad_quotes = {}  # role -> row positions whose quote is not in the packet
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
@@ -71,6 +73,10 @@ class Stub:
                 raise OSError("synthetic usage limit")
             packet = json.loads(prompt.split("THE PACKET\n\n", 1)[1].split("\n\nWHAT TO JUDGE", 1)[0])
             rows = [clean(item["itemId"], role) for item in packet["outputs"][0]["items"]]
+            for index in self.bad_quotes.get(role, ()):
+                if index < len(rows):
+                    rows[index].update(borderline=True, rationale="A synthetic reason.",
+                                       rationaleQuote="this text is nowhere in the packet", rootCause="GENERATOR")
             if self.stray:
                 rows[0]["id"] = "blind-99999"
             answer = "```\n" + "\n".join(json.dumps(row) for row in rows) + "\n```"
@@ -341,6 +347,122 @@ class DriverTest(unittest.TestCase):
         second = Stub()
         driver.canary(self.args, second)
         self.assertTrue(all("gpt-6-astra" in c for c in second.calls if c[0] == "sandbox-exec"))
+
+    def three_items(self):
+        """A temp copy of the synthetic dump with three items per output, so one row can fail among good ones."""
+        copy = self.root / "dump-three"
+        (copy / "packets").mkdir(parents=True)
+        pair = json.loads((self.dump / "packets/NOTE_ADAPTIVE.jsonl").read_text())
+        number = 0
+        for out in pair["outputs"]:
+            first = out["items"][0]
+            out["items"] = []
+            for _ in range(3):
+                number += 1
+                out["items"].append(dict(first, itemId=f"blind-{number:05d}"))
+        packet = copy / "packets/NOTE_ADAPTIVE.jsonl"
+        packet.write_text(json.dumps(pair, separators=(",", ":")) + "\n")
+        seal = json.loads((self.dump / "seal.json").read_text())
+        seal["packetFiles"][0]["sha256"] = common.digest(packet.read_bytes())
+        seal["lineCount"] = number
+        (copy / "seal.json").write_text(json.dumps(seal, separators=(",", ":")))
+        (copy / "seal.json.sha256").write_text(common.digest((copy / "seal.json").read_bytes()) + "\n")
+        layout = json.loads(self.layout.read_text())
+        layout["packets"] = [str(copy / "packets")]
+        self.layout.write_text(json.dumps(layout))
+        self.args.packets, self.args.seal = copy / "packets", copy / "seal.json"
+        self.args.all_seals, self.args.allowed = [copy / "seal.json"], packet
+        driver.render(self.args)
+
+    def rows(self, name):
+        return [json.loads(line)["id"] for line in (self.output / name).read_text().splitlines()]
+
+    def test_one_bad_row_is_missing_and_the_good_rows_are_kept(self):
+        self.three_items()
+        stub = Stub()
+        stub.bad_quotes = {"P": [1], "S": [2]}
+        with mock.patch.object(driver.common, "MAX_INVALID_IN_A_ROW", 10):  # every reply here has a bad row
+            driver.score(self.args, stub)
+        declared = json.loads((self.output / "missing.json").read_text())
+        self.assertEqual(declared, {"P": ["blind-00002", "blind-00005"], "S": ["blind-00003", "blind-00006"]})
+        for role in ("P", "S"):
+            self.assertEqual(sorted(self.rows(role + ".jsonl") + declared[role]),
+                             [f"blind-{n:05d}" for n in range(1, 7)])
+        self.assertEqual({e["outcome"] for e in driver.history(self.output / "invocations.jsonl")}, {"BAR1_FAIL"})
+        driver.check(self.args, stub)
+        for target in (self.output / "S.jsonl", next(self.output.glob("P-*-A.jsonl"))):
+            original = target.read_bytes()
+            target.chmod(0o600)
+            target.write_bytes(original.split(b"\n", 1)[1])
+            with self.assertRaises(common.Refused):
+                driver.check(self.args, stub)
+            target.write_bytes(original)
+        fragment, joined = self.output / next(self.output.glob("S-*-A.jsonl")).name, self.output / "S.jsonl"
+        before = fragment.read_bytes(), joined.read_bytes()
+        fragment.chmod(0o600)
+        joined.chmod(0o600)
+        changed = before[0].replace(b'"modeAlignment":4', b'"modeAlignment":3', 1)
+        fragment.write_bytes(changed)  # both edited together: only the comparison with the raw reply can see it
+        joined.write_bytes(before[1].replace(before[0], changed))
+        with self.assertRaises(common.Refused):
+            driver.check(self.args, stub)
+        fragment.write_bytes(before[0])
+        joined.write_bytes(before[1])
+        driver.check(self.args, stub)
+        declared_file = self.output / "missing.json"
+        declared_file.chmod(0o600)
+        declared_file.write_bytes(common.missing_bytes({"P": [], "S": []}))
+        with self.assertRaises(common.Refused):
+            driver.check(self.args, stub)
+
+    def test_rows_are_recovered_from_a_log_written_before_the_run_finished(self):
+        self.three_items()
+        first = Stub()
+        first.bad_quotes = {"P": [0]}
+        first.fail_scoring = {2}
+        with self.assertRaises(common.Refused):
+            driver.score(self.args, first)
+        self.assertEqual(list(self.output.glob("P-*.jsonl")), [])
+        driver.score(self.args, Stub())
+        declared = json.loads((self.output / "missing.json").read_text())
+        self.assertEqual(declared["P"], ["blind-00001", "blind-00004", "blind-00005", "blind-00006"])
+        self.assertEqual(self.rows("P.jsonl"), ["blind-00002", "blind-00003"])
+
+    def test_nothing_is_recovered_unless_the_call_and_reply_check_out(self):
+        self.three_items()
+        stub = Stub()
+        stub.bad_quotes = {"P": [0, 1, 2]}
+        driver.score(self.args, stub)
+        self.assertEqual(self.rows("P.jsonl"), [])
+        self.assertEqual(len(json.loads((self.output / "missing.json").read_text())["P"]), 6)
+        other = self.root / "second-output"
+        other.mkdir()
+        self.output = self.args.output = other
+        one = Stub()
+        one.bad_quotes = {"P": [0]}
+        driver.score(self.args, one)
+        entry = driver.history(other / "invocations.jsonl")[0]
+        pair = driver.slices(self.args.packets, self.args.seal, self.rule)[0][0][1]
+        expected = driver.expected_ids(pair, "A")
+        self.assertEqual(len(driver.recovered_rows(entry, self.raw, expected)[1]), 2)
+        for field, value in (("requestedModel", "other-model"), ("declaredSessionId", "other-session"),
+                             ("outputTokens", 999), ("outcome", "CALL_FAIL")):
+            self.assertEqual(driver.recovered_rows(dict(entry, **{field: value}), self.raw, expected), (b"", set()), field)
+        rollout = next((Path.home() / ".codex/sessions").rglob(f"*{entry['declaredSessionId']}.jsonl"))
+        original = rollout.read_text()
+        rollout.write_text(json.dumps(dict(type="response_item", payload=dict(type="function_call"))) + "\n" + original)
+        self.assertEqual(driver.recovered_rows(entry, self.raw, expected), (b"", set()))
+        rollout.write_text(original)
+        fewer = dict(list(expected.items())[:2])
+        self.assertEqual(driver.recovered_rows(entry, self.raw, fewer), (b"", set()))
+        stray = dict(expected)
+        stray["blind-99999"] = stray.pop("blind-00002")
+        self.assertEqual(driver.recovered_rows(entry, self.raw, stray), (b"", set()))
+        stored = self.raw / entry["rawOutputSha256"]
+        stored.chmod(0o600)
+        stored.write_bytes(stored.read_bytes() + b"\n")
+        with self.assertRaises(common.Refused):
+            driver.recovered_rows(entry, self.raw, expected)
 
     def test_one_retry_and_bar_one_is_final(self):
         driver.render(self.args)

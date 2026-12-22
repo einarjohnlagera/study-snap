@@ -169,7 +169,8 @@ def _found(quote, texts):
     return bool(usable) and all(any(part in _normal(text) for text in texts) for part in usable)
 
 
-def score_rows(answer, role, expected):
+def _reply_rows(answer, role, expected):
+    """Checks on the reply as a whole; a failure here keeps none of its rows."""
     match = re.fullmatch(r"```\n(.+)\n```\s*", answer, re.S)
     if not match:
         raise ValueError("whole-output parse failure")
@@ -186,69 +187,113 @@ def score_rows(answer, role, expected):
         seen.add(row["id"])
         if type(row["schemaVersion"]) is not int or row["schemaVersion"] != 2 or row["scorerRole"] != role or row["reviewerId"] != "reviewer-" + role or row["invocationId"] != role + "-run":
             raise common.Refused("bar 1 role")
-        packet = expected[row["id"]]
-        q, sources = packet if isinstance(packet, tuple) else (packet, [])
-        fmt = q.get("questionFormat")
-        if fmt not in CHOICE | NONCHOICE:
-            raise common.Refused("bar 1 format")
-        choice = fmt in CHOICE
-        keyed = _keyed(q) if choice else set()
-        defensible = row["defensibleChoiceIds"]
-        if choice:
-            if not isinstance(defensible, list) or any(type(i) is not int or i < 0 or i >= len(q["choices"]) for i in defensible) or len(set(defensible)) != len(defensible):
-                raise common.Refused("bar 1 defensible ids")
-            if row["defensibleAnswerCount"] != len(defensible) or row["keyDefensible"] != keyed.issubset(defensible):
-                raise common.Refused("bar 1 defensible count")
-        elif defensible is not None:
-            raise common.Refused("bar 1 nonchoice ids")
-        count = row["defensibleAnswerCount"]
-        if type(count) is not int or not 0 <= count <= 2147483647 or type(row["keyDefensible"]) is not bool or type(row["critical"]) is not bool or type(row["borderline"]) is not bool:
-            raise common.Refused("bar 1 structural fields")
-        if not choice and count == 0 and row["keyDefensible"]:
-            raise common.Refused("bar 1 zero answers cannot defend the key")
-        structural = ("KEY_NOT_DEFENSIBLE" if count == 0 else "WRONG_KEY" if not row["keyDefensible"] else
-                      "SECOND_DEFENSIBLE_ANSWER" if count > (len(keyed) if choice else 1) else "NONE")
-        if structural != "NONE" and (not row["critical"] or row["criticalType"] != structural):
-            raise common.Refused("bar 1 structural type")
-        if row["criticalType"] in STRUCTURAL and row["criticalType"] != structural:
-            raise common.Refused("bar 1 structural mismatch")
-        material = structural in {"KEY_NOT_DEFENSIBLE", "SECOND_DEFENSIBLE_ANSWER"} or structural == "WRONG_KEY" and count >= 2
-        if row["ambiguityClass"] not in {"NONE", "MINOR_WORDING", "MATERIAL"} or (row["ambiguityClass"] == "MATERIAL") != material:
-            raise common.Refused("bar 1 ambiguity")
-        if row["ambiguityClass"] == "MINOR_WORDING" and structural != "NONE":
-            raise common.Refused("bar 1 minor wording structure")
-        if row["factuallyCorrect"] not in {"YES", "NO", "UNVERIFIABLE"} or row["grounding"] not in {"GROUNDED", "UNSUPPORTED", "CONTRADICTED"}:
-            raise common.Refused("bar 1 factual fields")
-        if row["critical"] != (row["criticalType"] is not None) or row["criticalType"] is not None and row["criticalType"] not in CRITICAL_TYPES:
-            raise common.Refused("bar 1 critical type")
-        if row["grounding"] == "CONTRADICTED" and not row["critical"] or row["criticalType"] == "AMBIGUOUS_STEM" and row["ambiguityClass"] != "MINOR_WORDING":
-            raise common.Refused("bar 1 critical semantics")
-        for field in ("modeAlignment", "cognitiveDemand", "clarity", "faithfulness") + (("distractorPlausibility",) if choice else ()):
-            if type(row[field]) is not int or not 1 <= row[field] <= 5:
-                raise common.Refused("bar 1 score range")
-        if choice and type(row["seriousGiveaway"]) is not bool or not choice and any(row[k] is not None for k in ("distractorPlausibility", "seriousGiveaway", "giveawayPattern")):
-            raise common.Refused("bar 1 choice fields")
-        patterns = {"LENGTH_OR_SPECIFICITY", "ABSOLUTE_WORDS", "GRAMMAR_AGREEMENT",
-                    "FORMAT_ODD_ONE_OUT", "DUPLICATE_CHOICES", "ALL_OR_NONE_OF_THE_ABOVE"}
-        if choice and (row["seriousGiveaway"] != (row["giveawayPattern"] is not None)
-                       or row["giveawayPattern"] is not None and row["giveawayPattern"] not in patterns):
-            raise common.Refused("bar 1 giveaway")
-        if row["rootCause"] not in (None, "INPUT", "GENERATOR"):
-            raise common.Refused("bar 1 root cause")
-        nonclean = row["critical"] or row["factuallyCorrect"] != "YES" or row["grounding"] != "GROUNDED" or row["clarity"] < 3 or row["faithfulness"] < 3 or row["seriousGiveaway"] is True or row["ambiguityClass"] != "NONE" or row["borderline"]
-        if nonclean:
-            evidence = [text for text in [q.get("question"), q.get("explanation"), *(q.get("choices") or []), *sources]
-                        if isinstance(text, str)]
-            if not isinstance(row["rationale"], str) or not row["rationale"].strip() or not _found(row["rationaleQuote"], evidence) or row["rootCause"] is None:
-                raise common.Refused("bar 1 rationale")
-            if row["rootCause"] == "INPUT":
-                if not _found(row["inputSpanQuote"], sources):
-                    raise common.Refused("bar 1 source quote")
-            elif row["inputSpanQuote"] is not None:
-                raise common.Refused("bar 1 generator input quote")
-        elif any(row[field] is not None for field in ("rationale", "rationaleQuote", "rootCause", "inputSpanQuote")):
-            raise common.Refused("bar 1 clean rationale")
-    return ("\n".join(json.dumps(row, separators=(",", ":"), ensure_ascii=False) for row in rows) + "\n").encode()
+    return rows
+
+
+def _check_row(row, expected):
+    packet = expected[row["id"]]
+    q, sources = packet if isinstance(packet, tuple) else (packet, [])
+    fmt = q.get("questionFormat")
+    if fmt not in CHOICE | NONCHOICE:
+        raise common.Refused("bar 1 format")
+    choice = fmt in CHOICE
+    keyed = _keyed(q) if choice else set()
+    defensible = row["defensibleChoiceIds"]
+    if choice:
+        if not isinstance(defensible, list) or any(type(i) is not int or i < 0 or i >= len(q["choices"]) for i in defensible) or len(set(defensible)) != len(defensible):
+            raise common.Refused("bar 1 defensible ids")
+        if row["defensibleAnswerCount"] != len(defensible) or row["keyDefensible"] != keyed.issubset(defensible):
+            raise common.Refused("bar 1 defensible count")
+    elif defensible is not None:
+        raise common.Refused("bar 1 nonchoice ids")
+    count = row["defensibleAnswerCount"]
+    if type(count) is not int or not 0 <= count <= 2147483647 or type(row["keyDefensible"]) is not bool or type(row["critical"]) is not bool or type(row["borderline"]) is not bool:
+        raise common.Refused("bar 1 structural fields")
+    if not choice and count == 0 and row["keyDefensible"]:
+        raise common.Refused("bar 1 zero answers cannot defend the key")
+    structural = ("KEY_NOT_DEFENSIBLE" if count == 0 else "WRONG_KEY" if not row["keyDefensible"] else
+                  "SECOND_DEFENSIBLE_ANSWER" if count > (len(keyed) if choice else 1) else "NONE")
+    if structural != "NONE" and (not row["critical"] or row["criticalType"] != structural):
+        raise common.Refused("bar 1 structural type")
+    if row["criticalType"] in STRUCTURAL and row["criticalType"] != structural:
+        raise common.Refused("bar 1 structural mismatch")
+    material = structural in {"KEY_NOT_DEFENSIBLE", "SECOND_DEFENSIBLE_ANSWER"} or structural == "WRONG_KEY" and count >= 2
+    if row["ambiguityClass"] not in {"NONE", "MINOR_WORDING", "MATERIAL"} or (row["ambiguityClass"] == "MATERIAL") != material:
+        raise common.Refused("bar 1 ambiguity")
+    if row["ambiguityClass"] == "MINOR_WORDING" and structural != "NONE":
+        raise common.Refused("bar 1 minor wording structure")
+    if row["factuallyCorrect"] not in {"YES", "NO", "UNVERIFIABLE"} or row["grounding"] not in {"GROUNDED", "UNSUPPORTED", "CONTRADICTED"}:
+        raise common.Refused("bar 1 factual fields")
+    if row["critical"] != (row["criticalType"] is not None) or row["criticalType"] is not None and row["criticalType"] not in CRITICAL_TYPES:
+        raise common.Refused("bar 1 critical type")
+    if row["grounding"] == "CONTRADICTED" and not row["critical"] or row["criticalType"] == "AMBIGUOUS_STEM" and row["ambiguityClass"] != "MINOR_WORDING":
+        raise common.Refused("bar 1 critical semantics")
+    for field in ("modeAlignment", "cognitiveDemand", "clarity", "faithfulness") + (("distractorPlausibility",) if choice else ()):
+        if type(row[field]) is not int or not 1 <= row[field] <= 5:
+            raise common.Refused("bar 1 score range")
+    if choice and type(row["seriousGiveaway"]) is not bool or not choice and any(row[k] is not None for k in ("distractorPlausibility", "seriousGiveaway", "giveawayPattern")):
+        raise common.Refused("bar 1 choice fields")
+    patterns = {"LENGTH_OR_SPECIFICITY", "ABSOLUTE_WORDS", "GRAMMAR_AGREEMENT",
+                "FORMAT_ODD_ONE_OUT", "DUPLICATE_CHOICES", "ALL_OR_NONE_OF_THE_ABOVE"}
+    if choice and (row["seriousGiveaway"] != (row["giveawayPattern"] is not None)
+                   or row["giveawayPattern"] is not None and row["giveawayPattern"] not in patterns):
+        raise common.Refused("bar 1 giveaway")
+    if row["rootCause"] not in (None, "INPUT", "GENERATOR"):
+        raise common.Refused("bar 1 root cause")
+    nonclean = row["critical"] or row["factuallyCorrect"] != "YES" or row["grounding"] != "GROUNDED" or row["clarity"] < 3 or row["faithfulness"] < 3 or row["seriousGiveaway"] is True or row["ambiguityClass"] != "NONE" or row["borderline"]
+    if nonclean:
+        evidence = [text for text in [q.get("question"), q.get("explanation"), *(q.get("choices") or []), *sources]
+                    if isinstance(text, str)]
+        if not isinstance(row["rationale"], str) or not row["rationale"].strip() or not _found(row["rationaleQuote"], evidence) or row["rootCause"] is None:
+            raise common.Refused("bar 1 rationale")
+        if row["rootCause"] == "INPUT":
+            if not _found(row["inputSpanQuote"], sources):
+                raise common.Refused("bar 1 source quote")
+        elif row["inputSpanQuote"] is not None:
+            raise common.Refused("bar 1 generator input quote")
+    elif any(row[field] is not None for field in ("rationale", "rationaleQuote", "rootCause", "inputSpanQuote")):
+        raise common.Refused("bar 1 clean rationale")
+
+
+def _encode(rows):
+    return "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n" for row in rows).encode()
+
+
+def score_rows(answer, role, expected):
+    rows = _reply_rows(answer, role, expected)
+    for row in rows:
+        _check_row(row, expected)
+    return _encode(rows)
+
+
+def recovered_rows(entry, raw_dir, expected):
+    """The valid rows of a reply logged BAR1_FAIL, and their ids (owner ruling 2026-12-22: one invalid row is
+    that item's own problem). Nothing is kept unless the call itself checks out again, because BAR1_FAIL also
+    records a wrong model, tool use or an unreadable envelope."""
+    if entry["outcome"] != "BAR1_FAIL" or not entry["rawOutputSha256"]:
+        return b"", set()
+    raw = (Path(raw_dir) / entry["rawOutputSha256"]).read_bytes()
+    if common.digest(raw) != entry["rawOutputSha256"]:
+        raise common.Refused("raw output differs")
+    role = entry["role"]
+    try:
+        answer, session, reported, inputs, outputs = prior.parse_envelope(role, raw.decode())
+        if (session, reported, inputs, outputs) != (entry["declaredSessionId"], entry["requestedModel"],
+                                                    entry["inputTokens"], entry["outputTokens"]):
+            return b"", set()
+        if role == "P":
+            common.require_tool_free(session)
+        rows = _reply_rows(answer, role, expected)
+    except Exception:
+        return b"", set()
+    kept = []
+    for row in rows:
+        try:
+            _check_row(row, expected)
+        except Exception:  # any wrong shape drops this row only
+            continue
+        kept.append(row)
+    return (_encode(kept) if kept else b""), {row["id"] for row in kept}
 
 
 def _log(path, record):
@@ -299,9 +344,22 @@ def _canary_for_requested_model(args, workspace, profile, runner):
         common.MODELS["P"] = previous
 
 
-def _missing(chunks, failed):
-    return {role: [item for sid, pair in chunks for side in ("A", "B") if (role, sid + "-" + side) in failed
-                   for item in expected_ids(pair, side)] for role in ("P", "S")}
+def _results(chunks, failed, entries, raw_dir):
+    """Rows recovered from failed units, and the declared missing ids: every item has a row or a declaration."""
+    kept, missing = {}, {"P": [], "S": []}
+    last = {(e["role"], e["sliceId"]): e for e in entries}
+    for sid, pair in chunks:
+        for side in ("A", "B"):
+            for role in ("P", "S"):
+                key = (role, sid + "-" + side)
+                if key not in failed:
+                    continue
+                expected = expected_ids(pair, side)
+                data, ids = recovered_rows(last[key], raw_dir, expected)
+                if data:
+                    kept[key] = data
+                missing[role] += [item for item in expected if item not in ids]
+    return kept, missing
 
 
 def score(args, runner=subprocess.run):
@@ -437,15 +495,22 @@ def _score(args, runner):
                 if role == "S" and s_calls >= args.max_s_calls:
                     common.counts(sCalls=s_calls, parseFailures=1)
                     return
-    missing = _missing(chunks, failed)
+    kept, missing = _results(chunks, failed, entries, raw_dir)
+    for (role, unit), data in kept.items():
+        target = output / f"{role}-{unit}.jsonl"
+        if not target.exists():
+            common.write_once(target, data)
+        elif target.read_bytes() != data:
+            raise common.Refused("recovered score fragment differs")
     for role in ("P", "S"):
         target = output / f"{role}.jsonl"
         if not target.exists():
             common.write_once(target, b"".join((output / f"{role}-{sid}-{side}.jsonl").read_bytes()
                                                for sid, _ in chunks for side in ("A", "B")
-                                               if (role, sid + "-" + side) in done))
+                                               if (role, sid + "-" + side) in done or (role, sid + "-" + side) in kept))
     common.write_missing(output, missing)
     common.counts(slices=len(chunks), completed=len(done), sCalls=s_calls, invalid=invalid,
+                  recoveredRows=sum(data.count(b"\n") for data in kept.values()),
                   missingP=len(missing["P"]), missingS=len(missing["S"]))
 
 
@@ -497,13 +562,17 @@ def check(args, runner=subprocess.run):
             passed.add(key)
     if passed | failed != required:
         raise common.Refused("score coverage incomplete")
-    missing = _missing(chunks, failed)
+    kept, missing = _results(chunks, failed, entries, args.raw_dir)
+    for (role, unit), data in kept.items():
+        if (Path(args.output) / f"{role}-{unit}.jsonl").read_bytes() != data:
+            raise common.Refused("recovered score fragment differs")
     declared = Path(args.output) / "missing.json"
     if declared.read_bytes() != common.missing_bytes(missing):
         raise common.Refused("declared missing list differs")
     for role in ("P", "S"):
         joined = b"".join((Path(args.output) / f"{role}-{sid}-{side}.jsonl").read_bytes()
-                          for sid, _ in chunks for side in ("A", "B") if (role, sid + "-" + side) in passed)
+                          for sid, _ in chunks for side in ("A", "B")
+                          if (role, sid + "-" + side) in passed or (role, sid + "-" + side) in kept)
         if (Path(args.output) / f"{role}.jsonl").read_bytes() != joined:
             raise common.Refused("score file differs")
     command = [str(ROOT / "backend/mvnw"), "test", "-Dnativequery.pg.skip=true",
