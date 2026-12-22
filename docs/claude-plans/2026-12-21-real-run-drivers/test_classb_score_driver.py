@@ -225,7 +225,7 @@ class DriverTest(unittest.TestCase):
         self.args.output = second
         stub = StubRunner(always_bad=True)
         with self.assertRaises(common.Refused): driver.score(self.args, stub)
-        self.assertEqual(stub.scoring_calls, 2)
+        self.assertEqual(stub.scoring_calls, 6)  # each slice gets exactly one retry; the third one stops the run
 
     def test_p_model_comes_from_codex_rollout_not_the_event_and_a_mismatch_fails(self):
         self.prepare()
@@ -250,8 +250,10 @@ class DriverTest(unittest.TestCase):
         self.prepare()
         stub = StubRunner(stray=True)
         with self.assertRaises(common.Refused): driver.score(self.args, stub)
-        self.assertEqual(stub.scoring_calls, 1)
-        self.assertEqual(driver._read_log(self.output / "invocations.jsonl")[0]["outcome"], "BAR1_FAIL")
+        self.assertEqual(stub.scoring_calls, 3)  # one call per slice, three invalid in a row
+        log = driver._read_log(self.output / "invocations.jsonl")
+        self.assertEqual([row["outcome"] for row in log], ["BAR1_FAIL"] * 3)
+        self.assertEqual(len({row["sliceId"] for row in log}), 3)
 
     def test_missing_export_seal_refuses_before_launch(self):
         self.prepare()
@@ -357,8 +359,32 @@ class DriverTest(unittest.TestCase):
             driver.score(self.args, StubRunner(always_bad=True))
         again = StubRunner()
         driver.score(self.args, again)
-        self.assertEqual(again.scoring_calls, 5)
+        self.assertEqual(again.scoring_calls, 3)  # every P slice is finally failed; only S is left
         self.assertTrue(json.loads((self.output / "missing.json").read_text())["P"])
+
+    def spoiled(self, bad_calls):
+        """A runner whose numbered scoring calls return an invalid row set."""
+        stub = StubRunner()
+        count = []
+
+        def runner(command, **kwargs):
+            if command[0] in ("sandbox-exec", "claude") and not kwargs["input"].startswith(("Read ", "Try ")):
+                count.append(1)
+                stub.stray = len(count) in bad_calls
+            return stub(command, **kwargs)
+        return stub, runner
+
+    def test_run_continues_past_invalid_rows_and_a_good_reply_resets_the_count(self):
+        self.prepare()
+        stub, runner = self.spoiled({1, 2, 4, 5})
+        driver.score(self.args, runner)  # never three in a row, so the run finishes
+        self.assertEqual(stub.scoring_calls, 6)
+        log = driver._read_log(self.output / "invocations.jsonl")
+        self.assertEqual([row["outcome"] for row in log],
+                         ["BAR1_FAIL", "BAR1_FAIL", "PASS", "BAR1_FAIL", "BAR1_FAIL", "PASS"])
+        declared = json.loads((self.output / "missing.json").read_text())
+        self.assertTrue(declared["P"] and declared["S"])
+        driver.check(self.args, stub)
 
     def test_failed_canary_allows_no_scoring_call(self):
         self.prepare()

@@ -313,6 +313,7 @@ def _score(args, runner):
     if any(path.name.startswith("S-") or path.name == "S.jsonl" for path in output.iterdir()) and any(f"P:{sid}" not in state["done"] and f"P:{sid}" not in failed for sid, _, _ in chunks):
         raise common.Refused("S output exists before P completion")
     s_calls = 0
+    invalid = in_a_row = 0
     canary_done = False  # one canary per batch (one `score` run), owner ruling 2026-12-22
     for role in ("P", "S"):
         if role == "S" and any(f"P:{sid}" not in state["done"] and f"P:{sid}" not in failed for sid, _, _ in chunks):
@@ -365,12 +366,14 @@ def _score(args, runner):
                     raw_sha = common.raw_store(raw_dir, raw.encode())
                     reported = session = None
                     inputs = outputs = None
+                    in_rows = False  # True once the call itself checked out
                     try:
                         answer, session, reported, inputs, outputs = parse_envelope(role, raw)
                         if reported != model:
                             raise common.Refused("reported model differs")
                         if role == "P":
                             common.require_tool_free(session)
+                        in_rows = True
                         rows = score_rows(answer, role, expected)
                     except ValueError:
                         status = "PARSE_FAIL"
@@ -387,9 +390,15 @@ def _score(args, runner):
                         common.write_once(fragment, rows)
                         state["done"][key] = common.digest(rows)
                         _save_state(state_path, state)
+                        in_a_row = 0
                         break
                     if status == "BAR1_FAIL" or attempt == 2:
-                        raise common.Refused("scorer bar 1 failed")
+                        invalid, in_a_row = invalid + 1, in_a_row + 1
+                        if not in_rows or in_a_row >= common.MAX_INVALID_IN_A_ROW:
+                            common.counts(invalid=invalid, invalidInARow=in_a_row, completed=len(state["done"]))
+                            raise common.Refused("scorer bar 1 failed")
+                        failed.add(key)
+                        break
                     if role == "S" and s_calls >= args.max_s_calls:
                         common.counts(sCalls=s_calls, parseFailures=1)
                         return
@@ -401,7 +410,7 @@ def _score(args, runner):
             common.write_once(target, b"".join((output / f"{role}-{sid}.jsonl").read_bytes() for sid, _, _ in chunks
                                                if f"{role}:{sid}" in state["done"]))
     common.write_missing(output, missing)
-    common.counts(slices=len(chunks), completed=len(state["done"]), sCalls=s_calls,
+    common.counts(slices=len(chunks), completed=len(state["done"]), sCalls=s_calls, invalid=invalid,
                   missingP=len(missing["P"]), missingS=len(missing["S"]))
 
 

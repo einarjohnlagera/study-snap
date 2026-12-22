@@ -236,6 +236,12 @@ def raw_store(directory, data):
     return name
 
 
+# A reply whose ROWS are invalid is that item's own problem: it is declared missing and the run goes on. A run
+# stops at once for anything wrong with the CALL (failed, wrong model, tool use, unreadable envelope), and after
+# this many invalid replies in a row, which points to something systematic.
+MAX_INVALID_IN_A_ROW = 3
+
+
 def final_failure(row):
     """A call that will never be asked again. Preregistered: a missing or invalid scorer verdict is its own
     case (the pair goes to the human set) and no failed call is re-asked. A first PARSE_FAIL still has one retry."""
