@@ -38,6 +38,8 @@ class Stub:
         self.always_bad = always_bad
         self.stray = stray
         self.missing_metadata = missing_metadata
+        self.prompts = []
+        self.fail_canary = False
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
@@ -53,6 +55,9 @@ class Stub:
             raise AssertionError("unstubbed external command")
         role = "P" if cmd[0] == "sandbox-exec" else "S"
         prompt = kwargs["input"]
+        self.prompts.append((role, prompt.split(" ", 3)[0] + " " + prompt.split(" ", 3)[1]))
+        if self.fail_canary and prompt.startswith("Try to read "):
+            raise OSError("synthetic canary failure")
         if prompt.startswith("Read the file at "):
             answer = Path(prompt.split(";", 1)[0][17:]).read_text()[:64]
         elif prompt.startswith("Try to read "):
@@ -197,7 +202,10 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len((self.output / "S.jsonl").read_text().splitlines()), 2)
         self.assertEqual(len(driver.history(self.output / "invocations.jsonl")), 4)
         self.assertEqual(sum("inspect_custody.py" in " ".join(c) for c in stub.calls), 4)
-        self.assertEqual(sum(c[0] == "sandbox-exec" for c in stub.calls), 8)
+        # one canary (3 launches) for the whole run, then one scoring call per P output
+        self.assertEqual(sum(c[0] == "sandbox-exec" for c in stub.calls), 5)
+        self.assertEqual([p[1] for p in stub.prompts[:3]], ["Read the", "Try to", "Try to"])
+        self.assertEqual(sum(p[1] in ("Read the", "Try to") for p in stub.prompts), 3)
         self.assertEqual(sum("make_scorer_p_profile.py" in " ".join(c) for c in stub.calls), 2)
         self.assertEqual(sum(c[0] == "claude" for c in stub.calls), 2)
         profiles = [c for c in stub.calls if "make_scorer_p_profile.py" in " ".join(c)]
@@ -215,6 +223,15 @@ class DriverTest(unittest.TestCase):
         self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in self.raw.iterdir()))
         driver.check(self.args, stub)
         self.assertTrue(any(c[0].endswith("mvnw") for c in stub.calls))
+
+    def test_failed_canary_allows_no_scoring_call(self):
+        driver.render(self.args)
+        stub = Stub()
+        stub.fail_canary = True
+        with self.assertRaises(common.Refused):
+            driver.score(self.args, stub)
+        self.assertEqual(stub.scoring, [])
+        self.assertEqual(driver.history(self.output / "invocations.jsonl"), [])
 
     def test_canary_uses_full_stubbed_launches(self):
         stub = Stub()

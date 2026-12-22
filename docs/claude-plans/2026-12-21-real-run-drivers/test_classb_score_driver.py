@@ -195,7 +195,8 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len(list(self.raw.iterdir())), 6)
         scorer_commands = [cmd for cmd in stub.calls if cmd[0] in ("sandbox-exec", "claude")]
         self.assertEqual(sum(cmd[0] == "claude" for cmd in scorer_commands), 3)
-        self.assertEqual(sum(cmd[0] == "sandbox-exec" for cmd in scorer_commands), 12)
+        # one canary (3 launches) for the whole run, then one scoring call per P slice
+        self.assertEqual(sum(cmd[0] == "sandbox-exec" for cmd in scorer_commands), 6)
         self.assertEqual(sum("make_scorer_p_profile.py" in " ".join(cmd) for cmd in stub.calls), 3)
         self.assertEqual(sum("inspect_custody.py" in " ".join(cmd) for cmd in stub.calls), 6)
         profiles = [cmd for cmd in stub.calls if "make_scorer_p_profile.py" in " ".join(cmd)]
@@ -256,6 +257,19 @@ class DriverTest(unittest.TestCase):
         with self.assertRaises(common.Refused): driver.score(self.args, stub)
         self.assertFalse(stub.calls)
 
+    def test_failed_canary_allows_no_scoring_call(self):
+        self.prepare()
+        stub = StubRunner()
+
+        def runner(command, **kwargs):
+            if kwargs.get("input", "").startswith("Try to read "):
+                raise OSError("synthetic canary failure")
+            return stub(command, **kwargs)
+
+        with self.assertRaises(common.Refused):
+            driver.score(self.args, runner)
+        self.assertEqual(stub.scoring_calls, 0)
+
     def test_resume_after_crash_mid_batch(self):
         self.prepare()
         with self.assertRaises(KeyboardInterrupt): driver.score(self.args, StubRunner(crash_at=2))
@@ -265,6 +279,8 @@ class DriverTest(unittest.TestCase):
         driver.score(self.args, stub)
         self.assertEqual(len(json.loads((self.output / "state.json").read_text())["done"]), 6)
         self.assertEqual(stub.scoring_calls, 5)
+        # a resumed run is a new batch: it canaries again (3 launches) before its 2 remaining P calls
+        self.assertEqual(sum(cmd[0] == "sandbox-exec" for cmd in stub.calls), 3 + 2)
 
     def test_max_s_calls_and_token_stop(self):
         self.prepare()

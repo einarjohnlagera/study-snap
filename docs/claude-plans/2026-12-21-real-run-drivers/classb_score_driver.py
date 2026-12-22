@@ -298,6 +298,7 @@ def score(args, runner=subprocess.run):
     if any(path.name.startswith("S-") or path.name == "S.jsonl" for path in output.iterdir()) and any(f"P:{sid}" not in state["done"] for sid, _, _ in chunks):
         raise common.Refused("S output exists before P completion")
     s_calls = 0
+    canary_done = False  # one canary per batch (one `score` run), owner ruling 2026-12-22
     for role in ("P", "S"):
         if role == "S" and any(f"P:{sid}" not in state["done"] for sid, _, _ in chunks):
             raise common.Refused("P must finish before S")
@@ -329,8 +330,9 @@ def score(args, runner=subprocess.run):
                         profile = common.profile(layout, args.packets, workspace,
                                                  [str(output), str(raw_dir)], scratch / "P.sb", runner)
                     common.run_inspector(layout, args.all_seals, [common.digest(prompt_bytes), args.rubric_sha256], runner)
-                    if role == "P":
+                    if role == "P" and not canary_done:
                         common.canary(workspace, profile, args.allowed, args.denied, args.denied_write, runner)
+                        canary_done = True
                     started = common.utc_now()
                     model = args.p_model if role == "P" else args.s_model
                     try:

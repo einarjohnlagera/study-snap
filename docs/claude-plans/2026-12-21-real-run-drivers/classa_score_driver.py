@@ -319,6 +319,7 @@ def score(args, runner=subprocess.run):
             fragment = output / f"{e['role']}-{e['sliceId']}.jsonl"
             if not fragment.is_file():
                 raise common.Refused("completed score fragment missing")
+    canary_done = False  # one canary per batch (one `score` run), owner ruling 2026-12-22
     s_calls = 0
     for role, sid, placement, pair in tasks:
         unit = sid + "-" + placement
@@ -347,8 +348,9 @@ def score(args, runner=subprocess.run):
                                              [str(output), str(raw_dir), str(prompts), str(args.registry)], scratch / "P.sb", runner)
                 common.run_inspector(batch, args.all_seals,
                                      [common.digest(prompt), args.rubric_sha256], runner)
-                if role == "P":
+                if role == "P" and not canary_done:
                     _canary_for_requested_model(args, workspace, profile, runner)
+                    canary_done = True
                 started = common.utc_now()
                 model = args.p_model if role == "P" else args.s_model
                 try:
