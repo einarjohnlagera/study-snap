@@ -77,8 +77,15 @@ class Stub:
             if self.always_bad or self.bad_first and len(self.scoring) == 1:
                 answer = "bad output"
         if role == "P":
+            thread = f"p-session-{len(self.calls):04d}"
+            rollout = Path.home() / ".codex" / "sessions" / "2026" / "12" / "21"
+            rollout.mkdir(parents=True, exist_ok=True)
+            (rollout / f"rollout-{thread}.jsonl").write_text(
+                json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))) + "\n")
             events = [
-                dict(type="thread.started", thread_id=f"p-session-{len(self.calls):04d}", model="gpt-6-sol"),
+                dict(type="thread.started", thread_id=thread, model="gpt-6-sol"),
+                *([dict(type="item.completed", item=dict(type="command_execution", status="failed", exit_code=1))]
+                  if prompt.startswith("Try to ") else []),
                 dict(type="item.completed", item=dict(type="agent_message", text=answer)),
                 dict(type="turn.completed", usage=dict(input_tokens=10, output_tokens=5))]
             if self.missing_metadata and self.scoring:
@@ -95,6 +102,10 @@ class DriverTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="eng58-driver-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.root / "home")  # stub session files must never reach the real ~/.codex
+        (self.root / "home").mkdir()
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old_home))
         self.dump = HERE / "_synthetic/dump-A"
         self.rule = self.root / "slice-rule.json"
         self.rule.write_text('{"maxPacketLinesPerSlice":1}\n')
@@ -260,6 +271,58 @@ class DriverTest(unittest.TestCase):
                 with self.assertRaises(common.Refused):
                     driver.check(self.args, again)
 
+    def test_interrupted_call_is_final_and_a_second_run_is_refused(self):
+        driver.render(self.args)
+        stub = Stub()
+
+        def runner(command, **kwargs):
+            result = stub(command, **kwargs)
+            if len(stub.scoring) == 1 and command[0] == "sandbox-exec":
+                raise KeyboardInterrupt("synthetic")
+            return result
+
+        with self.assertRaises(KeyboardInterrupt):
+            driver.score(self.args, runner)
+        with common.run_lock(self.output):
+            with self.assertRaises(common.Refused):
+                driver.score(self.args, Stub())
+        again = Stub()
+        again.calls = [["earlier-run"]] * 100
+        driver.score(self.args, again)
+        self.assertEqual(len(again.scoring), 3)
+        self.assertEqual(driver.history(self.output / "invocations.jsonl")[0]["outcome"], "CALL_FAIL")
+
+    def test_rows_the_java_validator_refuses_are_refused_here(self):
+        chunks, _ = driver.slices(self.args.packets, self.args.seal, self.rule)
+        question = {"questionFormat": "TRUE_FALSE", "question": "Synthetic statement to judge here", "choices": []}
+        clean = dict(schemaVersion=2, id="blind-00001", reviewerId="reviewer-P", invocationId="P-run",
+                     scorerRole="P", factuallyCorrect="YES", grounding="GROUNDED", critical=False,
+                     criticalType=None, modeAlignment=4, cognitiveDemand=2, clarity=5, faithfulness=5,
+                     distractorPlausibility=None, seriousGiveaway=None, giveawayPattern=None,
+                     defensibleChoiceIds=None, defensibleAnswerCount=1, keyDefensible=True,
+                     ambiguityClass="NONE", borderline=False, rationale=None, rationaleQuote=None,
+                     rootCause=None, inputSpanQuote=None)
+
+        def score(**changes):
+            row = dict(clean, **changes)
+            return driver.score_rows("```\n" + json.dumps(row) + "\n```", "P", {row["id"]: question})
+
+        score()
+        flagged = dict(critical=True, rationale="why", rationaleQuote="Synthetic statement to judge",
+                       rootCause="GENERATOR", criticalType="KEY_NOT_DEFENSIBLE", defensibleAnswerCount=0,
+                       ambiguityClass="MATERIAL", keyDefensible=False)
+        score(**flagged)
+        for changes in (dict(flagged, keyDefensible=True), dict(schemaVersion=2.0),
+                        dict(flagged, criticalType="SECOND_DEFENSIBLE_ANSWER", defensibleAnswerCount=2147483648,
+                             keyDefensible=True)):
+            with self.assertRaises(common.Refused):
+                score(**changes)
+        self.assertEqual(driver._normal("  A\u2028B \t C  "), "a\u2028b c")
+        question = dict(question, question="Synthetic\u2028statement to judge here")
+        row = dict(clean, **dict(flagged, rationaleQuote=question["question"]))
+        driver.score_rows("```\n" + json.dumps(row, ensure_ascii=False) + "\n```", "P", {row["id"]: question})
+        self.assertTrue(driver._found("abcd\U0001F600ef", ["xx abcd\U0001F600ef yy"]))  # 8 UTF-16 units, 7 code points
+
     def test_failed_canary_allows_no_scoring_call(self):
         driver.render(self.args)
         stub = Stub()
@@ -295,6 +358,25 @@ class DriverTest(unittest.TestCase):
         self.args.output = third
         with self.assertRaises(common.Refused): driver.score(self.args, Stub(stray=True))
         self.assertEqual([e["outcome"] for e in driver.history(third / "invocations.jsonl")], ["BAR1_FAIL"])
+
+    def test_wrong_shaped_reply_is_logged_and_never_asked_again(self):
+        self.assertIs(driver.prior.common, driver.common)  # one Refused class across both drivers
+        driver.render(self.args)
+        stub = Stub()
+
+        def runner(command, **kwargs):
+            result = stub(command, **kwargs)
+            if command[0] == "sandbox-exec" and len(stub.scoring) == 1:
+                result.stdout = result.stdout.replace('\\"criticalType\\": null', '\\"criticalType\\": []')
+            return result
+
+        with self.assertRaises(common.Refused):
+            driver.score(self.args, runner)
+        self.assertEqual([e["outcome"] for e in driver.history(self.output / "invocations.jsonl")], ["BAR1_FAIL"])
+        again = Stub()
+        again.calls = [["earlier-run"]] * 100
+        driver.score(self.args, again)
+        self.assertEqual(len(again.scoring), 3)
 
     def test_incomplete_scorer_envelope_is_logged_as_bar_one(self):
         driver.render(self.args)

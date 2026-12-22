@@ -90,6 +90,27 @@ class ProfileTest(unittest.TestCase):
         self.assertGreater(body.index(allow), body.rindex("(deny file-read*"))
         self.assertEqual([line for line in body.splitlines() if line.startswith("(allow") and sessions in line], [allow])
 
+    def test_deny_root_closes_the_folder_and_reopens_only_packets_and_workspace(self):
+        base = self.layout_path.parent / "base"
+        for name in ("packets", "workspace", "backups"):
+            (base / name).mkdir(parents=True)
+        self.generate(packets=str(base / "packets"), workspace=str(base / "workspace"), deny_roots=[str(base)])
+        lines = self.out.read_text().splitlines()
+        def at(action, operation, path):
+            return lines.index(f'({action} {operation} (subpath "{path.resolve()}"))')
+        deny = at("deny", "file-read*", base)
+        for folder in ("packets", "workspace"):
+            self.assertGreater(at("allow", "file-read*", base / folder), deny)
+        self.assertGreater(at("allow", "file-read-metadata", base), deny)
+        self.assertGreater(at("allow", "file-write*", base / "workspace"), at("deny", "file-write*", base))
+        self.assertNotIn(f'(allow file-write* (subpath "{(base / "packets").resolve()}"))', lines)
+        self.assertEqual([l for l in lines if "backups" in l], [])
+
+    def test_deny_root_that_holds_home_is_refused(self):
+        with self.assertRaises(profile.Refused):
+            self.generate(deny_roots=[str(self.home.parent)])
+        self.assertFalse(self.out.exists())
+
     def test_symlinked_spelling_canonicalized(self):
         alias = self.layout_path.parent / "alias"
         alias.symlink_to(self.packets, target_is_directory=True)

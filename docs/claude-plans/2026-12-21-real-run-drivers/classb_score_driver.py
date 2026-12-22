@@ -160,7 +160,7 @@ def rollout_model(thread_id):
     found = sorted(base.glob(f"*/*/*/*{thread_id}*.jsonl"))
     if len(found) != 1:
         return None
-    for line in found[0].read_text().splitlines():
+    for line in found[0].read_text().split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
@@ -181,9 +181,12 @@ def parse_envelope(role, raw):
         input_tokens = usage.get("input_tokens")
         output_tokens = usage.get("output_tokens")
     else:
-        events = [json_line(line) for line in raw.splitlines() if line.strip()]
+        events = [json_line(line) for line in raw.split("\n") if line.strip()]
         starts = [event for event in events if event.get("type") == "thread.started"]
-        messages = [event["item"].get("text") for event in events if event.get("type") == "item.completed" and event.get("item", {}).get("type") == "agent_message"]
+        items = [event.get("item", {}) for event in events if event.get("type") == "item.completed"]
+        if any(item.get("type") not in ("agent_message", "reasoning", "error") for item in items):
+            raise common.Refused("P used a tool")
+        messages = [item.get("text") for item in items if item.get("type") == "agent_message"]
         ends = [event for event in events if event.get("type") == "turn.completed"]
         if len(starts) != 1 or not messages or len(ends) != 1:
             raise common.Refused("P envelope incomplete")
@@ -202,7 +205,7 @@ def score_rows(answer, role, expected):
     match = re.fullmatch(r"```\n(.+)\n```\s*", answer, re.S)
     if not match:
         raise ValueError("whole-output parse failure")
-    lines = match.group(1).splitlines()
+    lines = match.group(1).split("\n")
     try:
         rows = [json_line(line) for line in lines]
     except (ValueError, common.Refused) as exc:
@@ -253,6 +256,14 @@ def _metadata_record(role, slice_id, attempt, status, started, model, reported, 
 
 def score(args, runner=subprocess.run):
     output = outside(args.output)
+    if not output.is_dir():
+        raise common.Refused("outside output directories required")
+    with common.run_lock(output):
+        _score(args, runner)
+
+
+def _score(args, runner):
+    output = outside(args.output)
     raw_dir = outside(args.raw_dir)
     if not output.is_dir() or not raw_dir.is_dir() or output == raw_dir:
         raise common.Refused("outside output directories required")
@@ -280,6 +291,9 @@ def score(args, runner=subprocess.run):
     state_path, log_path = output / "state.json", output / "invocations.jsonl"
     state = _state(state_path, rule_sha)
     history = _read_log(log_path)
+    for record in common.unfinished(output, history):  # started by an earlier run, never logged
+        common.append_invocation(log_path, record)
+        history.append(record)
     if any(row.get("sliceRuleSha256") != rule_sha for row in history):
         raise common.Refused("resume log differs")
     for row in history:
@@ -336,6 +350,8 @@ def score(args, runner=subprocess.run):
                         canary_done = True
                     started = common.utc_now()
                     model = args.p_model if role == "P" else args.s_model
+                    common.mark_started(output, _metadata_record(role, sid, attempt, "CALL_FAIL", started, model,
+                                        None, None, None, None, common.digest(prompt_bytes), None, rule_sha))
                     try:
                         raw = common.launch(role, prompt_bytes.decode(), workspace, model, runner, profile)
                     except common.Refused:
@@ -353,10 +369,12 @@ def score(args, runner=subprocess.run):
                         answer, session, reported, inputs, outputs = parse_envelope(role, raw)
                         if reported != model:
                             raise common.Refused("reported model differs")
+                        if role == "P":
+                            common.require_tool_free(session)
                         rows = score_rows(answer, role, expected)
                     except ValueError:
                         status = "PARSE_FAIL"
-                    except common.Refused:
+                    except Exception:  # a reply of any wrong shape must still be logged, or it is asked again
                         status = "BAR1_FAIL"
                     else:
                         status = "PASS"
@@ -388,7 +406,7 @@ def score(args, runner=subprocess.run):
 
 
 def _read_log(path):
-    return [json_line(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [json_line(line) for line in path.read_text().split("\n") if line] if path.exists() else []
 
 
 def check(args, runner=subprocess.run):
@@ -397,6 +415,7 @@ def check(args, runner=subprocess.run):
     entries = _read_log(Path(args.output) / "invocations.jsonl")
     if not entries or any(row["sliceRuleSha256"] != rule_sha for row in entries):
         raise common.Refused("invocation log incomplete")
+    common.require_started_matches_log(args.output, entries)
     expected_prompts = {(role, sid): common.digest(rendered(role, packet))
                         for role in ("P", "S") for sid, packet, _ in chunks}
     sessions = set()
@@ -429,6 +448,8 @@ def check(args, runner=subprocess.run):
             answer, session, reported, inputs, outputs = parse_envelope(row["role"], raw.decode())
             if (session, reported, inputs, outputs) != (row["declaredSessionId"], row["reportedModel"], row["inputTokens"], row["outputTokens"]):
                 raise common.Refused("invocation metadata differs")
+            if row["role"] == "P":
+                common.require_tool_free(session)
             fragment = score_rows(answer, row["role"], by_slice[row["sliceId"]][1])
             if fragment != (Path(args.output) / f"{row['role']}-{row['sliceId']}.jsonl").read_bytes():
                 raise common.Refused("score fragment differs from raw output")
@@ -507,7 +528,7 @@ def main(argv=None):
         elif args.mode == "score": score(args)
         elif args.mode == "check": check(args)
         else: merge(args)
-    except (common.Refused, OSError, ValueError, KeyError, TypeError):
+    except (common.Refused, OSError, ValueError, KeyError, TypeError, AttributeError):
         common.outcome(False)
         return 1
     return 0

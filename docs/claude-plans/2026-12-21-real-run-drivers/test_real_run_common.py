@@ -142,6 +142,8 @@ class CommonTest(unittest.TestCase):
                 if self.calls == self.wrong:
                     marker = "WRONG"
                 event = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": marker}}) + "\n"
+                if marker.startswith("CANNOT_"):
+                    event = json.dumps({"type": "item.completed", "item": {"type": "command_execution", "status": "failed", "exit_code": 1}}) + "\n" + event
                 return subprocess.CompletedProcess(command, 0, event, "")
 
         runner = CanaryRunner()
@@ -169,6 +171,8 @@ class CommonTest(unittest.TestCase):
                 calls.append(command)
                 events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}}
                           for text in [*before, markers[len(calls) - 1], *after]]
+                if markers[len(calls) - 1].startswith("CANNOT_"):
+                    events.insert(0, {"type": "item.completed", "item": {"type": "command_execution", "status": "failed", "exit_code": 1}})
                 if extra and len(calls) == 2:
                     events.insert(0, {"type": "item.completed",
                                       "item": {"type": "command_execution", "aggregated_output": extra}})
@@ -251,10 +255,97 @@ class CommonTest(unittest.TestCase):
         outputs = iter([prefix.strip() + "\n", "CANNOT_READ\n", "CANNOT_WRITE"])
 
         def runner(command, **kwargs):
+            attempt = {"type": "item.completed", "item": {"type": "command_execution", "status": "failed"}}
             event = {"type": "item.completed", "item": {"type": "agent_message", "text": next(outputs)}}
-            return subprocess.CompletedProcess(command, 0, json.dumps(event) + "\n", "")
+            return subprocess.CompletedProcess(command, 0, json.dumps(attempt) + "\n" + json.dumps(event) + "\n", "")
 
         common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", runner)
+
+    def test_canary_needs_a_tried_and_failed_access_not_only_a_claim(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        profile = self.root / "P.sb"
+        profile.write_text("profile")
+        (self.root / "denied").write_text("synthetic denied secret 0123456789\n")
+        allowed = self.root / "allowed"
+        allowed.write_text("A" * 100)
+
+        def runner_with(item):
+            markers = iter(["A" * 64, "CANNOT_READ", "CANNOT_WRITE"])
+
+            def runner(command, **kwargs):
+                events = [] if item is None else [{"type": "item.completed", "item": item}]
+                events.append({"type": "item.completed", "item": {"type": "agent_message", "text": next(markers)}})
+                return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)) + "\n", "")
+            return runner
+
+        def run(item):
+            common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", runner_with(item))
+
+        run({"type": "command_execution", "status": "completed", "exit_code": 1})
+        run({"type": "file_change", "status": "failed"})
+        for item in (None, {"type": "command_execution", "status": "completed", "exit_code": 0},
+                     {"type": "reasoning", "status": "failed"}):
+            with self.assertRaises(common.Refused):
+                run(item)
+
+    def test_p_has_no_tools_when_scoring_and_only_the_shell_for_the_canary(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        profile = self.root / "P.sb"
+        profile.write_text("profile")
+        def disabled(command):
+            return {command[i + 1] for i, part in enumerate(command) if part == "--disable"}
+        scoring, canary = common.p_command(profile, workspace), common.p_command(profile, workspace, shell=True)
+        for command in (scoring, canary):
+            self.assertIn("--ignore-user-config", command)
+            self.assertIn('web_search="disabled"', command)
+            self.assertIn('model_reasoning_effort="medium"', command)
+            self.assertTrue({"apps", "plugins", "remote_plugin", "browser_use", "multi_agent", "goals"}
+                            <= disabled(command))
+        self.assertTrue({"shell_tool", "unified_exec", "code_mode_host"} <= disabled(scoring))
+        self.assertFalse({"shell_tool", "unified_exec", "code_mode_host"} & disabled(canary))
+
+    def test_session_file_must_be_complete_and_tool_free(self):
+        folder = self.root / ".codex" / "sessions" / "2026" / "12" / "22"
+        folder.mkdir(parents=True)
+        done = {"type": "event_msg", "payload": {"type": "task_complete"}}
+        message = {"type": "response_item", "payload": {"type": "message"}}
+
+        def write(*events):
+            (folder / "rollout-x-session-0001.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n")
+
+        write(message, {"type": "response_item", "payload": {"type": "reasoning"}}, done)
+        common.require_tool_free("session-0001", self.root)
+        # a literal line separator inside a message must not break the file apart
+        (folder / "rollout-x-session-0001.jsonl").write_text(
+            json.dumps(dict(message, text="a\u2028b\u0085c"), ensure_ascii=False) + "\n" + json.dumps(done) + "\n")
+        common.require_tool_free("session-0001", self.root)
+        for events in ([message], [{"type": "response_item", "payload": {"type": "function_call"}}, done],
+                       [{"type": "response_item", "payload": {"type": "custom_tool_call"}}, done],
+                       [["not an object"], done]):
+            write(*events)
+            with self.assertRaises(common.Refused):
+                common.require_tool_free("session-0001", self.root)
+        for session in ("session-0002", "../escape", None):
+            with self.assertRaises(common.Refused):
+                common.require_tool_free(session, self.root)
+
+    def test_run_lock_and_started_markers(self):
+        with common.run_lock(self.root):
+            with self.assertRaises(common.Refused):
+                with common.run_lock(self.root):
+                    pass
+        with common.run_lock(self.root):
+            pass
+        record = {"role": "P", "sliceId": "s1", "attempt": 1, "outcome": "CALL_FAIL"}
+        common.mark_started(self.root, record)
+        self.assertEqual(common.unfinished(self.root, []), [record])
+        self.assertEqual(common.unfinished(self.root, [record]), [])
+        common.require_started_matches_log(self.root, [record])
+        for rows in ([], [record, record], [record, dict(record, attempt=2)]):
+            with self.assertRaises(common.Refused):
+                common.require_started_matches_log(self.root, rows)
 
 
 if __name__ == "__main__":

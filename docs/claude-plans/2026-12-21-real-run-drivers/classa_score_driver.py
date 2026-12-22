@@ -147,20 +147,25 @@ def _keyed(question):
     return set(indices)
 
 
+# Java's \s is ASCII only and String.trim() removes characters up to U+0020; mirror both exactly.
+_JAVA_SPACE = re.compile(r"[ \t\n\x0b\f\r]+")
+_JAVA_TRIM = "".join(map(chr, range(33)))
+
+
 def _normal(value):
     value = unicodedata.normalize("NFKC", value)
     value = value.translate(str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
                                            "–": "-", "—": "-", "−": "-"}))
     for symbol in ("$", "\\", "*", "`"):
         value = value.replace(symbol, "")
-    return " ".join(value.lower().split())
+    return _JAVA_SPACE.sub(" ", value).lower().strip(_JAVA_TRIM)
 
 
 def _found(quote, texts):
     if not isinstance(quote, str):
         return False
-    fragments = [part.strip() for part in re.split(r"\.\.\.|…", _normal(quote))]
-    usable = [part for part in fragments if len(part) >= 8]
+    fragments = [part.strip(_JAVA_TRIM) for part in re.split(r"\.\.\.|…", _normal(quote))]
+    usable = [part for part in fragments if len(part.encode("utf-16-le", "surrogatepass")) >= 16]  # Java length
     return bool(usable) and all(any(part in _normal(text) for text in texts) for part in usable)
 
 
@@ -169,7 +174,7 @@ def score_rows(answer, role, expected):
     if not match:
         raise ValueError("whole-output parse failure")
     try:
-        rows = [prior.json_line(line) for line in match.group(1).splitlines()]
+        rows = [prior.json_line(line) for line in match.group(1).split("\n")]
     except (ValueError, common.Refused) as exc:
         raise ValueError("whole-output parse failure") from exc
     if len(rows) != len(expected):
@@ -179,7 +184,7 @@ def score_rows(answer, role, expected):
         if not isinstance(row, dict) or set(row) != FIELDS or row.get("id") not in expected or row["id"] in seen:
             raise common.Refused("bar 1 id or fields")
         seen.add(row["id"])
-        if row["schemaVersion"] != 2 or row["scorerRole"] != role or row["reviewerId"] != "reviewer-" + role or row["invocationId"] != role + "-run":
+        if type(row["schemaVersion"]) is not int or row["schemaVersion"] != 2 or row["scorerRole"] != role or row["reviewerId"] != "reviewer-" + role or row["invocationId"] != role + "-run":
             raise common.Refused("bar 1 role")
         packet = expected[row["id"]]
         q, sources = packet if isinstance(packet, tuple) else (packet, [])
@@ -197,8 +202,10 @@ def score_rows(answer, role, expected):
         elif defensible is not None:
             raise common.Refused("bar 1 nonchoice ids")
         count = row["defensibleAnswerCount"]
-        if type(count) is not int or count < 0 or type(row["keyDefensible"]) is not bool or type(row["critical"]) is not bool or type(row["borderline"]) is not bool:
+        if type(count) is not int or not 0 <= count <= 2147483647 or type(row["keyDefensible"]) is not bool or type(row["critical"]) is not bool or type(row["borderline"]) is not bool:
             raise common.Refused("bar 1 structural fields")
+        if not choice and count == 0 and row["keyDefensible"]:
+            raise common.Refused("bar 1 zero answers cannot defend the key")
         structural = ("KEY_NOT_DEFENSIBLE" if count == 0 else "WRONG_KEY" if not row["keyDefensible"] else
                       "SECOND_DEFENSIBLE_ANSWER" if count > (len(keyed) if choice else 1) else "NONE")
         if structural != "NONE" and (not row["critical"] or row["criticalType"] != structural):
@@ -230,7 +237,8 @@ def score_rows(answer, role, expected):
             raise common.Refused("bar 1 root cause")
         nonclean = row["critical"] or row["factuallyCorrect"] != "YES" or row["grounding"] != "GROUNDED" or row["clarity"] < 3 or row["faithfulness"] < 3 or row["seriousGiveaway"] is True or row["ambiguityClass"] != "NONE" or row["borderline"]
         if nonclean:
-            evidence = [q.get("question", ""), q.get("explanation", "")] + q.get("choices", []) + sources
+            evidence = [text for text in [q.get("question"), q.get("explanation"), *(q.get("choices") or []), *sources]
+                        if isinstance(text, str)]
             if not isinstance(row["rationale"], str) or not row["rationale"].strip() or not _found(row["rationaleQuote"], evidence) or row["rootCause"] is None:
                 raise common.Refused("bar 1 rationale")
             if row["rootCause"] == "INPUT":
@@ -256,7 +264,7 @@ def _log(path, record):
 
 
 def history(path):
-    return [prior.json_line(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [prior.json_line(line) for line in path.read_text().split("\n") if line] if path.exists() else []
 
 
 def _registry(args):
@@ -297,6 +305,14 @@ def _missing(chunks, failed):
 
 
 def score(args, runner=subprocess.run):
+    output = prior.outside(args.output)
+    if not output.is_dir():
+        raise common.Refused("outside scoring directories required")
+    with common.run_lock(output):
+        _score(args, runner)
+
+
+def _score(args, runner):
     output, raw_dir, prompts, temp_root = map(prior.outside, (args.output, args.raw_dir, args.prompts, args.temp_root))
     if not all(p.is_dir() for p in (output, raw_dir, prompts, temp_root)) or str(temp_root).startswith("/private/tmp/claude-501"):
         raise common.Refused("outside scoring directories required")
@@ -313,6 +329,9 @@ def score(args, runner=subprocess.run):
     chunks, rule_sha = slices(args.packets, args.seal, args.slice_rule)
     log = output / "invocations.jsonl"
     entries = history(log)
+    for record in common.unfinished(output, entries):  # started by an earlier run, never logged
+        _log(log, record)
+        entries.append(record)
     tasks = [(role, sid, placement, pair) for role in ("P", "S") for sid, pair in chunks for placement in ("A", "B")]
     done = {(e["role"], e["sliceId"]) for e in entries if e["outcome"] == "PASS"}
     failed = {(e["role"], e["sliceId"]) for e in entries if common.final_failure(e)}
@@ -359,6 +378,11 @@ def score(args, runner=subprocess.run):
                     canary_done = True
                 started = common.utc_now()
                 model = args.p_model if role == "P" else args.s_model
+                common.mark_started(output, dict(role=role, sliceId=unit, attempt=attempt, outcome="CALL_FAIL",
+                                                 startedAt=started, requestedModel=model, reportedModel=None,
+                                                 declaredSessionId=None, inputTokens=None, outputTokens=None,
+                                                 promptSha256=common.digest(prompt), rawOutputSha256=None,
+                                                 sliceRuleSha256=rule_sha, registrySha256=args.registry_sha256))
                 try:
                     if role == "S" and any(os.environ.get(key) for key in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")):
                         raise common.Refused("work-account scorer environment refused")
@@ -379,10 +403,12 @@ def score(args, runner=subprocess.run):
                     answer, session, reported, inputs, outputs = prior.parse_envelope(role, raw)
                     if reported != model:
                         raise common.Refused("reported model differs")
+                    if role == "P":
+                        common.require_tool_free(session)
                     rows = score_rows(answer, role, expected_ids(pair, placement))
                 except ValueError:
                     status = "PARSE_FAIL"
-                except common.Refused:
+                except Exception:  # a reply of any wrong shape must still be logged, or it is asked again
                     status = "BAR1_FAIL"
                 else:
                     status = "PASS"
@@ -423,6 +449,7 @@ def check(args, runner=subprocess.run):
     by_sid = {sid: pair for sid, pair in chunks}
     if not entries:
         raise common.Refused("invocation log missing")
+    common.require_started_matches_log(args.output, entries)
     for e in entries:
         key = (e["role"], e["sliceId"])
         if key not in required or e["sliceRuleSha256"] != rule_sha or e["registrySha256"] != args.registry_sha256:
@@ -453,6 +480,8 @@ def check(args, runner=subprocess.run):
             answer, session, reported, inputs, outputs = prior.parse_envelope(e["role"], raw.decode())
             if (session, reported, inputs, outputs) != (e["declaredSessionId"], model, e["inputTokens"], e["outputTokens"]):
                 raise common.Refused("reported scorer metadata differs")
+            if e["role"] == "P":
+                common.require_tool_free(session)
             fragment = score_rows(answer, e["role"], expected_ids(pair, side))
             if (Path(args.output) / f"{e['role']}-{e['sliceId']}.jsonl").read_bytes() != fragment:
                 raise common.Refused("score fragment differs")
