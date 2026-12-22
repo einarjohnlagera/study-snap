@@ -25,10 +25,15 @@ class RealRunClassBScoreCheckOperatorTest {
         Path s = Path.of(System.getProperty(PREFIX + "s"));
         Path scores = Path.of(System.getProperty(PREFIX + "scores"));
         var manifest = ClassBReviewSupport.packets(packets, seal, digest).manifest();
-        check(p, s, scores, manifest);
+        check(p, s, scores, manifest, RealRunDeclaredMissing.load(System.getProperty(PREFIX + "missing")));
     }
 
     static void check(Path p, Path s, Path scores, List<ClassBScoreFiles.BlindItem> manifest) {
+        check(p, s, scores, manifest, RealRunDeclaredMissing.NONE);
+    }
+
+    static void check(Path p, Path s, Path scores, List<ClassBScoreFiles.BlindItem> manifest,
+                      RealRunDeclaredMissing missing) {
         var pRows = ClassBScoreFiles.validate(p, manifest,
                 Map.of("MODEL_P", ClassBScoreFiles.ScorerKind.MODEL)).scores();
         var sRows = ClassBScoreFiles.validate(s, manifest,
@@ -38,17 +43,18 @@ class RealRunClassBScoreCheckOperatorTest {
                        "MODEL_S", ClassBScoreFiles.ScorerKind.MODEL,
                        "HUMAN_OWNER", ClassBScoreFiles.ScorerKind.HUMAN,
                        "HUMAN_ADJUDICATOR", ClassBScoreFiles.ScorerKind.HUMAN)).scores();
-        if (pRows.size() != manifest.size() || sRows.size() != manifest.size()
-                || !pRows.stream().map(ClassBScoreFiles.Score::itemId).collect(java.util.stream.Collectors.toSet())
-                        .equals(manifest.stream().map(ClassBScoreFiles.BlindItem::itemId)
-                                .collect(java.util.stream.Collectors.toSet()))
-                || !sRows.stream().map(ClassBScoreFiles.Score::itemId).collect(java.util.stream.Collectors.toSet())
-                        .equals(manifest.stream().map(ClassBScoreFiles.BlindItem::itemId)
-                                .collect(java.util.stream.Collectors.toSet()))
+        var expected = manifest.stream().map(ClassBScoreFiles.BlindItem::itemId)
+                .collect(java.util.stream.Collectors.toSet());
+        var pIds = pRows.stream().map(ClassBScoreFiles.Score::itemId).collect(java.util.stream.Collectors.toSet());
+        var sIds = sRows.stream().map(ClassBScoreFiles.Score::itemId).collect(java.util.stream.Collectors.toSet());
+        if (pRows.size() != pIds.size() || sRows.size() != sIds.size()
+                || !RealRunDeclaredMissing.covers(expected, pIds, missing.p())
+                || !RealRunDeclaredMissing.covers(expected, sIds, missing.s())
                 || !all.containsAll(pRows) || !all.containsAll(sRows))
             throw new ClassBScoreFiles.InvalidScore("Real-run score coverage differs");
         System.out.println("real-run class-B scores PASS items=" + manifest.size()
-                + " p=" + pRows.size() + " s=" + sRows.size() + " merged=" + all.size());
+                + " p=" + pRows.size() + " s=" + sRows.size() + " merged=" + all.size()
+                + " missingP=" + missing.p().size() + " missingS=" + missing.s().size());
     }
 
     private ObjectNode row(ClassBScoreFiles.BlindItem item, String scorer) {
@@ -82,6 +88,11 @@ class RealRunClassBScoreCheckOperatorTest {
         assertThatThrownBy(() -> check(p, s, merged, manifest))
                 .isInstanceOf(ClassBScoreFiles.InvalidScore.class);
         assertThat(Files.readAllLines(merged)).hasSize(4);
+        write(p, List.of(row(manifest.get(0), "MODEL_P")));
+        check(p, s, merged, manifest, new RealRunDeclaredMissing(java.util.Set.of("blind-00002"), java.util.Set.of()));
+        var wrongScorer = new RealRunDeclaredMissing(java.util.Set.of(), java.util.Set.of("blind-00002"));
+        assertThatThrownBy(() -> check(p, s, merged, manifest, wrongScorer))
+                .isInstanceOf(ClassBScoreFiles.InvalidScore.class);
     }
 
     private void write(Path file, List<ObjectNode> rows) throws Exception {
