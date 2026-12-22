@@ -112,6 +112,9 @@ class CommonTest(unittest.TestCase):
         self.assertIn("--safe-mode", command)
         self.assertEqual(kwargs["env"]["CLAUDE_CONFIG_DIR"], str(self.root / ".claude-personal"))
         self.assertNotIn(".claude-work", kwargs["env"]["CLAUDE_CONFIG_DIR"])
+        for name in ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                     "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO"):
+            self.assertEqual(kwargs["env"][name], "1")
         for key in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"):
             with mock.patch.dict(os.environ, {key: "set"}):
                 with self.assertRaises(common.Refused):
