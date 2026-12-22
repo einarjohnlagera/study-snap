@@ -40,6 +40,7 @@ class Stub:
         self.missing_metadata = missing_metadata
         self.prompts = []
         self.fail_canary = False
+        self.fail_scoring = set()  # 1-based scoring call numbers that fail like a usage limit
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
@@ -66,6 +67,8 @@ class Stub:
             answer = "CANNOT_WRITE"
         else:
             self.scoring.append(role)
+            if len(self.scoring) in self.fail_scoring:
+                raise OSError("synthetic usage limit")
             packet = json.loads(prompt.split("THE PACKET\n\n", 1)[1].split("\n\nWHAT TO JUDGE", 1)[0])
             rows = [clean(item["itemId"], role) for item in packet["outputs"][0]["items"]]
             if self.stray:
@@ -223,6 +226,39 @@ class DriverTest(unittest.TestCase):
         self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in self.raw.iterdir()))
         driver.check(self.args, stub)
         self.assertTrue(any(c[0].endswith("mvnw") for c in stub.calls))
+
+    def declared(self):
+        return json.loads((self.output / "missing.json").read_text())
+
+    def test_failed_call_stops_then_is_skipped_and_declared_missing(self):
+        driver.render(self.args)
+        for label, fail_at, role in (("P", 1, "P"), ("S", 4, "S")):
+            with self.subTest(role=label):
+                self.args.output = self.root / ("out-" + label)
+                self.args.raw_dir = self.root / ("raw-" + label)
+                self.args.output.mkdir()
+                self.args.raw_dir.mkdir()
+                stub = Stub()
+                stub.fail_scoring = {fail_at}
+                with self.assertRaises(common.Refused):
+                    driver.score(self.args, stub)
+                self.assertEqual(len(stub.scoring), fail_at)  # the run stops at the failure
+                again = Stub()
+                driver.score(self.args, again)
+                self.assertEqual(len(again.scoring), 4 - fail_at)  # the failed call is not asked again
+                declared = json.loads((self.args.output / "missing.json").read_text())
+                other = "S" if role == "P" else "P"
+                self.assertTrue(declared[role])
+                self.assertEqual(declared[other], [])
+                self.assertEqual(len((self.args.output / f"{role}.jsonl").read_text().splitlines()), 1)
+                self.assertEqual(len((self.args.output / f"{other}.jsonl").read_text().splitlines()), 2)
+                driver.check(self.args, again)
+                command = next(c for c in again.calls if c[0].endswith("mvnw"))
+                self.assertIn("-Dllm.benchmark.realrun.classa.missing=" + str(self.args.output / "missing.json"), command)
+                (self.args.output / "missing.json").chmod(0o600)
+                (self.args.output / "missing.json").write_bytes(common.missing_bytes({"P": [], "S": []}))
+                with self.assertRaises(common.Refused):
+                    driver.check(self.args, again)
 
     def test_failed_canary_allows_no_scoring_call(self):
         driver.render(self.args)

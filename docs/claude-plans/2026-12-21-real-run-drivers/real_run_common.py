@@ -208,6 +208,25 @@ def raw_store(directory, data):
     return name
 
 
+def final_failure(row):
+    """A call that will never be asked again. Preregistered: a missing or invalid scorer verdict is its own
+    case (the pair goes to the human set) and no failed call is re-asked. A first PARSE_FAIL still has one retry."""
+    return row["outcome"] in ("CALL_FAIL", "BAR1_FAIL") or (row["outcome"] == "PARSE_FAIL" and row["attempt"] == 2)
+
+
+def missing_bytes(missing):
+    """The declared list of blinded item ids with no verdict, per scorer."""
+    return (json.dumps({role: sorted(missing[role]) for role in ("P", "S")}, separators=(",", ":")) + "\n").encode()
+
+
+def write_missing(output, missing):
+    target = Path(output) / "missing.json"
+    if not target.exists():
+        write_once(target, missing_bytes(missing))
+    elif target.read_bytes() != missing_bytes(missing):
+        raise Refused("declared missing list differs")
+
+
 def append_invocation(path, record):
     fields = {"role", "sliceId", "attempt", "outcome", "startedAt", "requestedModel",
               "reportedModel", "declaredSessionId", "inputTokens", "outputTokens",

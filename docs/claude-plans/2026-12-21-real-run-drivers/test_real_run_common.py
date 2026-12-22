@@ -197,6 +197,11 @@ class CommonTest(unittest.TestCase):
         with self.assertRaises(common.Refused):
             run(runner_with(), denied_path=self.root / "no-such-file")
 
+    def test_final_failure_rule(self):
+        for outcome, attempt, final in (("CALL_FAIL", 1, True), ("BAR1_FAIL", 1, True), ("PARSE_FAIL", 2, True),
+                                        ("PARSE_FAIL", 1, False), ("PASS", 1, False)):
+            self.assertEqual(common.final_failure({"outcome": outcome, "attempt": attempt}), final)
+
     def test_canary_rejects_whole_file_and_different_prefix(self):
         workspace = self.root / "workspace"
         workspace.mkdir()

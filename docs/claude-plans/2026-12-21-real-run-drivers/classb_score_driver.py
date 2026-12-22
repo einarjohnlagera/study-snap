@@ -295,16 +295,17 @@ def score(args, runner=subprocess.run):
     passed_keys = {f"{row['role']}:{row['sliceId']}" for row in history if row["outcome"] == "PASS"}
     if set(state["done"]) != passed_keys:
         raise common.Refused("resume state lacks provenance")
-    if any(path.name.startswith("S-") or path.name == "S.jsonl" for path in output.iterdir()) and any(f"P:{sid}" not in state["done"] for sid, _, _ in chunks):
+    failed = {f"{row['role']}:{row['sliceId']}" for row in history if common.final_failure(row)}
+    if any(path.name.startswith("S-") or path.name == "S.jsonl" for path in output.iterdir()) and any(f"P:{sid}" not in state["done"] and f"P:{sid}" not in failed for sid, _, _ in chunks):
         raise common.Refused("S output exists before P completion")
     s_calls = 0
     canary_done = False  # one canary per batch (one `score` run), owner ruling 2026-12-22
     for role in ("P", "S"):
-        if role == "S" and any(f"P:{sid}" not in state["done"] for sid, _, _ in chunks):
+        if role == "S" and any(f"P:{sid}" not in state["done"] and f"P:{sid}" not in failed for sid, _, _ in chunks):
             raise common.Refused("P must finish before S")
         for sid, packet, expected in chunks:
             key = f"{role}:{sid}"
-            if key in state["done"]:
+            if key in state["done"] or key in failed:  # failed calls are never re-asked
                 continue
             if role == "S" and s_calls >= args.max_s_calls:
                 common.counts(sCalls=s_calls, completed=len(state["done"]))
@@ -374,11 +375,16 @@ def score(args, runner=subprocess.run):
                     if role == "S" and s_calls >= args.max_s_calls:
                         common.counts(sCalls=s_calls, parseFailures=1)
                         return
+    missing = {role: [item for sid, _, expected in chunks if f"{role}:{sid}" in failed for item in expected]
+               for role in ("P", "S")}
     for role in ("P", "S"):
         target = output / f"{role}.jsonl"
         if not target.exists():
-            common.write_once(target, b"".join((output / f"{role}-{sid}.jsonl").read_bytes() for sid, _, _ in chunks))
-    common.counts(slices=len(chunks), completed=len(state["done"]), sCalls=s_calls)
+            common.write_once(target, b"".join((output / f"{role}-{sid}.jsonl").read_bytes() for sid, _, _ in chunks
+                                               if f"{role}:{sid}" in state["done"]))
+    common.write_missing(output, missing)
+    common.counts(slices=len(chunks), completed=len(state["done"]), sCalls=s_calls,
+                  missingP=len(missing["P"]), missingS=len(missing["S"]))
 
 
 def _read_log(path):
@@ -395,18 +401,24 @@ def check(args, runner=subprocess.run):
                         for role in ("P", "S") for sid, packet, _ in chunks}
     sessions = set()
     passed = set()
+    failed = set()
     for row in entries:
         key = (row["role"], row["sliceId"])
+        if key in passed or key in failed:
+            raise common.Refused("a finished call was asked again")
         requested = args.p_model if row["role"] == "P" else args.s_model if row["role"] == "S" else None
         if requested is None or row["requestedModel"] != requested or row["outcome"] == "PASS" and row["reportedModel"] != requested:
             raise common.Refused("model provenance differs")
-        if row["promptSha256"] != expected_prompts.get(key) or row["rawOutputSha256"] is None:
+        if row["promptSha256"] != expected_prompts.get(key) or row["rawOutputSha256"] is None and row["outcome"] != "CALL_FAIL":
             raise common.Refused("prompt provenance differs")
         if (Path(args.prompts) / f"{row['role']}-{row['sliceId']}.prompt.txt").read_bytes() != rendered(row["role"], next(packet for sid, packet, _ in chunks if sid == row["sliceId"])):
             raise common.Refused("rendered prompt differs")
-        raw = (Path(args.raw_dir) / row["rawOutputSha256"]).read_bytes()
-        if common.digest(raw) != row["rawOutputSha256"]:
-            raise common.Refused("raw provenance differs")
+        if row["rawOutputSha256"] is not None:
+            raw = (Path(args.raw_dir) / row["rawOutputSha256"]).read_bytes()
+            if common.digest(raw) != row["rawOutputSha256"]:
+                raise common.Refused("raw provenance differs")
+        if common.final_failure(row):
+            failed.add(key)
         if row["declaredSessionId"]:
             if row["declaredSessionId"] in sessions:
                 raise common.Refused("session id reused")
@@ -421,10 +433,16 @@ def check(args, runner=subprocess.run):
             if fragment != (Path(args.output) / f"{row['role']}-{row['sliceId']}.jsonl").read_bytes():
                 raise common.Refused("score fragment differs from raw output")
             passed.add(key)
-    if passed != set(expected_prompts):
+    if passed | failed != set(expected_prompts):
         raise common.Refused("scorer coverage incomplete")
+    missing = {role: [item for sid, _, expected in chunks if (role, sid) in failed for item in expected]
+               for role in ("P", "S")}
+    declared = Path(args.output) / "missing.json"
+    if declared.read_bytes() != common.missing_bytes(missing):
+        raise common.Refused("declared missing list differs")
     for role in ("P", "S"):
-        joined = b"".join((Path(args.output) / f"{role}-{sid}.jsonl").read_bytes() for sid, _, _ in chunks)
+        joined = b"".join((Path(args.output) / f"{role}-{sid}.jsonl").read_bytes() for sid, _, _ in chunks
+                          if (role, sid) in passed)
         if joined != (Path(args.output) / f"{role}.jsonl").read_bytes():
             raise common.Refused("scorer score file differs from fragments")
     # The Java operator loads all three files through ClassBScoreFiles.validate.
@@ -435,11 +453,13 @@ def check(args, runner=subprocess.run):
                "-Dllm.benchmark.realrun.sealSha256=" + common.digest(Path(args.seal).read_bytes()),
                "-Dllm.benchmark.realrun.scores=" + str(scores),
                "-Dllm.benchmark.realrun.p=" + str(Path(args.output) / "P.jsonl"),
-               "-Dllm.benchmark.realrun.s=" + str(Path(args.output) / "S.jsonl")]
+               "-Dllm.benchmark.realrun.s=" + str(Path(args.output) / "S.jsonl"),
+               "-Dllm.benchmark.realrun.missing=" + str(declared)]
     result = runner(command, cwd=str(ROOT / "backend"), capture_output=True, text=True, timeout=1800)
     if result.returncode:
         raise common.Refused("Java score check failed")
-    common.counts(prompts=len(expected_prompts), sessions=len(sessions))
+    common.counts(prompts=len(expected_prompts), sessions=len(sessions),
+                  missingP=len(missing["P"]), missingS=len(missing["S"]))
     common.outcome(True)
 
 

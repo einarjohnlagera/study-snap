@@ -291,6 +291,11 @@ def _canary_for_requested_model(args, workspace, profile, runner):
         common.MODELS["P"] = previous
 
 
+def _missing(chunks, failed):
+    return {role: [item for sid, pair in chunks for side in ("A", "B") if (role, sid + "-" + side) in failed
+                   for item in expected_ids(pair, side)] for role in ("P", "S")}
+
+
 def score(args, runner=subprocess.run):
     output, raw_dir, prompts, temp_root = map(prior.outside, (args.output, args.raw_dir, args.prompts, args.temp_root))
     if not all(p.is_dir() for p in (output, raw_dir, prompts, temp_root)) or str(temp_root).startswith("/private/tmp/claude-501"):
@@ -310,9 +315,10 @@ def score(args, runner=subprocess.run):
     entries = history(log)
     tasks = [(role, sid, placement, pair) for role in ("P", "S") for sid, pair in chunks for placement in ("A", "B")]
     done = {(e["role"], e["sliceId"]) for e in entries if e["outcome"] == "PASS"}
+    failed = {(e["role"], e["sliceId"]) for e in entries if common.final_failure(e)}
     if any(e.get("sliceRuleSha256") != rule_sha or e.get("registrySha256") != args.registry_sha256 for e in entries):
         raise common.Refused("resume provenance differs")
-    if (any(e["role"] == "S" for e in entries) or (output / "S.jsonl").exists()) and any(("P", sid + "-" + p) not in done for sid, _ in chunks for p in ("A", "B")):
+    if (any(e["role"] == "S" for e in entries) or (output / "S.jsonl").exists()) and any(("P", sid + "-" + p) not in done | failed for sid, _ in chunks for p in ("A", "B")):
         raise common.Refused("S output preceded P")
     for e in entries:
         if e["outcome"] == "PASS":
@@ -323,9 +329,9 @@ def score(args, runner=subprocess.run):
     s_calls = 0
     for role, sid, placement, pair in tasks:
         unit = sid + "-" + placement
-        if (role, unit) in done:
+        if (role, unit) in done | failed:  # failed calls are never re-asked
             continue
-        if role == "S" and any(("P", other + "-" + side) not in done for other, _ in chunks for side in ("A", "B")):
+        if role == "S" and any(("P", other + "-" + side) not in done | failed for other, _ in chunks for side in ("A", "B")):
             raise common.Refused("P must finish first")
         if role == "S" and s_calls >= args.max_s_calls:
             common.counts(sCalls=s_calls, completed=len(done))
@@ -396,12 +402,16 @@ def score(args, runner=subprocess.run):
                 if role == "S" and s_calls >= args.max_s_calls:
                     common.counts(sCalls=s_calls, parseFailures=1)
                     return
+    missing = _missing(chunks, failed)
     for role in ("P", "S"):
         target = output / f"{role}.jsonl"
         if not target.exists():
             common.write_once(target, b"".join((output / f"{role}-{sid}-{side}.jsonl").read_bytes()
-                                               for sid, _ in chunks for side in ("A", "B")))
-    common.counts(slices=len(chunks), completed=len(done), sCalls=s_calls)
+                                               for sid, _ in chunks for side in ("A", "B")
+                                               if (role, sid + "-" + side) in done))
+    common.write_missing(output, missing)
+    common.counts(slices=len(chunks), completed=len(done), sCalls=s_calls,
+                  missingP=len(missing["P"]), missingS=len(missing["S"]))
 
 
 def check(args, runner=subprocess.run):
@@ -409,7 +419,7 @@ def check(args, runner=subprocess.run):
     _registry(args)
     entries = history(Path(args.output) / "invocations.jsonl")
     required = {(role, sid + "-" + side) for role in ("P", "S") for sid, _ in chunks for side in ("A", "B")}
-    passed, sessions = set(), set()
+    passed, failed, sessions = set(), set(), set()
     by_sid = {sid: pair for sid, pair in chunks}
     if not entries:
         raise common.Refused("invocation log missing")
@@ -417,6 +427,10 @@ def check(args, runner=subprocess.run):
         key = (e["role"], e["sliceId"])
         if key not in required or e["sliceRuleSha256"] != rule_sha or e["registrySha256"] != args.registry_sha256:
             raise common.Refused("invocation provenance differs")
+        if key in passed or key in failed:
+            raise common.Refused("a finished call was asked again")
+        if common.final_failure(e):
+            failed.add(key)
         sid, side = e["sliceId"].rsplit("-", 1)
         pair = by_sid[sid]
         prompt = prompt_bytes(e["role"], pair, side, args.template_dir)
@@ -443,11 +457,15 @@ def check(args, runner=subprocess.run):
             if (Path(args.output) / f"{e['role']}-{e['sliceId']}.jsonl").read_bytes() != fragment:
                 raise common.Refused("score fragment differs")
             passed.add(key)
-    if passed != required:
+    if passed | failed != required:
         raise common.Refused("score coverage incomplete")
+    missing = _missing(chunks, failed)
+    declared = Path(args.output) / "missing.json"
+    if declared.read_bytes() != common.missing_bytes(missing):
+        raise common.Refused("declared missing list differs")
     for role in ("P", "S"):
         joined = b"".join((Path(args.output) / f"{role}-{sid}-{side}.jsonl").read_bytes()
-                          for sid, _ in chunks for side in ("A", "B"))
+                          for sid, _ in chunks for side in ("A", "B") if (role, sid + "-" + side) in passed)
         if (Path(args.output) / f"{role}.jsonl").read_bytes() != joined:
             raise common.Refused("score file differs")
     command = [str(ROOT / "backend/mvnw"), "test", "-Dnativequery.pg.skip=true",
@@ -455,13 +473,15 @@ def check(args, runner=subprocess.run):
                "-Dllm.benchmark.realrun.classa.packets=" + str(args.packets),
                "-Dllm.benchmark.realrun.classa.mapping=" + str(args.mapping),
                "-Dllm.benchmark.realrun.classa.p=" + str(Path(args.output) / "P.jsonl"),
-               "-Dllm.benchmark.realrun.classa.s=" + str(Path(args.output) / "S.jsonl")]
+               "-Dllm.benchmark.realrun.classa.s=" + str(Path(args.output) / "S.jsonl"),
+               "-Dllm.benchmark.realrun.classa.missing=" + str(declared)]
     if args.human:
         command.append("-Dllm.benchmark.realrun.classa.h=" + str(args.human))
     result = runner(command, cwd=str(ROOT / "backend"), capture_output=True, text=True, timeout=1800)
     if result.returncode:
         raise common.Refused("Java score check failed")
-    common.counts(prompts=len(required), sessions=len(sessions))
+    common.counts(prompts=len(required), sessions=len(sessions),
+                  missingP=len(missing["P"]), missingS=len(missing["S"]))
     common.outcome(True)
 
 

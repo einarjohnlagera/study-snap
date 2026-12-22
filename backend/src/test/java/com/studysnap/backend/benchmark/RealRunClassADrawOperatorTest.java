@@ -33,7 +33,8 @@ class RealRunClassADrawOperatorTest {
         Path draw = Path.of(required("draw"));
         String digest = required("registrySha256");
         String clock = required("clockUtc");
-        draw(packets, mapping, p, s, registry, digest, log, plan, draw, clock);
+        draw(packets, mapping, p, s, registry, digest, log, plan, draw, clock,
+                RealRunDeclaredMissing.load(System.getProperty(PREFIX + "missing")));
     }
 
     private static String required(String name) {
@@ -45,6 +46,13 @@ class RealRunClassADrawOperatorTest {
     static void draw(Path packets, Path mappingFile, Path p, Path s, Path registryFile,
                      String expectedDigest, Path invocationLog, Path planFile, Path drawFile,
                      String clockUtc) throws Exception {
+        draw(packets, mappingFile, p, s, registryFile, expectedDigest, invocationLog, planFile, drawFile,
+                clockUtc, RealRunDeclaredMissing.NONE);
+    }
+
+    static void draw(Path packets, Path mappingFile, Path p, Path s, Path registryFile,
+                     String expectedDigest, Path invocationLog, Path planFile, Path drawFile,
+                     String clockUtc, RealRunDeclaredMissing missing) throws Exception {
         if (Files.exists(drawFile)) throw new IllegalArgumentException("Draw log must be new");
         if (!FreezeRecord.sha256(registryFile).equals(expectedDigest))
             throw new IllegalArgumentException("Registry pin differs");
@@ -63,10 +71,8 @@ class RealRunClassADrawOperatorTest {
         try {
             Map<String, ClassAScoreFilesV2.ItemScores> scores =
                     ClassAScoreFilesV2.loadBlind(index, p, s, emptyH, mapping);
-            for (var item : scores.values())
-                if (item.p().status() != ClassAScoreFilesV2.Status.OK
-                        || item.s().status() != ClassAScoreFilesV2.Status.OK)
-                    throw new IllegalArgumentException("Scorer coverage incomplete");
+            if (!missing.coversClassA(scores))
+                throw new IllegalArgumentException("Scorer coverage incomplete");
             ReviewSets sets = ReviewSets.compute(pairs, scores, mapping);
             ClassAEvidenceAssembler.SpotPlan plan = ClassAEvidenceAssembler.spotPlan(planFile);
             if (plan.stems().size() != 8 || plan.stems().values().stream().mapToInt(Integer::intValue).sum() != 18)
@@ -241,6 +247,25 @@ class RealRunClassADrawOperatorTest {
                 Map.of(RealRunClassAFixtures.STEM, 3), sets, pairs,
                 SeedStreamRegistry.load(i.registry()), Set.of(RealRunClassAFixtures.STEM)))
                 .isInstanceOf(InvalidClassAAssembly.class);
+    }
+
+    @Test void declaredMissingPairIsMandatoryAndNotSpotChecked() throws Exception {
+        Inputs i = inputs(3);
+        Files.writeString(i.s(), Files.readAllLines(i.s()).getFirst() + "\n");
+        Path undeclared = temp.resolve("undeclared.jsonl");
+        assertThatThrownBy(() -> run(i, undeclared, i.digest())).isInstanceOf(IllegalArgumentException.class);
+        Path declared = temp.resolve("declared.jsonl");
+        draw(i.packets(), i.mapping(), i.p(), i.s(), i.registry(), i.digest(), i.invocations(), i.plan(),
+                declared, RealRunClassAFixtures.CLOCK,
+                new RealRunDeclaredMissing(Set.of(), Set.of("blind-00002")));
+        Path h = temp.resolve("H.jsonl");
+        Files.writeString(h, "");
+        var scores = ClassAScoreFilesV2.loadBlind(ClassAPacketIndex.load(i.packets()), i.p(), i.s(), h,
+                EvidenceMapping.load(i.mapping()));
+        var sets = ReviewSets.compute(PairMap.fromPackets(i.packets()), scores, EvidenceMapping.load(i.mapping()));
+        assertThat(sets.mandatoryByStem().get(RealRunClassAFixtures.STEM).toString()).contains("NOTE_ADAPTIVE#1");
+        assertThat(sets.frameByStem().get(RealRunClassAFixtures.STEM)).isEmpty();
+        assertThat(new DrawLog(declared).entries()).allSatisfy(entry -> assertThat(entry.selectedPairIds()).isEmpty());
     }
 
     @Test void sourceHasNoDirectKeyReaderReference() throws Exception {
