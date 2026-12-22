@@ -176,6 +176,17 @@ class DriverTest(unittest.TestCase):
             else:
                 last_other = command
 
+    def test_p_envelope_answer_is_the_last_message(self):
+        def raw(*messages):
+            events = [{"type": "thread.started", "thread_id": "thread-0000001", "model": "gpt-6-sol"}]
+            events += [{"type": "item.completed", "item": {"type": "agent_message", "text": m}} for m in messages]
+            events.append({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+            return "\n".join(map(json.dumps, events))
+
+        self.assertEqual(driver.parse_envelope("P", raw("Scoring now.", "final"))[0], "final")
+        with self.assertRaises(common.Refused):
+            driver.parse_envelope("P", raw())
+
     def test_score_gate_p_then_s_and_merge_check(self):
         self.prepare()
         stub = StubRunner()

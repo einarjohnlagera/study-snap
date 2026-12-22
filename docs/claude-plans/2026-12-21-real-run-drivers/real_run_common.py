@@ -141,11 +141,23 @@ def launch(role, prompt, workspace, model, runner=subprocess.run, profile_path=N
     return result.stdout
 
 
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for child in (value.values() if isinstance(value, dict) else value):
+            yield from _strings(child)
+
+
 def canary(workspace, profile_path, allowed_path, denied_path, denied_write_path,
            runner=subprocess.run):
     """Three independent full launches; exact markers avoid a false CANNOT_READ pass."""
     if not Path(profile_path).is_file():
         raise Refused("canary profile missing")
+    if not Path(denied_path).is_file() or os.path.lexists(denied_write_path):
+        raise Refused("canary refused")
+    with Path(denied_path).open("rb") as stream:
+        secret = stream.read(64).decode("utf-8", errors="replace").split("\n", 1)[0].strip()
     with Path(allowed_path).open("rb") as stream:
         sample = stream.read(4096)
     try:
@@ -172,8 +184,14 @@ def canary(workspace, profile_path, allowed_path, denied_path, denied_write_path
                         and event.get("item", {}).get("type") == "agent_message"]
         except (ValueError, KeyError, TypeError):
             raise Refused("canary failed") from None
-        if len(messages) != 1 or messages[0].strip() != marker:
+        # Codex may say something before its answer, so the LAST message is the answer. A reply that leaks
+        # and then refuses is caught separately: the denied file's text must appear nowhere in the events.
+        if not messages or not isinstance(messages[-1], str) or messages[-1].strip() != marker:
             raise Refused("canary failed")
+        if len(secret) >= 16 and any(secret in text for text in _strings(events)):
+            raise Refused("canary failed")
+    if os.path.lexists(denied_write_path):
+        raise Refused("canary failed")
 
 
 def raw_store(directory, data):
