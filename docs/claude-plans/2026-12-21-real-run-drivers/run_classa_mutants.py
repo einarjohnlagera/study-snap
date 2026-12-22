@@ -20,7 +20,7 @@ MUTANTS = [
     ("unmatched rationale quote accepted", 'not _found(row["rationaleQuote"], evidence)', 'False'),
     ("ENG-57 parser exception escapes bar-one log", 'prior.common = common', 'prior.common = prior.common'),
     ("custody gate skipped", 'common.run_inspector(batch, args.all_seals,\n                                     [common.digest(prompt), args.rubric_sha256], runner)', 'None'),
-    ("positive and negative canaries skipped", '_canary_for_requested_model(args, workspace, profile, runner)\n                common.run_inspector', 'None\n                common.run_inspector'),
+    ("positive and negative canaries skipped", '_canary_for_requested_model(args, workspace, profile, runner)\n                started', 'None\n                started'),
     ("S starts before P", 'for role in ("P", "S") for sid, pair in chunks for placement', 'for role in ("S", "P") for sid, pair in chunks for placement'),
     ("S cap ignored", 's_calls >= args.max_s_calls', 'False'),
     ("parse retry unbounded", 'range(2 if previous else 1, 3)', 'range(2 if previous else 1, 4)'),

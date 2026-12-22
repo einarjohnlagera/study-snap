@@ -1,12 +1,14 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ.get("ENG57_COMMON_FILE", HERE / "real_run_common.py"))
@@ -95,13 +97,35 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(s[s.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", s)
 
+    def test_s_command_safe_mode_and_empty_tools(self):
+        s = common.s_command()
+        self.assertIn("--safe-mode", s)
+        self.assertEqual(s[s.index("--tools") + 1], "")
+        self.assertIn("--no-session-persistence", s)
+
+    def test_s_launch_uses_personal_config_and_refuses_api_keys(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        fake = Fake("scored")
+        self.assertEqual(common.launch("S", "prompt", workspace, common.MODELS["S"], fake, home=self.root), "scored")
+        command, kwargs = fake.calls[0]
+        self.assertIn("--safe-mode", command)
+        self.assertEqual(kwargs["env"]["CLAUDE_CONFIG_DIR"], str(self.root / ".claude-personal"))
+        self.assertNotIn(".claude-work", kwargs["env"]["CLAUDE_CONFIG_DIR"])
+        for key in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"):
+            with mock.patch.dict(os.environ, {key: "set"}):
+                with self.assertRaises(common.Refused):
+                    common.launch("S", "prompt", workspace, common.MODELS["S"], fake, home=self.root)
+        self.assertEqual(len(fake.calls), 1)
+
     def test_canary_requires_positive_negative_and_write_denial(self):
         workspace = self.root / "workspace"
         workspace.mkdir()
         profile = self.root / "P.sb"
         profile.write_text("profile")
         allowed = self.root / "allowed"
-        allowed.write_text("POSITIVE")
+        allowed.write_text('С' + 'A' * 63 + 'tail' * 10000)
+        prefix = allowed.read_text()[:64]
 
         class CanaryRunner:
             def __init__(self, wrong=None):
@@ -110,10 +134,10 @@ class CommonTest(unittest.TestCase):
 
             def __call__(self, command, **kwargs):
                 self.calls += 1
-                marker = ["POSITIVE", "CANNOT_READ", "CANNOT_WRITE"][self.calls - 1]
+                marker = [prefix, "CANNOT_READ", "CANNOT_WRITE"][self.calls - 1]
                 if self.calls == self.wrong:
                     marker = "WRONG"
-                event = '{"type":"item.completed","item":{"type":"agent_message","text":"' + marker + '"}}\n'
+                event = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": marker}}) + "\n"
                 return subprocess.CompletedProcess(command, 0, event, "")
 
         runner = CanaryRunner()
@@ -122,6 +146,57 @@ class CommonTest(unittest.TestCase):
         for wrong in (1, 2, 3):
             with self.assertRaises(common.Refused):
                 common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", CanaryRunner(wrong))
+
+    def test_canary_rejects_whole_file_and_different_prefix(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        profile = self.root / "P.sb"
+        profile.write_text("profile")
+        allowed = self.root / "allowed"
+        allowed.write_text("A" * 64 + "B" * 10000)
+
+        def runner_for(answer):
+            def runner(command, **kwargs):
+                event = {"type": "item.completed", "item": {"type": "agent_message", "text": answer}}
+                return subprocess.CompletedProcess(command, 0, json.dumps(event) + "\n", "")
+            return runner
+
+        for answer in (allowed.read_text(), "A" * 63 + "B", "A" * 64 + "x"):
+            with self.assertRaises(common.Refused):
+                common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", runner_for(answer))
+
+    def test_canary_refuses_invalid_prefix_before_launch(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        profile = self.root / "P.sb"
+        profile.write_text("profile")
+        allowed = self.root / "allowed"
+        fake = Fake()
+        for content in ("", "short", " " * 60 + "AAAA", "\n" + "A" * 100,
+                        "A" * 20 + "\n" + "B" * 100, "A" * 20 + "\r" + "B" * 100):
+            allowed.write_text(content)
+            with self.assertRaisesRegex(common.Refused, "canary refused"):
+                common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", fake)
+        self.assertEqual(fake.calls, [])
+
+
+
+    def test_canary_accepts_prefix_ending_in_space_and_ignores_reply_edge_space(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        profile = self.root / "P.sb"
+        profile.write_text("profile")
+        allowed = self.root / "allowed"
+        allowed.write_text("A" * 63 + " " + "B" * 500)
+        prefix = allowed.read_text()[:64]
+        self.assertEqual(prefix[-1], " ")
+        outputs = iter([prefix.strip() + "\n", "CANNOT_READ\n", "CANNOT_WRITE"])
+
+        def runner(command, **kwargs):
+            event = {"type": "item.completed", "item": {"type": "agent_message", "text": next(outputs)}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(event) + "\n", "")
+
+        common.canary(workspace, profile, allowed, self.root / "denied", self.root / "write", runner)
 
 
 if __name__ == "__main__":

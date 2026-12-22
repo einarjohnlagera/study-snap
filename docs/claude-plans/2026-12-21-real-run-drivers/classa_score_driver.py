@@ -341,11 +341,14 @@ def score(args, runner=subprocess.run):
                 workspace = scratch / "workspace"
                 workspace.mkdir(mode=0o700)
                 batch = common.batch_layout(args.layout, workspace, scratch / "layout.json")
-                profile = common.profile(batch, args.packets, workspace,
-                                         [str(output), str(raw_dir), str(prompts), str(args.registry)], scratch / "P.sb", runner)
-                _canary_for_requested_model(args, workspace, profile, runner)
+                profile = None
+                if role == "P":
+                    profile = common.profile(batch, args.packets, workspace,
+                                             [str(output), str(raw_dir), str(prompts), str(args.registry)], scratch / "P.sb", runner)
                 common.run_inspector(batch, args.all_seals,
                                      [common.digest(prompt), args.rubric_sha256], runner)
+                if role == "P":
+                    _canary_for_requested_model(args, workspace, profile, runner)
                 started = common.utc_now()
                 model = args.p_model if role == "P" else args.s_model
                 try:
