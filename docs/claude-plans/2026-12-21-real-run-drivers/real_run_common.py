@@ -16,6 +16,8 @@ CONTROL = Path(__file__).resolve().parents[1] / "2026-12-18-control-6"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 MODELS = {"P": "gpt-6-sol", "S": "claude-opus-5-5"}
 S_CONFIG_DIRNAME = ".claude-personal"
+S_ISOLATION_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                   "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO": "1"}
 
 
 class Refused(RuntimeError):
@@ -127,6 +129,10 @@ def launch(role, prompt, workspace, model, runner=subprocess.run, profile_path=N
         command = s_command(model)
         env = os.environ.copy()
         env["CLAUDE_CONFIG_DIR"] = str(Path(home or Path.home()) / S_CONFIG_DIRNAME)
+        # Scorer S must see only its prompt: no advisor tool, no auto-memory, no CLAUDE.md files, no
+        # environment block (which would name the working folder). Proven needed by the 2026-12-22 probe,
+        # where the advisor tool and the folder name reached S.
+        env.update(S_ISOLATION_ENV)
     else:
         raise Refused("unknown scorer")
     result = _run(runner, command, input=prompt, cwd=str(workspace), env=env)
