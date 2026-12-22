@@ -41,7 +41,7 @@ def rule(action, path):
 
 
 def generate(layout_path, packets, workspace, denied, home, out,
-             volumes_root="/Volumes", claude_tmp_root="/private/tmp/claude-501"):
+             volumes_root="/Volumes", claude_tmp_root="/private/tmp/claude-501", deny_roots=()):
     try:
         data = _schema.layout(layout_path)
         packet_path, workspace_path, home_path = real(packets), real(workspace), real(home)
@@ -71,6 +71,15 @@ def generate(layout_path, packets, workspace, denied, home, out,
         lines = ["(version 1)(allow default)",
                  ";; macOS Seatbelt uses the last matching rule here: explicit packet and workspace allows follow denies."]
         lines.extend(rule("deny", path) for path in dict.fromkeys(deny_paths))
+        # A deny root is a whole folder that also holds the packets and the workspace: deny it, then re-open
+        # exactly those two below. Metadata stays visible so the paths inside it can be walked.
+        roots = [real(p) for p in deny_roots]
+        if any(_schema.under(home_path, root) for root in roots):
+            raise Refused("profile refused")
+        lines.extend(rule("deny", root) for root in roots)
+        for root in roots:
+            quoted = root.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'(allow file-read-metadata (subpath "{quoted}"))')
         lines.extend((rule("allow", packet_path), rule("allow", workspace_path)))
         # Codex must be able to stat ~/.codex/sessions to create today's folder and save its session file, which is
         # the only place the scorer's model id is recorded. Metadata only: old sessions stay unreadable and unlistable.
@@ -80,7 +89,10 @@ def generate(layout_path, packets, workspace, denied, home, out,
         # restricted here too: no write to private data, the volume, any Claude config (scorer S loads it), scorer S
         # outputs, the repositories or the sealed packets. ~/.codex/sessions stays writable: Codex needs it.
         write_denied = [p for p in deny_paths if "/.codex/" not in p] + [real(r) for r in data["repo"]] + [packet_path]
+        write_denied += roots
         lines.extend(rule("deny", path).replace("file-read*", "file-write*") for path in dict.fromkeys(write_denied))
+        if roots:
+            lines.append(rule("allow", workspace_path).replace("file-read*", "file-write*"))
         body = "\n".join(lines) + "\n"
         if not body.strip() or "PLACEHOLDER" in body:
             raise Refused("profile refused")
@@ -96,11 +108,13 @@ def main(argv=None):
     parser.add_argument("--packets", required=True)
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--deny", action="append", default=[])
+    parser.add_argument("--deny-root", action="append", default=[])
     parser.add_argument("--home", default=os.path.expanduser("~"))
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
-        generate(args.layout, args.packets, args.workspace, args.deny, args.home, args.out)
+        generate(args.layout, args.packets, args.workspace, args.deny, args.home, args.out,
+                 deny_roots=args.deny_root)
     except Refused:
         print("profile refused", file=sys.stderr)
         return 1

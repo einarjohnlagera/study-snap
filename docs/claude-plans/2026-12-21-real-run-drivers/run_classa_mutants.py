@@ -19,6 +19,7 @@ MUTANTS = [
     ("score range unchecked", 'not 1 <= row[field] <= 5', 'False'),
     ("unmatched rationale quote accepted", 'not _found(row["rationaleQuote"], evidence)', 'False'),
     ("ENG-57 parser exception escapes bar-one log", 'prior.common = common', 'prior.common = prior.common'),
+    ("wrong-shaped reply escapes the log", "except Exception:  # a reply of any wrong shape", "except common.Refused:  # a reply of any wrong shape"),
     ("custody gate skipped", 'common.run_inspector(batch, args.all_seals,\n                                     [common.digest(prompt), args.rubric_sha256], runner)', 'None'),
     ("positive and negative canaries skipped", '_canary_for_requested_model(args, workspace, profile, runner)\n                    canary_done', 'None\n                    canary_done'),
     ("S starts before P", 'for role in ("P", "S") for sid, pair in chunks for placement', 'for role in ("S", "P") for sid, pair in chunks for placement'),

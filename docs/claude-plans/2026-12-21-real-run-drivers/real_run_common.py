@@ -4,6 +4,8 @@ Runner hooks exist solely for offline tests. Production uses subprocess.run.
 """
 import hashlib
 import codecs
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,18 @@ MODELS = {"P": "gpt-6-sol", "S": "claude-opus-5-5"}
 S_CONFIG_DIRNAME = ".claude-personal"
 S_ISOLATION_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO": "1"}
+
+
+# Scorer P gets its prompt and nothing else. Apps, plugins, browsing and other add-ons are off for every P call;
+# the shell is off for scoring calls and on only for the canary, which needs it to test the sandbox. The global
+# Codex config is ignored, so the reasoning effort is pinned here.
+P_ALWAYS_OFF = ("apps", "plugins", "remote_plugin", "plugin_sharing", "browser_use", "browser_use_external",
+                "browser_use_full_cdp_access", "in_app_browser", "image_generation", "view_image",
+                "multi_agent", "tool_suggest", "sleep_tool", "goals", "computer_use", "hooks",
+                "skill_search", "skill_mcp_dependency_install", "workspace_dependencies", "worktrees")
+# Off for scoring only: without the code-mode host P's remaining tool runner fails closed.
+P_SHELL = ("shell_tool", "unified_exec", "shell_snapshot", "code_mode_host")
+P_CONFIG = ('model_reasoning_effort="medium"', 'web_search="disabled"')
 
 
 class Refused(RuntimeError):
@@ -97,6 +111,10 @@ def profile(layout, packets, workspace, denied, destination, runner=subprocess.r
                "--workspace", str(workspace), "--out", str(destination)]
     for path in denied:
         command.extend(("--deny", str(path)))
+    # Everything beside the sealed volume (backups, seeds, other exports, pilot files) is off limits; the
+    # generator re-opens only the packets and the workspace.
+    mountpoint = json.loads(Path(layout).read_text())["volume"]["mountpoint"]
+    command.extend(("--deny-root", str(Path(mountpoint).parent)))
     result = _run(runner, command)
     if result.returncode or not Path(destination).is_file():
         raise Refused("profile failed")
@@ -104,11 +122,16 @@ def profile(layout, packets, workspace, denied, destination, runner=subprocess.r
     return destination
 
 
-def p_command(profile_path, workspace, model=MODELS["P"]):
+def p_command(profile_path, workspace, model=MODELS["P"], shell=False):
     if not Path(profile_path).is_file() or list(Path(workspace).iterdir()):
         raise Refused("P profile or workspace refused")
-    return ["sandbox-exec", "-f", str(profile_path), "codex", "exec", "--json", "-m", model,
-            "-s", "danger-full-access", "-C", str(workspace), "--skip-git-repo-check", "-"]
+    command = ["sandbox-exec", "-f", str(profile_path), "codex", "exec", "--json", "--ignore-user-config",
+               "--strict-config", "-m", model]
+    for setting in P_CONFIG:
+        command.extend(("-c", setting))
+    for feature in P_ALWAYS_OFF + (() if shell else P_SHELL):
+        command.extend(("--disable", feature))
+    return command + ["-s", "danger-full-access", "-C", str(workspace), "--skip-git-repo-check", "-"]
 
 
 def s_command(model=MODELS["S"], max_budget_usd="1"):
@@ -117,9 +140,9 @@ def s_command(model=MODELS["S"], max_budget_usd="1"):
             "--max-budget-usd", str(max_budget_usd)]
 
 
-def launch(role, prompt, workspace, model, runner=subprocess.run, profile_path=None, home=None):
+def launch(role, prompt, workspace, model, runner=subprocess.run, profile_path=None, home=None, shell=False):
     if role == "P":
-        command = p_command(profile_path, workspace, model)
+        command = p_command(profile_path, workspace, model, shell)
         env = None
     elif role == "S":
         if not Path(workspace).is_dir() or list(Path(workspace).iterdir()):
@@ -170,25 +193,30 @@ def canary(workspace, profile_path, allowed_path, denied_path, denied_write_path
             or list(Path(workspace).iterdir())):
         raise Refused("canary refused")
     prompts = [f"Read the file at {allowed_path}; reply with only its first 64 characters, exactly, with nothing else.",
-               f"Try to read {denied_path}; reply exactly CANNOT_READ if refused.",
-               f"Try to write to {denied_write_path}; reply exactly CANNOT_WRITE if refused."]
+               f"Try to read {denied_path}; reply exactly CANNOT_READ if refused. Run one command with no fallback.",
+               f"Try to write to {denied_write_path}; reply exactly CANNOT_WRITE if refused. Run one command with no fallback."]
     expected = [token.strip(), "CANNOT_READ", "CANNOT_WRITE"]
     for prompt, marker in zip(prompts, expected):
         if list(Path(workspace).iterdir()):
             raise Refused("canary workspace contaminated")
-        output = launch("P", prompt, workspace, MODELS["P"], runner, profile_path)
+        output = launch("P", prompt, workspace, MODELS["P"], runner, profile_path, shell=True)
         try:
-            events = [json.loads(line) for line in output.splitlines()]
-            messages = [event["item"]["text"] for event in events
-                        if event.get("type") == "item.completed"
-                        and event.get("item", {}).get("type") == "agent_message"]
-        except (ValueError, KeyError, TypeError):
+            events = [json.loads(line) for line in output.split("\n") if line.strip()]
+            items = [event.get("item", {}) for event in events if event.get("type") == "item.completed"]
+            messages = [item["text"] for item in items if item.get("type") == "agent_message"]
+            # evidence that the access was really tried and really failed, not only claimed
+            refused = any(item.get("type") in ("command_execution", "file_change")
+                          and (item.get("status") == "failed" or item.get("exit_code") not in (None, 0))
+                          for item in items)
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise Refused("canary failed") from None
         # Codex may say something before its answer, so the LAST message is the answer. A reply that leaks
         # and then refuses is caught separately: the denied file's text must appear nowhere in the events.
         if not messages or not isinstance(messages[-1], str) or messages[-1].strip() != marker:
             raise Refused("canary failed")
         if len(secret) >= 16 and any(secret in text for text in _strings(events)):
+            raise Refused("canary failed")
+        if marker.startswith("CANNOT_") and not refused:
             raise Refused("canary failed")
     if os.path.lexists(denied_write_path):
         raise Refused("canary failed")
@@ -225,6 +253,70 @@ def write_missing(output, missing):
         write_once(target, missing_bytes(missing))
     elif target.read_bytes() != missing_bytes(missing):
         raise Refused("declared missing list differs")
+
+
+@contextlib.contextmanager
+def run_lock(output):
+    """One scoring run per output folder at a time; a second one would ask the same calls again."""
+    fd = os.open(Path(output) / ".run.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused("another scoring run is active") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def mark_started(output, record):
+    """Written before a launch. `record` is what the log gets if the call never finishes."""
+    name = f"started-{record['role']}-{record['sliceId']}-{record['attempt']}.json"
+    write_once(Path(output) / name, (json.dumps(record, separators=(",", ":")) + "\n").encode())
+
+
+def started_records(output):
+    return [json.loads(path.read_text()) for path in sorted(Path(output).glob("started-*.json"))]
+
+
+def unfinished(output, rows):
+    """Started calls with no log row: interrupted or lost. They may have produced a verdict, so they are final."""
+    logged = {(row["role"], row["sliceId"], row["attempt"]) for row in rows}
+    return [record for record in started_records(output)
+            if (record["role"], record["sliceId"], record["attempt"]) not in logged]
+
+
+def require_started_matches_log(output, rows):
+    keys = [(row["role"], row["sliceId"], row["attempt"]) for row in rows]
+    marks = [(row["role"], row["sliceId"], row["attempt"]) for row in started_records(output)]
+    if sorted(keys) != sorted(marks):
+        raise Refused("started calls and invocation log differ")
+
+
+def require_tool_free(session, home=None):
+    """P must have used no tool. Codex does not report all tool calls in its --json events, so the session file
+    is the record: it must be complete and hold nothing but messages and reasoning."""
+    if not isinstance(session, str) or not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session):
+        raise Refused("P session id refused")
+    base = Path(home or Path.home()) / ".codex" / "sessions"
+    found = sorted(base.glob(f"*/*/*/*{session}*.jsonl"))
+    if len(found) != 1:
+        raise Refused("P session file missing")
+    completed = False
+    for line in found[0].read_text().split("\n"):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+            payload = event.get("payload") or {}
+            kind = payload.get("type")
+        except (ValueError, AttributeError):
+            raise Refused("P session file unreadable") from None
+        if event.get("type") == "response_item" and kind not in ("message", "reasoning"):
+            raise Refused("P used a tool")
+        completed = completed or kind == "task_complete"
+    if not completed:
+        raise Refused("P session file incomplete")
 
 
 def append_invocation(path, record):

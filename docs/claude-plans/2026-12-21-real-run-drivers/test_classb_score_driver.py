@@ -76,9 +76,12 @@ class StubRunner:
             rollout = Path.home() / ".codex" / "sessions" / "2026" / "12" / "21"
             rollout.mkdir(parents=True, exist_ok=True)
             (rollout / f"rollout-2026-12-21T00-00-00-{thread}.jsonl").write_text(
-                json.dumps(dict(type="turn_context", payload=dict(model=self.model_reported))) + "\n")
+                json.dumps(dict(type="turn_context", payload=dict(model=self.model_reported))) + "\n"
+                + json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))) + "\n")
             events = [dict(type="thread.started", thread_id=thread),
                       dict(type="turn.started"),
+                      *([dict(type="item.completed", item=dict(type="command_execution", status="failed", exit_code=1))]
+                        if prompt.startswith("Try to ") else []),
                       dict(type="item.completed", item=dict(type="agent_message", text=answer)),
                       dict(type="turn.completed", usage=dict(input_tokens=10, output_tokens=5))]
             raw = "\n".join(json.dumps(event) for event in events) + "\n"
@@ -290,6 +293,64 @@ class DriverTest(unittest.TestCase):
         with self.assertRaises(common.Refused):
             driver.check(self.args, again)
 
+    def test_interrupted_tool_using_and_misshapen_replies_are_final(self):
+        def tool_call(raw):
+            thread = json.loads(raw.splitlines()[0])["thread_id"]
+            folder = Path.home() / ".codex" / "sessions" / "2026" / "12" / "21"
+            with next(folder.glob(f"*{thread}*")).open("a") as stream:
+                stream.write(json.dumps(dict(type="response_item", payload=dict(type="function_call"))) + "\n")
+            return raw
+
+        def misshapen(raw):
+            return raw + "[1, 2]\n"
+
+        def interrupted(raw):
+            raise KeyboardInterrupt("synthetic")
+
+        self.prepare()
+        for label, spoil, error in (("tool", tool_call, common.Refused), ("shape", misshapen, common.Refused),
+                                    ("ctrl-c", interrupted, KeyboardInterrupt)):
+            with self.subTest(label):
+                self.args.output, self.args.raw_dir = self.root / ("o-" + label), self.root / ("r-" + label)
+                self.output = self.args.output
+                self.args.output.mkdir()
+                self.args.raw_dir.mkdir()
+                stub = StubRunner()
+
+                def runner(command, **kwargs):
+                    result = stub(command, **kwargs)
+                    if command[0] == "sandbox-exec" and not kwargs["input"].startswith(("Read ", "Try ")):
+                        result.stdout = spoil(result.stdout)
+                    return result
+
+                with self.assertRaises(error):
+                    driver.score(self.args, runner)
+                again = StubRunner()
+                again.calls = [["earlier-run"]] * 100
+                driver.score(self.args, again)
+                self.assertEqual(again.scoring_calls, 5)  # the spoiled call is never asked again
+                log = (self.args.output / "invocations.jsonl").read_text().splitlines()
+                self.assertEqual(json.loads(log[0])["outcome"], "CALL_FAIL" if label == "ctrl-c" else "BAR1_FAIL")
+                driver.check(self.args, again)
+                (self.args.output / "invocations.jsonl").write_text("\n".join(log[1:]) + "\n")
+                with self.assertRaises(common.Refused):
+                    driver.check(self.args, again)
+
+    def test_line_separators_inside_a_reply_do_not_split_it(self):
+        events = [{"type": "thread.started", "thread_id": "thread-0000001", "model": "gpt-6-sol"},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": "a\u2028b\u0085c"}},
+                  {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+        raw = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
+        self.assertEqual(driver.parse_envelope("P", raw)[0], "a\u2028b\u0085c")
+
+    def test_a_second_run_on_the_same_output_is_refused(self):
+        self.prepare()
+        stub = StubRunner()
+        with common.run_lock(self.output):
+            with self.assertRaises(common.Refused):
+                driver.score(self.args, stub)
+        self.assertEqual(stub.calls, [])
+
     def test_two_unreadable_replies_are_final_and_skipped(self):
         self.prepare()
         with self.assertRaises(common.Refused):
@@ -319,10 +380,12 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len(state["done"]), 1)
         stub = StubRunner()
         driver.score(self.args, stub)
-        self.assertEqual(len(json.loads((self.output / "state.json").read_text())["done"]), 6)
-        self.assertEqual(stub.scoring_calls, 5)
-        # a resumed run is a new batch: it canaries again (3 launches) before its 2 remaining P calls
-        self.assertEqual(sum(cmd[0] == "sandbox-exec" for cmd in stub.calls), 3 + 2)
+        # the interrupted call is never asked again (it may have produced a verdict); it is declared missing
+        self.assertEqual(len(json.loads((self.output / "state.json").read_text())["done"]), 5)
+        self.assertEqual(stub.scoring_calls, 4)
+        self.assertTrue(json.loads((self.output / "missing.json").read_text())["P"])
+        # a resumed run is a new batch: it canaries again (3 launches) before its 1 remaining P call
+        self.assertEqual(sum(cmd[0] == "sandbox-exec" for cmd in stub.calls), 3 + 1)
 
     def test_max_s_calls_and_token_stop(self):
         self.prepare()
