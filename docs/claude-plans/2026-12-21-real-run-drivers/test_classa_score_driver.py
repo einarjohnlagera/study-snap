@@ -352,12 +352,12 @@ class DriverTest(unittest.TestCase):
         self.args.output = second
         with self.assertRaises(common.Refused): driver.score(self.args, Stub(always_bad=True))
         self.assertEqual([e["outcome"] for e in driver.history(second / "invocations.jsonl")],
-                         ["PARSE_FAIL", "PARSE_FAIL"])
+                         ["PARSE_FAIL"] * 6)  # one retry each; the third output in a row stops the run
         third = self.root / "third-output"
         third.mkdir()
         self.args.output = third
         with self.assertRaises(common.Refused): driver.score(self.args, Stub(stray=True))
-        self.assertEqual([e["outcome"] for e in driver.history(third / "invocations.jsonl")], ["BAR1_FAIL"])
+        self.assertEqual([e["outcome"] for e in driver.history(third / "invocations.jsonl")], ["BAR1_FAIL"] * 3)
 
     def test_wrong_shaped_reply_is_logged_and_never_asked_again(self):
         self.assertIs(driver.prior.common, driver.common)  # one Refused class across both drivers
@@ -370,13 +370,11 @@ class DriverTest(unittest.TestCase):
                 result.stdout = result.stdout.replace('\\"criticalType\\": null', '\\"criticalType\\": []')
             return result
 
-        with self.assertRaises(common.Refused):
-            driver.score(self.args, runner)
-        self.assertEqual([e["outcome"] for e in driver.history(self.output / "invocations.jsonl")], ["BAR1_FAIL"])
-        again = Stub()
-        again.calls = [["earlier-run"]] * 100
-        driver.score(self.args, again)
-        self.assertEqual(len(again.scoring), 3)
+        driver.score(self.args, runner)  # one bad reply is that output's problem, not the run's
+        self.assertEqual([e["outcome"] for e in driver.history(self.output / "invocations.jsonl")],
+                         ["BAR1_FAIL"] + ["PASS"] * 3)
+        self.assertEqual(len(stub.scoring), 4)  # nothing asked twice
+        self.assertTrue(json.loads((self.output / "missing.json").read_text())["P"])
 
     def test_incomplete_scorer_envelope_is_logged_as_bar_one(self):
         driver.render(self.args)

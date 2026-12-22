@@ -346,6 +346,7 @@ def _score(args, runner):
                 raise common.Refused("completed score fragment missing")
     canary_done = False  # one canary per batch (one `score` run), owner ruling 2026-12-22
     s_calls = 0
+    invalid = in_a_row = 0
     for role, sid, placement, pair in tasks:
         unit = sid + "-" + placement
         if (role, unit) in done | failed:  # failed calls are never re-asked
@@ -399,12 +400,14 @@ def _score(args, runner):
                     s_calls += 1
                 raw_sha = common.raw_store(raw_dir, raw.encode())
                 session = reported = inputs = outputs = None
+                in_rows = False  # True once the call itself checked out
                 try:
                     answer, session, reported, inputs, outputs = prior.parse_envelope(role, raw)
                     if reported != model:
                         raise common.Refused("reported model differs")
                     if role == "P":
                         common.require_tool_free(session)
+                    in_rows = True
                     rows = score_rows(answer, role, expected_ids(pair, placement))
                 except ValueError:
                     status = "PARSE_FAIL"
@@ -422,9 +425,15 @@ def _score(args, runner):
                 if status == "PASS":
                     common.write_once(output / f"{role}-{unit}.jsonl", rows)
                     done.add((role, unit))
+                    in_a_row = 0
                     break
                 if status == "BAR1_FAIL" or attempt == 2:
-                    raise common.Refused("scorer bar 1 failed")
+                    invalid, in_a_row = invalid + 1, in_a_row + 1
+                    if not in_rows or in_a_row >= common.MAX_INVALID_IN_A_ROW:
+                        common.counts(invalid=invalid, invalidInARow=in_a_row, completed=len(done))
+                        raise common.Refused("scorer bar 1 failed")
+                    failed.add((role, unit))
+                    break
                 if role == "S" and s_calls >= args.max_s_calls:
                     common.counts(sCalls=s_calls, parseFailures=1)
                     return
@@ -436,7 +445,7 @@ def _score(args, runner):
                                                for sid, _ in chunks for side in ("A", "B")
                                                if (role, sid + "-" + side) in done))
     common.write_missing(output, missing)
-    common.counts(slices=len(chunks), completed=len(done), sCalls=s_calls,
+    common.counts(slices=len(chunks), completed=len(done), sCalls=s_calls, invalid=invalid,
                   missingP=len(missing["P"]), missingS=len(missing["S"]))
 
 
