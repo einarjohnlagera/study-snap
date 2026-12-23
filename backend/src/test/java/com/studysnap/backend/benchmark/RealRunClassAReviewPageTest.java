@@ -194,6 +194,89 @@ class RealRunClassAReviewPageTest {
         }
     }
 
+    /** Draw, page and converter over one pair for each of the eight frozen stems, as the real packets name them. */
+    @Test void drawPageAndConverterAcceptAllEightFrozenStems() throws Exception {
+        List<String> frozen=List.of("BOARD_EXAM","INTERVIEW_GENERATION","NOTE_ADAPTIVE","PLAN_ADAPTIVE",
+                "TEACHER_QUIZ","LONG_EXAM_DIRECT","LONG_EXAM_LONG_EXAM_POOL","LONG_EXAM_BOARD_EXAM_POOL");
+        Map<String,String> props=inputs();
+        String line=Files.readString(Path.of(props.get("packets")).resolve("NOTE_ADAPTIVE.jsonl")).strip();
+        Path copy=temp.resolve("eight-dump"); Files.createDirectory(copy);
+        Path packets=copy.resolve("packets"); Files.createDirectory(packets);
+        ObjectNode seal=(ObjectNode)IntegritySupport.JSON.readTree(Files.readString(Path.of(props.get("seal"))));
+        var files=seal.putArray("packetFiles");
+        List<String> p=new java.util.ArrayList<>(),s=new java.util.ArrayList<>();
+        for(int i=0;i<frozen.size();i++) {
+            String first=String.format("blind-%05d",2*i+11),second=String.format("blind-%05d",2*i+12);
+            Path packet=packets.resolve(frozen.get(i)+".jsonl");
+            Files.writeString(packet,line.replace("blind-00001",first).replace("blind-00002",second)+"\n");
+            for(String id:List.of(first,second)) {
+                p.add(RealRunClassAFixtures.clean(id,"P").toString());
+                if(!id.equals("blind-00011")) s.add(RealRunClassAFixtures.clean(id,"S").toString());
+            }
+        }
+        frozen.stream().sorted().forEach(stem -> {
+            try {
+                files.addObject().put("name",stem+".jsonl")
+                        .put("sha256",FreezeRecord.sha256(packets.resolve(stem+".jsonl"))).put("lines",1);
+            } catch(Exception failure) { throw new IllegalStateException(failure); }
+        });
+        seal.put("lineCount",16);
+        Path sealFile=copy.resolve("seal.json"); Files.writeString(sealFile,seal.toString());
+        Files.writeString(copy.resolve("seal.json.sha256"),FreezeRecord.sha256(sealFile)+"\n");
+        Path registry=Path.of(props.get("registry"));
+        String digest=FreezeRecord.sha256(registry);
+        Path missing=copy.resolve("missing.json");
+        Files.writeString(missing,"{\"P\":[],\"S\":[\"blind-00011\"]}\n");
+        Path pFile=Path.of(props.get("p")),sFile=Path.of(props.get("s"));
+        Files.write(pFile,p); Files.write(sFile,s);
+        Path draw=copy.resolve("draw.jsonl");
+        RealRunClassADrawOperatorTest.draw(packets,RealRunClassAFixtures.mapping(),pFile,sFile,registry,digest,
+                RealRunClassAFixtures.invocations(temp,digest),RealRunClassAFixtures.plan(temp,3),draw,
+                RealRunClassAFixtures.CLOCK,RealRunDeclaredMissing.load(missing.toString()));
+        var entries=new DrawLog(draw).entries();
+        assertEquals(new java.util.TreeSet<>(frozen),
+                entries.stream().map(DrawLog.Entry::workflow).collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new)));
+        assertEquals(7,entries.stream().mapToInt(entry->entry.selectedPairIds().size()).sum());
+        props.put("packets",packets.toString()); props.put("seal",sealFile.toString());
+        props.put("sealSha256",FreezeRecord.sha256(sealFile)); props.put("draw",draw.toString());
+        props.put("missing",missing.toString());
+        String status=RealRunClassAReviewSheetOperator.render(props);
+        assertTrue(status.contains("pairs 8 items 16"),status);
+        props.put("template",Path.of(props.get("out")).resolve("scores-list-template.txt").toString());
+        Path list=temp.resolve("filled-eight.txt");
+        Files.write(list,Files.readAllLines(Path.of(props.get("template"))).stream()
+                .map(row->row.replace("{}",cleanValue().toString())).toList());
+        props.put("list",list.toString()); props.put("out",temp.resolve("H-eight.jsonl").toString());
+        assertTrue(RealRunClassAScoreListConverter.convert(props).contains("items 16"));
+    }
+
+    @Test void pageShowsAMandatoryPairThatWasNeverDrawn() throws Exception {
+        Map<String,String> props=inputs();
+        Path copy=temp.resolve("mandatory-dump"); Files.createDirectory(copy);
+        Path packets=copy.resolve("packets"); Files.createDirectory(packets);
+        String line=Files.readString(Path.of(props.get("packets")).resolve("NOTE_ADAPTIVE.jsonl")).strip();
+        Path packet=packets.resolve("NOTE_ADAPTIVE.jsonl");
+        Files.writeString(packet,line+"\n"+line.replace("blind-00001","blind-00003")
+                .replace("blind-00002","blind-00004")+"\n");
+        ObjectNode seal=(ObjectNode)IntegritySupport.JSON.readTree(Files.readString(Path.of(props.get("seal"))));
+        ((ObjectNode)seal.path("packetFiles").get(0)).put("sha256",FreezeRecord.sha256(packet)).put("lines",2);
+        seal.put("lineCount",4);
+        Path sealFile=copy.resolve("seal.json"); Files.writeString(sealFile,seal.toString());
+        Files.writeString(copy.resolve("seal.json.sha256"),FreezeRecord.sha256(sealFile)+"\n");
+        props.put("packets",packets.toString()); props.put("seal",sealFile.toString());
+        props.put("sealSha256",FreezeRecord.sha256(sealFile));
+        for(String role:List.of("P","S")) {
+            Path score=Path.of(props.get(role.toLowerCase()));
+            var second=RealRunClassAFixtures.clean("blind-00003",role);
+            if(role.equals("S")) second.put("borderline",true)
+                    .put("rationale","The question wording could be tighter.")
+                    .put("rationaleQuote","Which boundary?").put("rootCause","GENERATOR");
+            Files.writeString(score,Files.readString(score)+second+"\n"
+                    +RealRunClassAFixtures.clean("blind-00004",role)+"\n");
+        }
+        assertTrue(RealRunClassAReviewSheetOperator.render(props).contains("pairs 2 items 4"));
+    }
+
     @Test void converterProducesV2HRowsAndDerivesChoiceFacts() throws Exception {
         Map<String,String> props=ready();
         String status=RealRunClassAScoreListConverter.convert(props);

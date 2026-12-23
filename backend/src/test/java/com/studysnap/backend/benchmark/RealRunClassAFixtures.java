@@ -12,7 +12,7 @@ final class RealRunClassAFixtures {
     static final String STEM = "NOTE_ADAPTIVE";
     static final String CLOCK = "2026-12-21T00:00:00Z";
     static final List<String> STEMS = List.of("NOTE_ADAPTIVE", "PLAN_ADAPTIVE", "TEACHER_QUIZ",
-            "BOARD_EXAM_DIRECT", "INTERVIEW_PRACTICE", "LONG_EXAM_DIRECT",
+            "BOARD_EXAM", "INTERVIEW_GENERATION", "LONG_EXAM_DIRECT",
             "LONG_EXAM_LONG_EXAM_POOL", "LONG_EXAM_BOARD_EXAM_POOL");
     private RealRunClassAFixtures() {}
 
@@ -67,7 +67,7 @@ final class RealRunClassAFixtures {
                     : stem.startsWith("LONG_EXAM_") ? 1 : 3);
         var expansion = root.putArray("expansion");
         for (String workflow : List.of("NOTE_ADAPTIVE", "PLAN_ADAPTIVE", "TEACHER_QUIZ",
-                "BOARD_EXAM_DIRECT", "INTERVIEW_PRACTICE", "LONG_EXAM")) {
+                "BOARD_EXAM", "INTERVIEW_GENERATION", "LONG_EXAM")) {
             var row = expansion.addObject().put("workflow", workflow);
             var priority = row.putArray("stemPriority");
             var allocation = row.putObject("initialAllocation");
