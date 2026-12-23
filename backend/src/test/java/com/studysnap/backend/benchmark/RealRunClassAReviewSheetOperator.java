@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -16,6 +17,12 @@ final class RealRunClassAReviewSheetOperator {
     static final String PREFIX = "llm.benchmark.realrun.classareview.";
     private static final String CSS = "body{font:16px system-ui;max-width:78rem;margin:auto;padding:2rem;line-height:1.5}section,article{border:1px solid #ccd5dd;border-radius:.5rem;margin:1rem 0;padding:1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:.5rem 0}";
     private static final Pattern FORBIDDEN = Pattern.compile("(?i)(?:\\b(?:baseline|candidate|luna|sol|opus|sonnet|stratum|sourcelevel|fixtureid|armkeysha256|placementsecret|drawseed)\\b|\\b(?:arm|model)\\s*[:=]|\\b(?:gpt|claude|gemini)-[a-z0-9.-]+\\b|(?:/Users/|/private/|/Volumes/|file://|[A-Za-z]:\\\\|(?:[a-z0-9_.-]+/){2,}[a-z0-9_.-]+))");
+    // Never legitimate anywhere on the page, content included. Words such as "candidate" or "baseline" and file
+    // paths are ordinary question text, so FORBIDDEN applies to what this tool writes, not to packet text (packets
+    // are leak-scanned at export). A scorer comment may use such a word only when its own pair's text contains it.
+    private static final Pattern NEVER = Pattern.compile("(?i)(?:\\b(?:sourcelevel|fixtureid|armkeysha256|placementsecret|drawseed)\\b|\\b(?:gpt|claude|gemini)-[a-z0-9.-]+\\b)");
+    private static final char OPEN = '\u0001', CLOSE = '\u0002';
+    private static final Pattern CONTENT = Pattern.compile("\u0001[^\u0002]*\u0002");
     private RealRunClassAReviewSheetOperator() {}
 
     static Map<String,String> systemProperties() {
@@ -57,16 +64,17 @@ final class RealRunClassAReviewSheetOperator {
         for (var pair : input.pairs()) {
             page.append("<section><h2>Pair ").append(++cursor).append("</h2><p>")
                     .append(esc(pair.workflow().replace('_',' '))).append("</p>");
+            String pairText = text(pair.packet(),new StringBuilder()).toString().toLowerCase(Locale.ROOT);
             page.append("<h3>Supplied notes</h3>");
-            for (JsonNode source : pair.packet().path("sourceNoteTexts")) page.append("<pre>").append(esc(source.asText())).append("</pre>");
+            for (JsonNode source : pair.packet().path("sourceNoteTexts")) page.append("<pre>").append(content(source.asText())).append("</pre>");
             for (String placement : List.of("A","B")) {
                 page.append("<h3>Output ").append(placement).append("</h3>");
                 for (var item : input.items()) if (item.placement().equals(placement)
                         && pair.id().equals(pairOf(input,item))) {
                     page.append("<article><h4>").append(esc(item.label())).append("</h4>");
                     question(page,item.question());
-                    verdict(page,"P",item.p(),input.mapping());
-                    verdict(page,"S",item.s(),input.mapping());
+                    verdict(page,"P",item.p(),input.mapping(),pairText);
+                    verdict(page,"S",item.s(),input.mapping(),pairText);
                     page.append("</article>");
                 }
                 if (placement.equals("A")) page.append("<p>Record your A findings before reading B.</p>");
@@ -77,9 +85,13 @@ final class RealRunClassAReviewSheetOperator {
         StringBuilder list = new StringBuilder();
         for (var item : input.items()) list.append(item.label()).append(": {}\n");
         page.append(esc(list.toString())).append("</pre></section></body></html>");
-        String html = page.toString();
+        String marked = page.toString();
+        String authored = CONTENT.matcher(marked).replaceAll("");
+        String html = marked.replace(String.valueOf(OPEN),"").replace(String.valueOf(CLOSE),"");
+        String privateRoot = RealRunClassAReviewSupport.path(properties,"packets").getParent().toString();
         String sealKeyName = ArmKeySeal.load(RealRunClassAReviewSupport.path(properties,"seal")).armKeyFileName();
-        if (FORBIDDEN.matcher(html).find() || html.contains(sealKeyName)
+        if (FORBIDDEN.matcher(authored).find() || NEVER.matcher(html).find() || html.contains(privateRoot)
+                || html.contains(sealKeyName)
                 || html.contains(ArmKeySeal.load(RealRunClassAReviewSupport.path(properties,"seal")).armKeySha256()))
             throw new RealRunClassAReviewSupport.Refused("Review page contains protected text");
         Files.createDirectory(out,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
@@ -106,15 +118,16 @@ final class RealRunClassAReviewSheetOperator {
                 "acceptableAnswers","acceptableAnswerGroups","keyedAnswer","explanation","concept")) {
             JsonNode value = q.get(field);
             if (value != null && !value.isNull()) html.append("<p><strong>").append(field).append("</strong></p><pre>")
-                    .append(esc(value.isTextual()?value.asText():value.toString())).append("</pre>");
+                    .append(content(value.isTextual()?value.asText():value.toString())).append("</pre>");
         }
         JsonNode solution = q.get("workingSolution");
         if (solution != null && solution.isTextual() && !solution.asText().isBlank()) {
             html.append("<p><strong>workingSolution (for reference; do not quote from this field)</strong></p><pre>")
-                    .append(esc(solution.asText())).append("</pre>");
+                    .append(content(solution.asText())).append("</pre>");
         }
     }
-    private static void verdict(StringBuilder html,String role,ClassAScoreFilesV2.Slot slot,EvidenceMapping mapping) {
+    private static void verdict(StringBuilder html,String role,ClassAScoreFilesV2.Slot slot,EvidenceMapping mapping,
+                                String pairText) {
         if(slot.status()!=ClassAScoreFilesV2.Status.OK) {
             html.append("<p><strong>").append(role).append(" verdict: ").append(slot.status()).append("</strong></p>");
             return;
@@ -123,13 +136,27 @@ final class RealRunClassAReviewSheetOperator {
         html.append("<p><strong>").append(role).append(" verdict: ")
                 .append(ClassAScoreSchemaV2.verdict(row,mapping)).append("</strong>");
         if (row.path("borderline").asBoolean()) html.append("; borderline");
-        if (row.path("criticalType").isTextual()) html.append("; type ").append(esc(row.path("criticalType").asText()));
+        if (row.path("criticalType").isTextual()) html.append("; type ").append(scorerText(row.path("criticalType").asText(),pairText));
         html.append("</p>");
-        if (row.path("rationale").isTextual()) html.append("<pre>").append(esc(row.path("rationale").asText())).append("</pre>");
+        if (row.path("rationale").isTextual()) html.append("<pre>").append(scorerText(row.path("rationale").asText(),pairText)).append("</pre>");
     }
     private static void write(Path path,String text) throws Exception {
         Files.createFile(path,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         Files.writeString(path,text,StandardCharsets.UTF_8);
+    }
+    private static StringBuilder text(JsonNode node, StringBuilder out) {
+        if (node.isTextual()) out.append(node.asText()).append('\n');
+        else for (JsonNode child : node) text(child,out);
+        return out;
+    }
+    private static String scorerText(String value, String pairText) {
+        var hits = FORBIDDEN.matcher(value);
+        while (hits.find()) if (!pairText.contains(hits.group().toLowerCase(Locale.ROOT)))
+            throw new RealRunClassAReviewSupport.Refused("Review page contains protected text");
+        return content(value);
+    }
+    private static String content(String value) {
+        return OPEN + esc(value.replace(OPEN,' ').replace(CLOSE,' ')) + CLOSE;
     }
     private static String esc(String value) { return ClassBReviewSupport.escape(value); }
 }
