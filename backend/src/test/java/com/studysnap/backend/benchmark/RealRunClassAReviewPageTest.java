@@ -277,6 +277,46 @@ class RealRunClassAReviewPageTest {
         assertTrue(RealRunClassAReviewSheetOperator.render(props).contains("pairs 2 items 4"));
     }
 
+    /** Re-seals the synthetic packet with a different source note. */
+    private Map<String,String> withNote(String note,String folder) throws Exception {
+        Map<String,String> props=inputs();
+        Path copy=temp.resolve(folder); Files.createDirectory(copy);
+        Path packets=copy.resolve("packets"); Files.createDirectory(packets);
+        Path packet=packets.resolve("NOTE_ADAPTIVE.jsonl");
+        Files.writeString(packet,Files.readString(Path.of(props.get("packets")).resolve("NOTE_ADAPTIVE.jsonl"))
+                .replace("Cells have membranes.",note));
+        ObjectNode seal=(ObjectNode)IntegritySupport.JSON.readTree(Files.readString(Path.of(props.get("seal"))));
+        ((ObjectNode)seal.path("packetFiles").get(0)).put("sha256",FreezeRecord.sha256(packet));
+        Path sealFile=copy.resolve("seal.json"); Files.writeString(sealFile,seal.toString());
+        Files.writeString(copy.resolve("seal.json.sha256"),FreezeRecord.sha256(sealFile)+"\n");
+        props.put("packets",packets.toString()); props.put("seal",sealFile.toString());
+        props.put("sealSha256",FreezeRecord.sha256(sealFile));
+        return props;
+    }
+
+    @Test void pageAcceptsOrdinaryWordsAndPathsInQuestionContent() throws Exception {
+        Map<String,String> props=withNote("Cells have membranes. A candidate sets a baseline in src/main/java/app.","words");
+        assertTrue(RealRunClassAReviewSheetOperator.render(props).contains("PASS"));
+        String page=Files.readString(Path.of(props.get("out")).resolve("review.html"));
+        assertTrue(page.contains("A candidate sets a baseline in src/main/java/app."));
+        assertFalse(page.indexOf('\u0001')>=0 || page.indexOf('\u0002')>=0);
+    }
+
+    @Test void pageAcceptsAScorerCommentThatEchoesItsPairsWording() throws Exception {
+        Map<String,String> props=withNote("Cells have membranes. A candidate answers.","echo");
+        var s=RealRunClassAFixtures.clean("blind-00001","S");
+        s.put("borderline",true).put("rationale","The candidate wording could be tighter.")
+                .put("rationaleQuote","Which boundary?").put("rootCause","GENERATOR");
+        Files.writeString(Path.of(props.get("s")),s+"\n"+RealRunClassAFixtures.clean("blind-00002","S")+"\n");
+        assertTrue(RealRunClassAReviewSheetOperator.render(props).contains("PASS"));
+    }
+
+    @Test void pageStillRefusesAModelIdInContent() throws Exception {
+        Map<String,String> props=withNote("Cells have membranes. Written by gpt-6-luna.","model");
+        assertThrows(RealRunClassAReviewSupport.Refused.class,()->RealRunClassAReviewSheetOperator.render(props));
+        assertFalse(Files.exists(Path.of(props.get("out"))));
+    }
+
     @Test void converterProducesV2HRowsAndDerivesChoiceFacts() throws Exception {
         Map<String,String> props=ready();
         String status=RealRunClassAScoreListConverter.convert(props);
