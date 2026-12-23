@@ -71,17 +71,27 @@ final class RealRunClassAReviewSupport {
                     throw new Refused("Draw pair invalid or repeated");
             }
         }
-        if (drawn.isEmpty()) throw new Refused("Draw is empty");
+        // The human reads every mandatory pair (preregistration pair-level set M) plus the drawn spot-check pairs,
+        // the same set the results code requires before a lock.
+        Set<String> required;
+        Path emptyH = Files.createTempFile(drawFile.toAbsolutePath().getParent(), "real-run-classa-empty-h-", ".jsonl");
+        try {
+            ReviewSets sets = ReviewSets.compute(pairMap,
+                    ClassAScoreFilesV2.loadBlind(index, pFile, sFile, emptyH, mapping), mapping);
+            required = new HashSet<>(sets.mandatory());  // the draw itself is verified by the results code
+            required.addAll(drawn);
+        } finally { Files.deleteIfExists(emptyH); }
+        if (required.isEmpty()) throw new Refused("No review pairs");
         Map<String,Pair> byId = new LinkedHashMap<>();
         for (ArmKeySeal.PacketFile file : seal.packetFiles()) {
             String workflow = file.name().substring(0,file.name().length()-6);
             List<String> lines = Files.readAllLines(packets.resolve(file.name()), StandardCharsets.UTF_8);
             for (int i=0;i<lines.size();i++) {
                 String id = workflow + "#" + (i+1);
-                if (drawn.contains(id)) byId.put(id,new Pair(id,workflow,ClassAScoreSchemaV2.parse(lines.get(i))));
+                if (required.contains(id)) byId.put(id,new Pair(id,workflow,ClassAScoreSchemaV2.parse(lines.get(i))));
             }
         }
-        if (byId.size()!=drawn.size()) throw new Refused("Draw pair missing from packets");
+        if (byId.size()!=required.size()) throw new Refused("Review pair missing from packets");
         List<Item> items = new ArrayList<>();
         for (Pair pair : byId.values()) {
             List<String> sources = new ArrayList<>();

@@ -108,7 +108,7 @@ class RealRunClassADrawOperatorTest {
         if (stem.startsWith("LONG_EXAM_") && Set.of("LONG_EXAM_DIRECT",
                 "LONG_EXAM_LONG_EXAM_POOL", "LONG_EXAM_BOARD_EXAM_POOL").contains(stem)) return 1;
         if (Set.of("NOTE_ADAPTIVE", "PLAN_ADAPTIVE", "TEACHER_QUIZ",
-                "BOARD_EXAM_DIRECT", "INTERVIEW_PRACTICE").contains(stem)) return 3;
+                "BOARD_EXAM", "INTERVIEW_GENERATION").contains(stem)) return 3;
         throw new IllegalArgumentException("Unknown frozen stem");
     }
 
