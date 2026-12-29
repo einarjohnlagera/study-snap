@@ -31,6 +31,9 @@ Anti-drift: no production model switch, environment-variable change or deploy by
 
 ### Shipped
 
+- **Leftover choice letters no longer show in quizzes.** Some generated questions carried their letter inside the choice without a dot or parenthesis (`A Stack`, `B Queue`), which the existing clean-up does not match. Because choices are shuffled and lettered again on screen, a learner could see two different letters on one choice. Production, read-only on 2026-12-29: 137 stored Board Exam pool questions in 11 pools created May to July 2026 (plus 2 loosely matching Long Exam ones); none in quiz sessions or in the newest 1,500 Study Packs. The letters are now removed when a question is generated and when a stored one is shown in a quiz, and only when all four choices carry A, B, C, D in order, what remains is distinct, and at least one remainder starts with a capital or a digit, so `A only`, `A and B` and `A = 5` are untouched. Stored text is never rewritten, and the choice order and answer key do not change.
+  - **Known limitations:** a labelled set whose choices all start in lower case is left as it is. Screens and exports that print stored choices directly (shared quiz links, the teacher quiz preview, document exports) rely on the clean-up at generation. Explanations that mention a letter are not changed.
+
 
 _(test-tree harness code only; no production code, no paid run)_ **Preparation record:**
 
