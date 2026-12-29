@@ -209,6 +209,13 @@ was **scored** as such. It is now filtered out server-side on the shared derivat
 the grader walk the same list. See `docs/features/shareable-quiz-links.md`. Every in-app mode still
 receives `MATCHING` normally.
 
+Choice letter rules:
+
+- Choices are stored without letters; the UI shuffles them and adds its own A–D.
+- A leading `A.` or `A)` is removed from each choice once, when the question is generated.
+- A letter with no dot or parenthesis (`A Stack`, `A - Stack`) is removed only when all four choices carry A, B, C, D in that order, what remains is distinct, and at least one remainder starts with a capital or a digit. One choice alone cannot be judged, because `A heat detector` starts with an article; the other conditions protect `A only`, `A and B` and `A = 5`. This runs at generation (`QuizValidationUtils.sanitizeChoiceTexts`) and on quiz display (`sanitizeQuizChoiceTexts` in `lib/quiz.ts`), which covers questions stored before the rule existed.
+- Stored choice text is never rewritten on read.
+
 IDENTIFICATION rules — **the answer's form, not the subject, decides validity**:
 
 - IDENTIFICATION answers are graded by **exact normalized string equality** (trim, collapse whitespace, lowercase). There is no maths-, chemistry- or code-aware comparison anywhere in the grader.
