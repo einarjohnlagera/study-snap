@@ -110,6 +110,9 @@ class ArmKeyReaderGuardTest {
                 Map.of("SEAL_KEY", key(1), "PARSE_KEY_HELPER", key(2))));
         rows.put("ArmKeySeal.java", entry("WRITER_OR_SEAL", "Hashes the key bytes for the seal", WRITER_RETIRE,
                 Map.of("RAW_KEY_READ", key(1))));
+        rows.put("AskRecheck.java", entry("KEYED_OPERATOR", "Seals the blind packet and reads the arm mapping only after score hash verification",
+                "Retire when the Ask Companion owner recheck is archived",
+                Map.of("SEAL_KEY", key(3), "RAW_KEY_READ", key(1))));
         rows.put("ArmSealOperatorTest.java", entry("KEYED_OPERATOR", "Opt-in owner seal hashes named key bytes once",
                 WRITER_RETIRE, Map.of("SEAL_KEY", key(1))));
         rows.put("FrbRunOperatorTest.java", entry("KEYED_OPERATOR", "Retain while FrbRunOperatorTest is the keyed driver",
