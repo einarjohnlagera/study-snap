@@ -74,6 +74,15 @@ class QuizValidationUtilsTest {
     }
 
     @Test
+    void sanitizeChoiceTexts_removesOnlyOneLabelPerChoice() {
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(
+                List.of("A D.C. generator", "B A.C. motor", "C Alternator", "D Transformer")))
+                .containsExactly("D.C. generator", "A.C. motor", "Alternator", "Transformer");
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(List.of("A: Jetty", "B: Pier", "C: Wharf", "D: Quay wall")))
+                .containsExactly("Jetty", "Pier", "Wharf", "Quay wall");
+    }
+
+    @Test
     void sanitizeChoiceTexts_keepsLettersThatBelongToTheChoice() {
         List<List<String>> untouched = List.of(
                 List.of("A heat detector", "A smoke detector", "A sprinkler", "A hose reel"),
@@ -83,6 +92,7 @@ class QuizValidationUtilsTest {
                 List.of("A Only", "B Only", "C Only", "D Only"),
                 List.of("A and B", "B and C", "C and D", "D and A"),
                 List.of("A = 5", "B = 5", "C = 6", "D = 7"),
+                List.of("A to F", "B to D", "C to E", "D to F"),
                 List.of("A", "B", "C", "D")
         );
         for (List<String> choices : untouched) {

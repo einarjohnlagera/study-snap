@@ -42,6 +42,23 @@ describe("QuizMatchingGroup", () => {
     expect(handleSelectChoice).toHaveBeenCalledWith(4, 1);
   });
 
+  it("shows a labelled shared choice list with one letter per option", () => {
+    const choices = ["A: Bernoulli", "B: Pascal", "C: Archimedes", "D: Continuity"];
+    render(
+      <QuizMatchingGroup
+        items={matchingItems.map((item) => ({ ...item, choices }))}
+        groupStartIndex={0}
+        selectedChoices={{}}
+        revealAnswer={false}
+        onSelectChoice={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Pascal")).toBeInTheDocument();
+    expect(screen.queryByText(/^B: /)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Item 1 choice B: Pascal" })).toBeInTheDocument();
+  });
+
   it("highlights correct and incorrect row choices on reveal", () => {
     render(
       <QuizMatchingGroup

@@ -12,6 +12,21 @@ class QuizItemDeserializationTest {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Test
+    void generatedQuestionLosesItsBareLettersOnceAndKeepsItsAnswer() throws Exception {
+        QuizItem generated = new QuizItem(
+                "Which machine turns mechanical energy into direct current?",
+                List.of("A D.C. generator", "B A.C. motor", "C Alternator", "D Transformer"),
+                0, "Machines", "A generator with a commutator gives direct current.", (String) null);
+
+        QuizItem stored = objectMapper.readValue(objectMapper.writeValueAsString(generated), QuizItem.class);
+
+        assertThat(generated.choices()).containsExactly("D.C. generator", "A.C. motor", "Alternator", "Transformer");
+        assertThat(stored.choices()).isEqualTo(generated.choices());
+        assertThat(stored.correctIndex()).isZero();
+        assertThat(stored.answer()).isEqualTo("D.C. generator");
+    }
+
+    @Test
     void deserializesComputationalFields() throws Exception {
         QuizItem item = objectMapper.readValue(
                 """
