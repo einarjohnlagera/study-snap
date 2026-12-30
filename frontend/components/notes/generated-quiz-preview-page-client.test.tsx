@@ -12,6 +12,7 @@ import {
 } from "@/lib/api";
 import { getAuthUser } from "@/lib/auth";
 import { useBillingUsageSummary } from "@/hooks/use-billing-usage-summary";
+import { getDisplayedQuizChoices } from "@/lib/quiz";
 
 const pushMock = jest.fn();
 const replaceMock = jest.fn();
@@ -177,6 +178,28 @@ describe("GeneratedQuizPreviewPageClient", () => {
     expect(screen.getByText("1 question")).toBeInTheDocument();
     expect(screen.getByText("✓ Correct")).toBeInTheDocument();
     expect(screen.getByText("The nucleus controls cell activity.")).toBeInTheDocument();
+  });
+
+  it("shows the correct answer under the same letter as the shuffled choice list", async () => {
+    const questions = [
+      { question: "What is the nucleus?", choices: ["Control center", "Energy source", "Cell wall", "Waste product"], correctIndex: 0, concept: "Cells", explanation: "One." },
+      { question: "What is the derivative of sin(x)?", choices: ["cos(x)", "-cos(x)", "-sin(x)", "tan(x)"], correctIndex: 1, concept: "Calculus", explanation: "Two." },
+      { question: "Which structure is last in, first out?", choices: ["A Stack", "B Queue", "C Heap", "D Graph"], correctIndex: 2, concept: "Data", explanation: "Three." },
+    ];
+    (getGeneratedQuiz as jest.Mock).mockResolvedValue({ id: "quiz-1", noteId: "note-1", generatedAt: "2026-04-17T09:00:00Z", questions });
+    render(<GeneratedQuizPreviewPageClient noteId="note-1" />);
+    await screen.findByText("What is the nucleus?");
+
+    const lines = screen.getAllByText("Correct Answer").map((heading) => heading.nextElementSibling?.textContent);
+    const expected = questions.map((question) => {
+      const shown = getDisplayedQuizChoices(question).find((choice) => choice.canonicalIndex === question.correctIndex);
+      return `${shown?.label}. ${shown?.text}`;
+    });
+    expect(lines).toEqual(expected);
+    // The stored position alone would give A, B and C, and the stored text would keep its own letter.
+    expect(lines).not.toEqual(["A. Control center", "B. -cos(x)", "C. Heap"]);
+    expect(lines[1]).toBe("D. -cos(x)");
+    expect(lines[2]).toMatch(/^[A-D]\. Heap$/);
   });
 
   it("exports from the dedicated quiz view", async () => {

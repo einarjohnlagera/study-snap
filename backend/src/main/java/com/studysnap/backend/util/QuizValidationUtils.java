@@ -182,8 +182,11 @@ public class QuizValidationUtils {
         if (choices == null || choices.isEmpty()) {
             return List.of();
         }
-        return stripBareChoiceLabels(choices).stream()
-                .map(QuizValidationUtils::sanitizeChoiceText)
+        List<String> withoutBareLabels = stripBareChoiceLabels(choices);
+        // One label per choice: once the bare letter is gone, "D.C. generator" is the choice, not another label.
+        boolean stripDottedLabel = withoutBareLabels.equals(choices);
+        return withoutBareLabels.stream()
+                .map(choice -> sanitizeChoiceText(choice, stripDottedLabel))
                 .map(choice -> choice == null ? "" : choice)
                 .toList();
     }

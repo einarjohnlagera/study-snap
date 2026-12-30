@@ -215,7 +215,10 @@ Choice letter rules:
 - A leading `A.` or `A)` is removed from each choice once, when the question is generated.
 - A letter with no dot or parenthesis (`A Stack`, `A - Stack`) is removed only when all four choices carry A, B, C, D in that order, what remains is distinct, and at least one remainder starts with a capital or a digit. One choice alone cannot be judged, because `A heat detector` starts with an article; the other conditions protect `A only`, `A and B` and `A = 5`. This runs at generation (`QuizValidationUtils.sanitizeChoiceTexts`) and on quiz display (`sanitizeQuizChoiceTexts` in `lib/quiz.ts`), which covers questions stored before the rule existed.
 - Stored choice text is never rewritten on read.
-- Interview Practice, shared quiz links, the onboarding preview, the teacher quiz preview and document exports print the stored choice directly, so they rely on the clean-up at generation.
+- Only one label is removed per choice: `A D.C. generator` becomes `D.C. generator`.
+- On display, a dotted letter is removed only when every choice has one, so a stored `D.C. generator` is shown whole.
+- Interview Practice, shared quiz links, the onboarding preview and the DOCX export print the stored choice directly, so they rely on the clean-up at generation.
+- The teacher quiz preview takes the "Correct Answer" letter from the displayed (shuffled) order, not from the stored position.
 
 IDENTIFICATION rules — **the answer's form, not the subject, decides validity**:
 

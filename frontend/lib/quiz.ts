@@ -374,7 +374,11 @@ export function getDisplayedQuizChoices(item: QuizItem): QuizDisplayChoice[] {
  * QuizValidationUtils.stripBareChoiceLabels in the backend, and covers questions stored before that existed.
  */
 export function sanitizeQuizChoiceTexts(choices: string[]): string[] {
-  return stripBareChoiceLabels(choices).map(sanitizeQuizChoiceText);
+  const withoutBareLabels = stripBareChoiceLabels(choices);
+  // One label per choice, and a dotted one only when every choice has it: "D.C. generator" is not labelled.
+  const stripDottedLabels = withoutBareLabels === choices
+    && choices.every((choice) => LEADING_CHOICE_LABEL_PATTERN.test(choice));
+  return withoutBareLabels.map(stripDottedLabels ? sanitizeQuizChoiceText : normalizeChoiceWhitespace);
 }
 
 function stripBareChoiceLabels(choices: string[]): string[] {
@@ -394,7 +398,11 @@ function stripBareChoiceLabels(choices: string[]): string[] {
 }
 
 export function sanitizeQuizChoiceText(value: string): string {
-  return value.replace(LEADING_CHOICE_LABEL_PATTERN, "").replace(/\s+/g, " ").trim();
+  return normalizeChoiceWhitespace(value.replace(LEADING_CHOICE_LABEL_PATTERN, ""));
+}
+
+function normalizeChoiceWhitespace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
 }
 
 function resolveSelectedChoiceIndex(rawValue: unknown, item: QuizItem): number | null {

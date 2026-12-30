@@ -33,11 +33,12 @@ import {
   type QuizDocxHeaderOverride,
   type NoteResponse,
   type QuizDocxExportMode,
+  type QuizItem,
   type QuizShareLinkResponse,
 } from "@/lib/api";
 import { isQuizLimitReachedMessage, resolveRemainingUsageCredits } from "@/lib/plans";
 import { requireAuthenticatedOnboardedUser } from "@/lib/route-guards";
-import { resolveQuizCorrectIndex } from "@/lib/quiz";
+import { getDisplayedQuizChoices, resolveQuizCorrectAnswer, resolveQuizCorrectIndex } from "@/lib/quiz";
 import { GuidanceTip } from "@/components/ui/guidance-tip";
 import { getUpgradeCtas, type AppPlanType } from "@/src/config/plans";
 import { renderMathText } from "@/components/study-pack/quiz-working-solution";
@@ -56,6 +57,18 @@ const GENERATED_DATE_FORMATTER = new Intl.DateTimeFormat("en-US", {
 
 function normalizePlan(plan: string | null | undefined): AppPlanType {
   return plan === "PLUS" || plan === "PRO" ? plan : "FREE";
+}
+
+/** QuizChoiceList shuffles the choices, so the letter must come from the same displayed order. */
+function CorrectAnswerText({ question }: Readonly<{ question: QuizItem }>) {
+  const correctIndex = resolveQuizCorrectIndex(question);
+  // "MCQ" because the list above is rendered without a question format.
+  const displayed = getDisplayedQuizChoices({ ...question, questionFormat: "MCQ" })
+    .find((choice) => choice.canonicalIndex === correctIndex);
+  if (!displayed) {
+    return <>{renderMathText(resolveQuizCorrectAnswer(question))}</>;
+  }
+  return <>{displayed.label}. {renderMathText(displayed.text)}</>;
 }
 
 export function GeneratedQuizPreviewPageClient({ noteId }: Readonly<GeneratedQuizPreviewPageClientProps>) {
@@ -583,7 +596,7 @@ export function GeneratedQuizPreviewPageClient({ noteId }: Readonly<GeneratedQui
                     Correct Answer
                   </p>
                   <p className="mt-1 text-sm text-foreground">
-                    {String.fromCharCode(65 + resolveQuizCorrectIndex(question))}. {renderMathText(question.choices[resolveQuizCorrectIndex(question)])}
+                    <CorrectAnswerText question={question} />
                   </p>
                 </div>
                 <div className="space-y-1">
