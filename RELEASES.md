@@ -2,9 +2,9 @@
 
 ## v0.181.1 - Clearer Choices and Answers
 
-**Status: In Progress** (kicked off 2026-12-30 on `releases/v0.181.1`, **cut from `main` at `a928029b`** (`v0.181.0`), not from `releases/v0.182.0`; owner, 2026-12-30: ship the two finished fixes under their own version instead of deploying unfinished `v0.182.0` work; deployment slot planned 2027-01-02 18:00 PHT, attended, needs the owner's separate approval)
+**Status: Released (code sign-off 2026-12-30); deployment pending** (kicked off 2026-12-30 on `releases/v0.181.1`, **cut from `main` at `a928029b`** (`v0.181.0`), not from `releases/v0.182.0`; owner, 2026-12-30: ship the two finished fixes under their own version instead of deploying unfinished `v0.182.0` work; deployment slot planned 2027-01-02 18:00 PHT, attended, needs the owner's separate approval)
 
-Theme: learners see one clean letter per quiz choice, and Ask Companion says plainly what it does not know.
+Theme: leftover letters no longer show beside quiz choices, and Ask Companion says plainly what it does not know and where to check.
 
 ### Planned Scope
 
@@ -27,7 +27,20 @@ Anti-drift: no model or environment-variable change; no migration; no API, entit
 - **Ask Companion is clearer about what it does not know.** It answers the parts the Companion covers, says plainly when something is not covered, and points to one place to check: the regulatory or examination authority for an upcoming board, licensure or entrance exam, otherwise the learner's instructor or course materials. It no longer sends learners to the full guide, which holds the same content, and must not imply that it can see their notes. This wording applies to whichever model is configured.
 - **Ask Companion calls are now logged like the other AI calls:** one `action=llm_call` line per call with the model, outcome, timing and token counts, and no question or answer text.
 - **Leftover choice letters no longer show in quizzes.** Some generated questions carried their letter inside the choice without a dot or parenthesis (`A Stack`, `B Queue`), which the existing clean-up does not match. Because choices are shuffled and lettered again on screen, a learner could see two different letters on one choice. Production, read-only on 2026-12-29: 137 stored Board Exam pool questions in 11 pools created May to July 2026 (plus 2 loosely matching Long Exam ones); none in quiz sessions or in the newest 1,500 Study Packs. The letters are now removed when a question is generated and when a stored one is shown in a quiz, and only when all four choices carry A, B, C, D in order, what remains is distinct, and at least one remainder starts with a capital or a digit, so `A only`, `A and B` and `A = 5` are untouched. Stored text is never rewritten, and the choice order and answer key do not change.
-  - **Known limitations:** a labelled set whose choices all start in lower case is left as it is. Screens and exports that print stored choices directly (shared quiz links, the teacher quiz preview, document exports) rely on the clean-up at generation. Explanations that mention a letter are not changed.
+  - **Known limitations:** a labelled set whose choices all start in lower case is left as it is. Pages and exports that print stored choices directly (Interview Practice, shared quiz links, the onboarding preview, the teacher quiz preview, document exports) rely on the clean-up at generation, so an older stored question can still show its letter there. Explanations that mention a letter are not changed.
+
+_(both items merged to this branch in PR #1733, merge `d970f547`; app code identical to #1730 and #1731 on `releases/v0.182.0`)_
+
+### Sign-off record (2026-12-30, code sign-off; nothing deployed)
+
+- **Scope-completeness gate.** (1) *Leftover choice letters:* SHIPPED. `QuizValidationUtils.java:185,203` at generation (called from `QuizItem.java:249`), `frontend/lib/quiz.ts:352,376-393` on display and `quiz-matching-group.tsx:33`; tests `QuizValidationUtilsTest` (`stripsBareLettersWhenAllFourChoicesCarryThemInOrder`, `keepsLettersThatBelongToTheChoice`) and `quiz.test.ts:320`. (2) *Ask Companion wording and logging:* SHIPPED. `ask-companion-system.txt:3` and `OpenAiAskCompanionLlmService.java:35,100`; tests in `OpenAiAskCompanionLlmServiceTest`, including that no logged line holds question, answer, prompt or key text.
+- **Verification.** Backend: 3,122 tests, PostgreSQL SQL checks included, `StatementPairStage2BenchmarkTest` excluded; the one error in the full run was a documentation file missing from the test copy, and that class passes with it present. Frontend: type check clean, lint 0 errors, 2,951 passed and 1 skipped; an earlier full run beside the backend suite failed one Challenge Quiz timer test (`page.test.tsx:582`), which passed three times alone and in the final full run. The merged tree equals the tested tree, and this sign-off commit changes documentation only.
+- **Ask Companion wording on the live model.** The prompt (SHA-256 `508613ff3111866e19847f5e9a40aaed8d19a989e300cdd8cd73b6497418467d`) is the one the owner reviewed on 16 cases with both models; all 16 answers from the model live today (`gpt-4.1-mini`) passed.
+- **Independent review: one `advisor()` review, no blocker.** No full pressure test: no permission, money, quota, migration or shared-method trigger. It asked whether a null choice could now break the quiz page; it cannot reach the page, because `QuizItem.java:246-250` always builds a list without nulls.
+- **Feature-doc drift gate.** `quiz.md` and `ask-companion.md` re-read against the final code; `quiz.md` now names the pages that print stored choices directly. The Ask Companion line in `SURFACES_AND_FEATURES_CONTEXT.md` was updated.
+- **Backlog-row closure gate.** No Backlog row described either item, so none is closed. The related row on stored labelled choices is about the dotted form (`A. Text`), which this release does not answer; the row says so now.
+- **Checkpoint gate.** None owed: nothing ships ahead of an evidence gate. The first-hour, +24 h and +72 h reads belong to the deployment.
+- **Merge and deploy: NOT authorized by this sign-off.** The PR into `main` is a draft. Before merging: the owner's go on the day, a fresh database export, the owner present for the first hour, no non-deploy database kill in the preceding 24 hours. The merge redeploys Render and Vercel.
 
 ## v0.181.0 - Affordable NoteLib
 
