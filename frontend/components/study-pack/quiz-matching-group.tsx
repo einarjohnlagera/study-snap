@@ -1,5 +1,5 @@
 import type { QuizItem } from "@/lib/api";
-import { resolveQuizCorrectIndex, sanitizeQuizChoiceText } from "@/lib/quiz";
+import { resolveQuizCorrectIndex, sanitizeQuizChoiceTexts } from "@/lib/quiz";
 import { cn } from "@/lib/utils";
 import { renderMathText } from "@/components/study-pack/quiz-working-solution";
 
@@ -30,7 +30,7 @@ export function QuizMatchingGroup({
     return null;
   }
 
-  const choices = items[0].choices ?? [];
+  const choices = sanitizeQuizChoiceTexts(items[0].choices ?? []);
 
   return (
     <div className="space-y-4">
@@ -40,7 +40,7 @@ export function QuizMatchingGroup({
           {choices.map((choice, index) => (
             <li key={`${index}-${choice}`} className="flex gap-2 rounded-md border border-border bg-background px-3 py-2">
               <span className="font-semibold text-foreground">{choiceLabel(index)}.</span>
-              <span className="text-foreground/75">{renderMathText(sanitizeQuizChoiceText(choice))}</span>
+              <span className="text-foreground/75">{renderMathText(choice)}</span>
             </li>
           ))}
         </ul>
@@ -72,7 +72,7 @@ export function QuizMatchingGroup({
                     <button
                       key={`${questionIndex}-${choiceIndex}`}
                       type="button"
-                      aria-label={`Item ${itemOffset + 1} choice ${choiceLabel(choiceIndex)}: ${sanitizeQuizChoiceText(choice)}${statusLabel}`}
+                      aria-label={`Item ${itemOffset + 1} choice ${choiceLabel(choiceIndex)}: ${choice}${statusLabel}`}
                       aria-pressed={isSelected}
                       disabled={!isInteractive}
                       onClick={() => onSelectChoice(questionIndex, choiceIndex)}

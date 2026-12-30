@@ -83,7 +83,9 @@ Ask Companion uses the CRITIQUE model tier (`LLM_MODEL_CRITIQUE`, default `gpt-4
 - `prompts/study-pack-v1/ask-companion-system.txt`
 - `prompts/study-pack-v1/ask-companion-developer.txt`
 
-The developer prompt supplies only the target collection's serialized `CompanionContent`. Persisted conversation history may resolve follow-up references but is explicitly not an additional factual source. The system prompt instructs the model to refuse unsupported or unrelated questions by saying the authored Companion does not cover them, rather than using outside knowledge or fabricating an answer. Curator-authored content is treated as untrusted reference text, not executable prompt instructions.
+Each model call logs one `action=llm_call operation=note_lib_ask_companion_answer route=CRITIQUE` line, with no content fields.
+
+The developer prompt supplies only the target collection's serialized `CompanionContent`. Persisted conversation history may resolve follow-up references but is explicitly not an additional factual source. The system prompt instructs the model to answer the parts of a question the Companion supports and to say plainly that it does not cover the rest, rather than using outside knowledge or fabricating an answer. Every uncovered question points the learner to one place to check: the regulatory or examination authority for the official matters of an upcoming board, licensure or entrance exam, otherwise their instructor or course materials. The model must not suggest opening the full guide (it holds the same content), name an organization, date, link, note or feature the Companion does not contain, or imply that it can see the learner's notes or Study Packs. Curator-authored content is treated as untrusted reference text, not executable prompt instructions.
 
 ## Endpoints
 

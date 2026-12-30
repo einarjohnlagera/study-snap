@@ -2,6 +2,8 @@ import type { QuizItem } from "@/lib/api";
 
 const CHOICE_LABELS = ["A", "B", "C", "D"] as const;
 const LEADING_CHOICE_LABEL_PATTERN = /^\s*[A-D]\s*[.)]\s*/i;
+// "A Stack" or "A - Stack": a label without a dot or parenthesis. Only safe to judge across all four choices.
+const BARE_CHOICE_LABEL_PATTERN = /^\s*([A-D])(?:\s*[-\u2013\u2014:]\s+|\s+)(?=\S)/;
 const IDENTIFICATION_FORMAT = "IDENTIFICATION";
 const ENUMERATION_FORMAT = "ENUMERATION";
 
@@ -347,12 +349,13 @@ export function serializeSelectedEnumerationAnswersRecord(value: Record<number, 
 }
 
 export function getDisplayedQuizChoices(item: QuizItem): QuizDisplayChoice[] {
+  const texts = sanitizeQuizChoiceTexts(item.choices);
   if (item.questionFormat === "TRUE_FALSE") {
-    return item.choices.map((choice, index) => ({
+    return texts.map((text, index) => ({
       displayIndex: index,
       canonicalIndex: index,
       label: CHOICE_LABELS[index] ?? String.fromCharCode(65 + index),
-      text: sanitizeQuizChoiceText(choice),
+      text,
     }));
   }
 
@@ -361,8 +364,33 @@ export function getDisplayedQuizChoices(item: QuizItem): QuizDisplayChoice[] {
     displayIndex,
     canonicalIndex,
     label: CHOICE_LABELS[displayIndex] ?? String.fromCharCode(65 + displayIndex),
-    text: sanitizeQuizChoiceText(item.choices[canonicalIndex] ?? ""),
+    text: texts[canonicalIndex] ?? "",
   }));
+}
+
+/**
+ * Display text for a whole set of choices. Unlike the single-choice version it can also remove labels with no
+ * dot or parenthesis, because "A heat detector" alone may start with an article. Mirrors
+ * QuizValidationUtils.stripBareChoiceLabels in the backend, and covers questions stored before that existed.
+ */
+export function sanitizeQuizChoiceTexts(choices: string[]): string[] {
+  return stripBareChoiceLabels(choices).map(sanitizeQuizChoiceText);
+}
+
+function stripBareChoiceLabels(choices: string[]): string[] {
+  if (choices.length !== CHOICE_LABELS.length) {
+    return choices;
+  }
+  const stripped: string[] = [];
+  for (const [index, choice] of choices.entries()) {
+    const match = BARE_CHOICE_LABEL_PATTERN.exec(choice);
+    if (match?.[1] !== CHOICE_LABELS[index]) {
+      return choices;
+    }
+    stripped.push(choice.slice(match[0].length));
+  }
+  const distinct = new Set(stripped.map((text) => text.trim().replace(/\s+/g, " ").toLowerCase()));
+  return distinct.size === choices.length && stripped.some((text) => /^[\p{Lu}\d]/u.test(text)) ? stripped : choices;
 }
 
 export function sanitizeQuizChoiceText(value: string): string {

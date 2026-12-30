@@ -24,7 +24,10 @@ Anti-drift: no model or environment-variable change; no migration; no API, entit
 
 ### Shipped
 
-_(nothing yet)_
+- **Ask Companion is clearer about what it does not know.** It answers the parts the Companion covers, says plainly when something is not covered, and points to one place to check: the regulatory or examination authority for an upcoming board, licensure or entrance exam, otherwise the learner's instructor or course materials. It no longer sends learners to the full guide, which holds the same content, and must not imply that it can see their notes. This wording applies to whichever model is configured.
+- **Ask Companion calls are now logged like the other AI calls:** one `action=llm_call` line per call with the model, outcome, timing and token counts, and no question or answer text.
+- **Leftover choice letters no longer show in quizzes.** Some generated questions carried their letter inside the choice without a dot or parenthesis (`A Stack`, `B Queue`), which the existing clean-up does not match. Because choices are shuffled and lettered again on screen, a learner could see two different letters on one choice. Production, read-only on 2026-12-29: 137 stored Board Exam pool questions in 11 pools created May to July 2026 (plus 2 loosely matching Long Exam ones); none in quiz sessions or in the newest 1,500 Study Packs. The letters are now removed when a question is generated and when a stored one is shown in a quiz, and only when all four choices carry A, B, C, D in order, what remains is distinct, and at least one remainder starts with a capital or a digit, so `A only`, `A and B` and `A = 5` are untouched. Stored text is never rewritten, and the choice order and answer key do not change.
+  - **Known limitations:** a labelled set whose choices all start in lower case is left as it is. Screens and exports that print stored choices directly (shared quiz links, the teacher quiz preview, document exports) rely on the clean-up at generation. Explanations that mention a letter are not changed.
 
 ## v0.181.0 - Affordable NoteLib
 

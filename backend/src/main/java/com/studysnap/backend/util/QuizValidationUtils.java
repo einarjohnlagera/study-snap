@@ -4,6 +4,7 @@ import lombok.experimental.UtilityClass;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -25,6 +26,8 @@ public class QuizValidationUtils {
     private static final int MIN_MULTI_SELECT_CORRECT_INDICES = 2;
     private static final int MAX_MULTI_SELECT_CORRECT_INDICES = 3;
     private static final Pattern LEADING_CHOICE_LABEL_PATTERN = Pattern.compile("^\\s*[A-Da-d]\\s*[.)]\\s*");
+    /** A bare label ("A Stack", "A - Stack"): the letter, an optional dash or colon, then the choice. */
+    private static final Pattern BARE_CHOICE_LABEL_PATTERN = Pattern.compile("^\\s*([A-D])(?:\\s*[-\u2013\u2014:]\\s+|\\s+)(?=\\S)");
     private static final Pattern WHICH_CHOICE_STEM_PATTERN = Pattern.compile("which\\s+(is|are|of the following|statement|one|of these)");
     private static final Pattern STATEMENT_ONE_PATTERN = Pattern.compile("statement\\s*1");
     private static final Pattern STATEMENT_TWO_PATTERN = Pattern.compile("statement\\s*2");
@@ -179,10 +182,43 @@ public class QuizValidationUtils {
         if (choices == null || choices.isEmpty()) {
             return List.of();
         }
-        return choices.stream()
+        return stripBareChoiceLabels(choices).stream()
                 .map(QuizValidationUtils::sanitizeChoiceText)
                 .map(choice -> choice == null ? "" : choice)
                 .toList();
+    }
+
+    /**
+     * Removes labels written without a dot or parenthesis ({@code "A Stack", "B Queue", ...}), which
+     * {@code LEADING_CHOICE_LABEL_PATTERN} does not match. The UI shuffles choices and adds its own letters,
+     * so a leftover label is shown beside a different one ({@code "A. C Heap"}).
+     *
+     * <p>A single choice cannot be judged: {@code "A heat detector"} starts with an article. The letters are
+     * removed only when all four choices carry A, B, C, D in that order, what remains is distinct, and at
+     * least one remainder starts with a capital or a digit. The last two keep choices whose letters carry
+     * meaning ({@code "A only"}, {@code "A and B"}, {@code "A = 5"}).
+     *
+     * <p>Like the label strip, this must run only when text first arrives from the LLM.
+     */
+    private List<String> stripBareChoiceLabels(List<String> choices) {
+        if (choices.size() != MCQ_CHOICE_COUNT) {
+            return choices;
+        }
+        List<String> stripped = new ArrayList<>(MCQ_CHOICE_COUNT);
+        Set<String> distinct = new HashSet<>();
+        boolean startsLikeAChoice = false;
+        for (int index = 0; index < choices.size(); index++) {
+            String choice = choices.get(index);
+            Matcher matcher = BARE_CHOICE_LABEL_PATTERN.matcher(choice == null ? "" : choice);
+            if (!matcher.find() || matcher.group(1).charAt(0) != 'A' + index) {
+                return choices;
+            }
+            String text = choice.substring(matcher.end());
+            stripped.add(text);
+            distinct.add(StringNormalizationUtils.normalizeForChoiceDuplicateCheck(text));
+            startsLikeAChoice |= Character.isUpperCase(text.charAt(0)) || Character.isDigit(text.charAt(0));
+        }
+        return startsLikeAChoice && distinct.size() == MCQ_CHOICE_COUNT ? stripped : choices;
     }
 
     public String sanitizeChoiceText(String choice) {
