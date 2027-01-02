@@ -62,6 +62,45 @@ class QuizValidationUtilsTest {
     }
 
     @Test
+    void sanitizeChoiceTexts_stripsBareLettersWhenAllFourChoicesCarryThemInOrder() {
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(List.of("A Stack", "B Queue", "C Heap", "D Graph")))
+                .containsExactly("Stack", "Queue", "Heap", "Graph");
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(List.of("A - Stack", "B - Queue", "C - Heap", "D - Graph")))
+                .containsExactly("Stack", "Queue", "Heap", "Graph");
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(List.of("A smoke alarm", "B Sprinkler", "C Hose", "D Exit")))
+                .containsExactly("smoke alarm", "Sprinkler", "Hose", "Exit");
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(List.of("A -5 V", "B 10 V", "C 15 V", "D 20 V")))
+                .containsExactly("-5 V", "10 V", "15 V", "20 V");
+    }
+
+    @Test
+    void sanitizeChoiceTexts_removesOnlyOneLabelPerChoice() {
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(
+                List.of("A D.C. generator", "B A.C. motor", "C Alternator", "D Transformer")))
+                .containsExactly("D.C. generator", "A.C. motor", "Alternator", "Transformer");
+        assertThat(QuizValidationUtils.sanitizeChoiceTexts(List.of("A: Jetty", "B: Pier", "C: Wharf", "D: Quay wall")))
+                .containsExactly("Jetty", "Pier", "Wharf", "Quay wall");
+    }
+
+    @Test
+    void sanitizeChoiceTexts_keepsLettersThatBelongToTheChoice() {
+        List<List<String>> untouched = List.of(
+                List.of("A heat detector", "A smoke detector", "A sprinkler", "A hose reel"),
+                List.of("A heat detector", "Sprinkler", "Hose", "Exit"),
+                List.of("B Stack", "A Queue", "C Heap", "D Graph"),
+                List.of("A only", "B only", "C only", "D only"),
+                List.of("A Only", "B Only", "C Only", "D Only"),
+                List.of("A and B", "B and C", "C and D", "D and A"),
+                List.of("A = 5", "B = 5", "C = 6", "D = 7"),
+                List.of("A to F", "B to D", "C to E", "D to F"),
+                List.of("A", "B", "C", "D")
+        );
+        for (List<String> choices : untouched) {
+            assertThat(QuizValidationUtils.sanitizeChoiceTexts(choices)).isEqualTo(choices);
+        }
+    }
+
+    @Test
     void hasInvalidChoices_treatsDistinctMathExpressionsAsUnique() {
         assertThat(QuizValidationUtils.hasInvalidChoices(List.of(
                 "u'v + uv'",

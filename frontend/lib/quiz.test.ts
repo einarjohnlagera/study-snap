@@ -10,6 +10,7 @@ import {
   resolveQuizCorrectIndex,
   resolveMultiSelectCorrectIndices,
   sanitizeQuizChoiceText,
+  sanitizeQuizChoiceTexts,
   serializeSelectedChoiceIndexRecord,
   serializeSelectedEnumerationAnswersRecord,
   serializeSelectedIdentificationAnswerRecord,
@@ -314,5 +315,41 @@ describe("quiz helpers", () => {
     expect(sanitizeQuizChoiceText("A. Encapsulation")).toBe("Encapsulation");
     expect(sanitizeQuizChoiceText("B) Abstraction")).toBe("Abstraction");
     expect(sanitizeQuizChoiceText("Cost Accounting")).toBe("Cost Accounting");
+  });
+
+  it("removes bare letters from stored choices without changing their order or the answer", () => {
+    const item = {
+      question: "Which structure is last in, first out?",
+      choices: ["A Stack", "B Queue", "C Heap", "D - Graph"],
+      correctIndex: 0,
+      explanation: "A stack removes the newest item first.",
+    };
+    const displayed = getDisplayedQuizChoices(item);
+
+    expect(displayed.map((choice) => choice.text).sort()).toEqual(["Graph", "Heap", "Queue", "Stack"]);
+    expect(displayed.map((choice) => choice.label)).toEqual(["A", "B", "C", "D"]);
+    expect(displayed.find((choice) => choice.canonicalIndex === 0)?.text).toBe("Stack");
+    expect(sanitizeQuizChoiceTexts(["A -5 V", "B 10 V", "C 15 V", "D 20 V"])).toEqual(["-5 V", "10 V", "15 V", "20 V"]);
+  });
+
+  it("removes only one label per choice", () => {
+    expect(sanitizeQuizChoiceTexts(["A D.C. generator", "B A.C. motor", "C Alternator", "D Transformer"]))
+      .toEqual(["D.C. generator", "A.C. motor", "Alternator", "Transformer"]);
+    expect(sanitizeQuizChoiceTexts(["A. Encapsulation", "B) Abstraction", "C. Inheritance", "D) Polymorphism"]))
+      .toEqual(["Encapsulation", "Abstraction", "Inheritance", "Polymorphism"]);
+  });
+
+  it.each([
+    [["D.C. generator", "A.C. motor", "Alternator", "Transformer"]],
+    [["A to F", "B to D", "C to E", "D to F"]],
+    [["A heat detector", "A smoke detector", "A sprinkler", "A hose reel"]],
+    [["A heat detector", "Sprinkler", "Hose", "Exit"]],
+    [["B Stack", "A Queue", "C Heap", "D Graph"]],
+    [["A Only", "B Only", "C Only", "D Only"]],
+    [["A and B", "B and C", "C and D", "D and A"]],
+    [["A = 5", "B = 5", "C = 6", "D = 7"]],
+    [["A", "B", "C", "D"]],
+  ])("keeps letters that belong to the choice: %j", (choices) => {
+    expect(sanitizeQuizChoiceTexts(choices)).toEqual(choices);
   });
 });
